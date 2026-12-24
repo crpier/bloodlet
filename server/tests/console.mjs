@@ -1,0 +1,41 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {chromium} from "playwright-core";
+import {stagingOrigin} from "./staging-origin.mjs";
+
+const origin=stagingOrigin();
+const {STAGING_LISTENER:listener,STAGING_MONITOR:password}=process.env;
+if (!listener || !password) throw Error("Missing test accounts");
+
+test("cached listener and browser console remain separate on Cloudflare",async t=>{
+  const gate=await fetch(origin,{redirect:"error"});
+  assert.equal(gate.status,401);
+  assert.match(gate.headers.get("WWW-Authenticate"),/^Basic realm="Bloodlet"/);
+  const browser=await chromium.launch({executablePath:process.env.CHROMIUM||"/usr/bin/chromium",args:["--mute-audio"]});
+  t.after(()=>browser.close());
+  const context=await browser.newContext({httpCredentials:{origin,username:"listener",password:listener}});
+  const page=await context.newPage();
+  page.setDefaultTimeout(15000);
+  const errors=[];
+  page.on("pageerror",error=>errors.push(error.message));
+  await page.goto(origin+"/",{waitUntil:"domcontentloaded"});
+  await page.waitForSelector("#stations a");
+  assert.equal(await page.locator("a[href='/admin']").count(),0);
+  await page.goto(origin+"/admin",{waitUntil:"domcontentloaded"});
+  await page.waitForSelector("form[action='/admin/session']");
+  assert.equal(new URL(page.url()).origin,origin);
+  await page.fill("[name=username]","monitor");
+  await page.evaluate(value=>{document.querySelector("[name=password]").value=value;},password);
+  await page.click("button[type=submit]");
+  await page.waitForSelector("#health li");
+  const cookie=(await context.cookies()).find(c=>c.name==="bloodlet_console");
+  assert.ok(cookie?.httpOnly && cookie.secure && cookie.path==="/admin" && cookie.sameSite==="Strict");
+  assert.equal(await page.evaluate(async()=>(await (await fetch("/api/me")).json()).name),"listener");
+  assert.equal(await page.evaluate(async()=>(await fetch("/api/admin/users")).status),403);
+  await page.click("#logout button");
+  await page.waitForSelector("form[action='/admin/session']");
+  assert.equal(await page.evaluate(async()=>(await fetch("/admin/api/admin/stats")).status),401);
+  await page.goto(origin+"/",{waitUntil:"domcontentloaded"});
+  await page.waitForSelector("#stations a");
+  assert.deepEqual(errors,[]);
+});

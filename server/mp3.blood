@@ -1,0 +1,110 @@
+namespace bloodlet
+
+pub struct BadMp3 { at: u64, reason: str }
+
+@derive(std.Json)
+pub struct Mp3Index {
+    start: u64
+    rate: u64
+    channels: u64
+    duration: u64
+    // Relative byte offsets, including one sentinel just past the last frame.
+    offsets: Vec<u64>
+}
+
+fn marker(data: [u8], at: u64, text: str) -> bool {
+    if at + text.len() > data.len() { return false }
+    for i in 0u64..text.len() {
+        if data[at + i] != text.byte(i) { return false }
+    }
+    true
+}
+
+fn skip_id3(data: [u8]) -> u64 fails { BadMp3 } {
+    if !marker(data, 0, "ID3") { return 0 }
+    if data.len() < 10 || data[3] < 2 || data[3] > 4 {
+        fail BadMp3 { at: 0, reason: "invalid ID3v2 header" }
+    }
+    let size = 0u64
+    for i in 6u64..10 {
+        if data[i] > 127 { fail BadMp3 { at: i, reason: "invalid ID3v2 size" } }
+        size = size * 128 + data[i].to_u64()
+    }
+    if data[3] == 4 && data[5] / 16 % 2 == 1 { size = size + 10 }
+    if size + 10 > data.len() { fail BadMp3 { at: 0, reason: "truncated ID3v2 tag" } }
+    size + 10
+}
+
+pub fn index_mp3(data: [u8]) -> Mp3Index fails { BadMp3 } {
+    let kbps = [0u64, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+    let rates = [44100u64, 48000, 32000, 0]
+    let start = skip_id3(data)?
+    let end = data.len()
+    if end >= 128 && marker(data, end - 128, "TAG") { end = end - 128 }
+    let at = start
+    let rate = 0u64
+    let channels = 0u64
+    let offsets = Vec.new<u64>()
+    while at < end {
+        if end - at < 4 || data[at] != 255 || data[at + 1] / 2 != 125 {
+            fail BadMp3 { at, reason: "expected MPEG-1 Layer III frame" }
+        }
+        let flags = data[at + 2].to_u64()
+        let hz = rates[flags / 4 % 4]
+        let bitrate = kbps[flags / 16]
+        let layout = if data[at + 3] >= 192 { 1u64 } else { 2u64 }
+        if hz == 0 || bitrate == 0 || data[at + 3] % 4 == 2 {
+            fail BadMp3 { at, reason: "reserved header or free bitrate" }
+        }
+        if rate != 0 && (hz != rate || layout != channels) {
+            fail BadMp3 { at, reason: "format changes within a recording" }
+        }
+        rate = hz
+        channels = layout
+        let length = 144000 * bitrate / rate + flags / 2 % 2
+        if length > end - at { fail BadMp3 { at, reason: "truncated frame" } }
+        let side = if layout == 1 { 17u64 } else { 32u64 }
+        let crc = if data[at + 1] % 2 == 0 { 2u64 } else { 0u64 }
+        let xing = at + 4 + crc + side
+        if at == start && offsets.is_empty() && (marker(data, xing, "Info") ||
+            marker(data, xing, "Xing") || marker(data, at + 36, "VBRI")) {
+            // A file seek table would describe the wrong length on a stream.
+            start = at + length
+        } else {
+            offsets.push(at - start)
+        }
+        at = at + length
+    }
+    if offsets.len() < 2 { fail BadMp3 { at, reason: "too few complete audio frames" } }
+    let duration = ticks(offsets.len() * 1152, rate)
+    offsets.push(end - start)
+    Mp3Index { start, rate, channels, duration, offsets }
+}
+
+test "tagged VBR preserves frame lengths and strips file metadata" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("ID3")
+    bytes.push_byte(4)
+    for _ in 0u64..6 { bytes.push_byte(0) }
+    let headers = [148u8, 148u8, 230u8]
+    for frame in 0u64..3 {
+        let header = headers[frame]
+        bytes.push_byte(255)
+        bytes.push_byte(251)
+        bytes.push_byte(header)
+        bytes.push_byte(0)
+        let length = if header == 148 { 384u64 } else { 961u64 }
+        for i in 4u64..length {
+            if frame == 0 && i >= 36 && i < 40 {
+                bytes.push_byte("Xing".byte(i - 36))
+            } else { bytes.push_byte(0) }
+        }
+    }
+    bytes.push_str("TAG")
+    for _ in 0u64..125 { bytes.push_byte(0) }
+    let result = index_mp3(bytes.view_of())?
+    assert result.start == 394
+    assert result.offsets[1] == 384
+    assert result.offsets[2] == 1345
+    assert result.duration == 2304
+}

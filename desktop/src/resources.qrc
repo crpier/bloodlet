@@ -1,0 +1,12 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="Main.qml">Main.qml</file>
+        <file>ActionButton.qml</file>
+        <file>Record.qml</file>
+        <file>Drop.qml</file>
+        <file alias="bloodlet.svg">../share/bloodlet.svg</file>
+        <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="i18n/da.json">i18n/da.json</file>
+        <file>i18n/ar.json</file>
+    </qresource>
+</RCC>

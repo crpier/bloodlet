@@ -1,0 +1,30 @@
+{
+  "name": "bloodlet",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "dev": "npm run build && node tools/local.mjs",
+    "operator": "node tools/operator.mjs",
+    "package:worker": "npm run build && wrangler deploy --dry-run --config wrangler.example.jsonc --env='' --outdir .local/staging && wrangler deploy --dry-run --config wrangler.example.jsonc --env production --outdir .local/production",
+    "check": "tsc --noEmit",
+    "test": "npm run check && npm run build && node --test tests/*.test.mjs",
+    "test:browser": "npm run build && node --test tests/browser.mjs tests/continuity.mjs tests/history.mjs tests/brp.mjs"
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261217.1",
+    "@fontsource-variable/manrope": "5.3.2",
+    "@noble/hashes": "2.5.1",
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261217.1",
+    "music-metadata": "13.6.5",
+    "playwright-core": "1.66.1",
+    "typescript": "7.1.2",
+    "wrangler": "4.177.0"
+  }
+}

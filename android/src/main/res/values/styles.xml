@@ -1,0 +1,9 @@
+<resources>
+    <style name="Bloodlet" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#FF7967</item>
+        <item name="android:windowBackground">#111115</item>
+        <item name="android:statusBarColor">#111115</item>
+        <item name="android:navigationBarColor">#111115</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

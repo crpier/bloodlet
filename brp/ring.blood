@@ -1,0 +1,91 @@
+namespace bloodlet
+
+// Schedule the next network wake at the receiver's two-second low water
+// mark. An event-driven desktop client need not wake ten times per second.
+@export("bl_wait")
+pub fn wait_ms(r: Receiver, now: u64) -> u32 {
+    if r.next <= now || r.next - now <= 96000 { return 0 }
+    std.num.min(3000u64, (r.next - now - 96000 + 47) / 48).to_u32()
+}
+
+// Convert a PipeWire timestamp to an output position. Small variations in
+// callback timing must not insert silence or repeat the end of a block.
+@export("bl_device")
+pub fn device_tick(previous_end: u64, now: u64) -> u64 {
+    if previous_end > 0 && std.num.max(previous_end, now) - std.num.min(previous_end, now) < 1200 {
+        return previous_end
+    }
+    now
+}
+
+// Keep unplayed future samples on ordinary clock corrections. Erase any
+// skipped frames so the ring cannot replay them on the next revolution.
+@export("bl_realign")
+pub fn realign(mut ring: [f32], previous: u64, at: u64) -> u32 {
+    if previous == 0 || previous == at { return 0 }
+    let frames = ring.len() / 2
+    let gap = std.num.max(previous, at) - std.num.min(previous, at)
+    if gap >= 24000 || gap >= frames {
+        for sample in mut ring { sample = 0.0 }
+        return 1
+    }
+    if at > previous {
+        for i in previous..at {
+            let pos = (i % frames) * 2
+            ring[pos] = 0.0
+            ring[pos + 1] = 0.0
+        }
+    }
+    0
+}
+
+// Interleaved float stereo. The producer queues by absolute device tick,
+// leaving zeroes where a late packet was skipped. The consumer clears each
+// frame it reads. This ring holds at most six seconds, independent of uptime.
+@export("bl_enqueue")
+pub fn enqueue(mut ring: [f32], played: u64, start: u64, samples: [f32]) -> u32 {
+    let frames = ring.len() / 2
+    let count = samples.len() / 2
+    if frames == 0 || count > frames || start + count > played + frames { return 0 }
+    let first = std.num.max(played, start)
+    if first >= start + count { return 0 }
+    for i in first..start + count {
+        let out = i % frames * 2
+        let src = (i - start) * 2
+        ring[out] = samples[src]
+        ring[out + 1] = samples[src + 1]
+    }
+    1
+}
+
+@export("bl_render")
+pub fn render_frames(mut ring: [f32], start: u64, gain: f32, mut out: [f32]) {
+    let frames = ring.len() / 2
+    if frames == 0 { return }
+    for i in 0u64..out.len() / 2 {
+        let src = (start + i) % frames * 2
+        out[2 * i] = ring[src] * gain
+        out[2 * i + 1] = ring[src + 1] * gain
+        ring[src] = 0.0
+        ring[src + 1] = 0.0
+    }
+}
+
+test "device delivery trims late prefixes and never replays old frames on wrap" {
+    let ring = [0.0f32; 8]
+    let out = [0.0f32; 6]
+    let samples = [1.0f32, 1.0, 0.5, 0.5, 0.25, 0.25]
+    assert enqueue(mut ring, 3, 2, samples) == 1
+    assert enqueue(mut ring, 3, 6, samples) == 0
+    render_frames(mut ring, 3, 0.5, mut out)
+    assert out[0] == 0.25 && out[3] == 0.125 && out[5] == 0.0
+    render_frames(mut ring, 7, 1.0, mut out)
+    assert out[0] == 0.0 && out[3] == 0.0
+    assert device_tick(125000, 125007) == 125000
+    assert device_tick(125000, 130000) == 130000
+    assert enqueue(mut ring, 3, 3, samples) == 1
+    assert realign(mut ring, 3, 5) == 0
+    assert ring[6] == 0.0 && ring[0] == 0.0 && ring[2] == 0.25
+    assert realign(mut ring, 5, 80000) == 1 && ring[2] == 0.0
+    assert wait_ms(Receiver { next: 240000 }, 48000) == 2000
+}

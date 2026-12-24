@@ -1,0 +1,39 @@
+namespace playout
+
+// BRP/1 uses one station sample clock for cues, joins and DJ changes.
+// The host checks the catalog and input ranges before crossing the ABI.
+@export("brp_cycle")
+pub fn cycle(now: u64, epoch: u64, period: u64) -> u64 {
+    if period == 0 || now < epoch { return 0 }
+    epoch + (now - epoch) / period * period
+}
+
+// Packet zero begins `skip` samples before the first audible sample.
+// Warm a new decoder with up to 160 ms. A contiguous read needs no overlap.
+@export("brp_first")
+pub fn first(elapsed: u64, skip: u64, warm: u64) -> u64 {
+    let packet = (elapsed + skip) / 960
+    if warm == 0 { return packet }
+    if packet < 8 { 0 } else { packet - 8 }
+}
+
+@export("brp_limit")
+pub fn limit(elapsed_end: u64, skip: u64) -> u64 {
+    (elapsed_end + skip + 959) / 960
+}
+
+// Booking a source or looking up a byte range must never renew a grant.
+@export("brp_cut")
+pub fn book_cut(now: u64, promised: u64) -> u64 {
+    let earliest = now + 36_000
+    if promised > earliest { promised } else { earliest }
+}
+
+// A late listener can use the last eight packets as decoder history.
+// The station sends only the suffix that may still help at this instant.
+@export("brp_replay")
+pub fn replay(now: u64, next: u64, available: u64) -> u64 {
+    let oldest = now - smaller(now, 8 * 960)
+    if next <= oldest { return 0 }
+    smaller(smaller(available, 32), (next - oldest + 959) / 960)
+}

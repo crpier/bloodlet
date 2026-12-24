@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export ANDROID_HOME=${ANDROID_HOME:-"$HOME/.local/share/android"}
+export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-"$ANDROID_HOME/ndk/27.1.12297006"}
+blood=${BLOOD:-"$HOME/.blood/bin/blood"}
+server=${BLOODLET_SOURCE:-"../server"}
+libs=$PWD/build/libs/arm64-v8a
+mkdir -p "$libs" build/{core,deps,notices}
+cp "$server"/{clock,receiver,listener,visuals}.blood ../brp/ring.blood core/*.blood build/core/
+cp ../brp/package.blood.in build/core/package.blood
+cp ../LICENSE build/notices/bloodlet.txt
+cp ../desktop/LICENSE build/notices/desktop.txt
+(
+    cd build/core
+    "$blood" check
+    "$blood" test
+    "$blood" build bloodlet --release --emit cdylib --emit-header radio.h --target android-arm64 -o "$libs/libradio.so"
+)
+
+archive=build/deps/opus-1.5.2.tar.gz
+if [[ ! -f $archive ]]; then
+    curl --fail --location --retry 2 -o "$archive.part" https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz
+    mv "$archive.part" "$archive"
+fi
+echo "65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1  $archive" | sha256sum --check
+if [[ ! -d build/deps/opus-1.5.2 ]]; then tar xzf "$archive" -C build/deps; fi
+cp build/deps/opus-1.5.2/COPYING build/notices/opus.txt
+cmake -S build/deps/opus-1.5.2 -B build/opus -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -ffile-prefix-map=$PWD=." \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF
+cmake --build build/opus --target opus --parallel 8
+cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+"$cc" -std=c17 -O2 -Wall -Wextra -Wno-unused-parameter -Werror -fPIC -shared \
+    -Ibuild/core -Ibuild/deps/opus-1.5.2/include core/bridge.c build/opus/libopus.a \
+    -L"$libs" -lradio -lm -Wl,-z,defs,-z,max-page-size=16384,--exclude-libs,ALL -o "$libs/libreceiver.so"

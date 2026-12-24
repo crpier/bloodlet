@@ -1,0 +1,17 @@
+/build/
+/build-*/
+/.cache/
+/.local/
+.env*
+*.env
+*.ini
+*.backup
+*.pem
+*.key
+*.mp3
+*.flac
+*.opus
+*.brp
+*.wav
+*.m3u*
+*.pls

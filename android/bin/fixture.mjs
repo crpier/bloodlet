@@ -1,0 +1,64 @@
+// Run with Node 22+ against a built local Bloodlet checkout. Digital silence
+// only. The optional control commands read stdin; no admin endpoint is added.
+import {execFileSync} from "node:child_process";
+import {mkdtemp, rm} from "node:fs/promises";
+import {randomBytes} from "node:crypto";
+import {resolve} from "node:path";
+import {createInterface} from "node:readline";
+import {pathToFileURL} from "node:url";
+
+process.chdir(process.env.BLOODLET_SOURCE || resolve(import.meta.dirname,"../../server"));
+const {start}=await import(pathToFileURL(resolve("tools/local.mjs")));
+const dir=await mkdtemp(".local/android-");
+const files=["First Light","Drift","Blue Hour","Afterglow"].map((title,i)=>{
+  const file=`${dir}/${i}.mp3`;
+  execFileSync("ffmpeg",["-nostdin","-loglevel","error","-f","lavfi","-i","anullsrc=r=44100:cl=stereo",
+    "-t","12","-metadata",`title=${title}`,"-metadata","artist=Signal Check",
+    "-metadata",`album=Volume ${i+1}`,"-c:a","libmp3lame",file]);
+  return file;
+});
+const guest=process.argv.includes("--guest");
+// Serve distinct test pictures through the authenticated artwork endpoint.
+// Leave some rows without a picture to exercise the vinyl fallback too.
+const colors=["ff7246","42d7cc","d991ff","f6c55e","568bfb","f77aa9"];
+const covers=colors.map((color,i)=>{
+  const file=`${dir}/test-${i}.png`;
+  execFileSync("ffmpeg",["-nostdin","-loglevel","error","-f","lavfi","-i",
+    `gradients=s=384x384:seed=${i}:t=${1+i%4}:n=4:c0=fff4cd:c1=${color}:c2=1b1638:c3=${color}`,
+    "-frames:v","1",file]);
+  return file;
+});
+const names=["North","South","East","West","Harbor","Solstice","Coast","Arcade","Dusk","Dawn","Summit",
+  "Lighthouse","Nightfall","Bay","Horizon","Valley","Legacy"];
+const stations=names.map((name,i)=>({
+  id:name.toLowerCase(),name,files,epoch_ms:1767225600000+i*12000,
+  brp:name!=="Legacy",access:guest?"public":"restricted",artwork:i===6?undefined:covers[i%covers.length]
+}));
+const config={stations,users:[{name:"listener",secret:"PASS",limit:1},{name:"admin",secret:"ADMIN"}],
+  roles:[{name:"listen",permissions:["listen"]},{name:"ops",permissions:["monitor","manage","disconnect"]}],
+  grants:[{user:"listener",role:"listen",server:true},{user:"admin",role:"ops",server:true}]};
+const admin=randomBytes(16).toString("hex");
+const pass=randomBytes(5).toString("hex");
+const server=await start({port:19071,config,privateOnly:!guest,secrets:{PASS:pass,ADMIN:admin}});
+const headers={Authorization:"Basic "+Buffer.from(`admin:${admin}`).toString("base64"),"X-Bloodlet":"admin"};
+console.log(JSON.stringify({origin:server.origin,user:"listener",pass}));
+const input=createInterface({input:process.stdin});
+const streams=new Map();
+for (const signal of ["SIGINT","SIGTERM"]) process.once(signal,()=>input.close());
+try {
+  for await (const command of input) {
+    if (command==="quit") break;
+    const url=server.origin+"/api/admin/sessions";
+    const sessions=await (await fetch(url,{headers})).json();
+    if (command==="disconnect") {
+      for (const {id} of sessions) await fetch(url+"/"+id,{method:"DELETE",headers});
+    }
+    console.log(JSON.stringify(sessions.map(({id,station,format,bytes})=>{
+      if (!streams.has(id)) streams.set(id,streams.size+1);
+      return {station,format,bytes,stream:streams.get(id)};
+    })));
+  }
+} finally {
+  await server.runtime.dispose();
+  await rm(dir,{recursive:true});
+}

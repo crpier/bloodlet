@@ -1,0 +1,115 @@
+namespace bloodlet
+
+@derive(std.Json)
+pub struct Station {
+    id: str
+    name: str
+    epoch_ms: u64
+    files: Vec<str> = []
+    directory: str = ""
+    playlist: str = ""
+    fallback: str = ""
+    artwork: str = ""
+    rotation: str = "sequential"
+    seed: u64 = 1
+    access: str = "restricted"
+    listed: bool = true
+    limit: u64 = 0
+    history: u64 = 100
+    // BRP requires an aligned offline Opus copy for every recording.
+    brp: bool = false
+    demo: bool = false
+}
+
+@derive(std.Json)
+pub struct User {
+    name: str
+    // Name of a publisher environment variable, never a password.
+    secret: str
+    groups: Vec<str> = []
+    limit: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Role {
+    name: str
+    permissions: Vec<str>
+}
+
+@derive(std.Json)
+pub struct Grant {
+    role: str
+    user: str = ""
+    group: str = ""
+    stations: Vec<str> = []
+    server: bool = false
+}
+
+@derive(std.Json)
+pub struct Radio {
+    stations: Vec<Station>
+    users: Vec<User> = []
+    roles: Vec<Role> = []
+    grants: Vec<Grant> = []
+    limit: u64 = 0
+    failures_per_minute: u64 = 8
+    analytics: bool = true
+    burst_seconds: u64 = 3
+    lag_seconds: u64 = 30
+    stall_seconds: u64 = 15
+}
+
+pub fn radio() -> Radio {
+    Radio { stations: [Station {
+        id: "after-hours",
+        name: "After Hours",
+        epoch_ms: 1_767_225_600_000,
+        files: [".local/demo/side-a.mp3", ".local/demo/side-b.mp3", ".local/demo/side-c.mp3"],
+        demo: true,
+        access: "public",
+    }, Station {
+        id: "daybreak",
+        name: "Daybreak",
+        epoch_ms: 1_767_225_600_000,
+        files: [".local/demo/side-d.mp3", ".local/demo/side-e.mp3", ".local/demo/side-a.mp3"],
+        rotation: "shuffle",
+        seed: 77,
+        demo: true,
+        access: "public",
+    }] }
+}
+
+// Optional administrative account for the local runner. Actual releases
+// provision their users through radio() and the offline publisher.
+pub fn demo_console() -> Radio {
+    let config = radio()
+    config.users.push(User { name: "admin", secret: "BLOODLET_ADMIN_PASSWORD" })
+    config.roles.push(Role { name: "operator", permissions: ["monitor", "manage", "disconnect"] })
+    config.grants.push(Grant { role: "operator", user: "admin", server: true })
+    config
+}
+
+// Optional fixture for staging tests. Supply two silent MP3s and test accounts.
+pub fn preflight() -> Radio {
+    Radio {
+        stations: [Station {
+            id: "signal-check", name: "Signal check",
+            epoch_ms: 1_767_225_600_000,
+            files: [".local/blank-a.mp3", ".local/blank-b.mp3"],
+            brp: true,
+            limit: 3,
+        }],
+        users: [
+            User { name: "listener", secret: "STAGING_LISTENER", limit: 2 },
+            User { name: "monitor", secret: "STAGING_MONITOR" },
+        ],
+        roles: [
+            Role { name: "listener", permissions: ["listen"] },
+            Role { name: "monitor", permissions: ["monitor", "disconnect"] },
+        ],
+        grants: [
+            Grant { user: "listener", role: "listener", stations: ["signal-check"] },
+            Grant { user: "monitor", role: "monitor", server: true },
+        ],
+    }
+}

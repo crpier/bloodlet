@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Offline integration test: feed numbered frames through live BRP scheduling
+# and check both channels at the AudioTrack boundary. No audio device needed.
+set -euo pipefail
+cd "$(dirname "$0")/../build/core"
+"${BLOOD:-$HOME/.blood/bin/blood}" build bloodlet --release --emit staticlib --emit-header test.h -o test.a
+cc -std=c17 -O2 -Wall -Werror -I. ../../core/timing_test.c test.a -lm -lpthread -ldl -o timing_test
+./timing_test

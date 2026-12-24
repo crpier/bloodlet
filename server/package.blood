@@ -1,0 +1,6 @@
+Package {
+    name: "bloodlet"
+    version: "0.1.0"
+    entry: "bloodlet.main"
+    ffi: Ffi { symbols: ["bl_*"] }
+}

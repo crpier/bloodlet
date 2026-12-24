@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Exercise a freshly installed build on a disposable Android emulator."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+root = Path(__file__).resolve().parents[1]
+sdk = Path(os.environ.get("ANDROID_HOME", Path.home() / ".local/share/android"))
+serial = os.environ.get("ANDROID_SERIAL", "")
+if not re.fullmatch(r"emulator-\d+", serial):
+    sys.exit("Set ANDROID_SERIAL to a disposable emulator. This clears its Bloodlet app data.")
+package = "org.bloodlet.radio"
+
+
+def adb(*args):
+    return subprocess.check_output([sdk / "platform-tools/adb", "-s", serial, *args], timeout=30)
+
+
+def shell(*args):
+    return adb("shell", *args).decode().strip()
+
+
+def screen():
+    raw = adb("exec-out", "uiautomator", "dump", "/dev/tty")
+    return list(ET.fromstring(raw.split(b"</hierarchy>")[0] + b"</hierarchy>").iter("node"))
+
+
+def find(name):
+    for node in screen():
+        if name in (node.get("text"), node.get("content-desc")):
+            return node
+    raise AssertionError(f"Missing control: {name}")
+
+
+def tap(name):
+    node = find(name) if isinstance(name, str) else name
+    x, y, right, bottom = map(int, re.findall(r"\d+", node.get("bounds")))
+    shell("input", "tap", str((x+right)//2), str((y+bottom)//2))
+
+
+def sessions(command="sessions"):
+    fixture.stdin.write(command + "\n")
+    fixture.stdin.flush()
+    return json.loads(fixture.stdout.readline())
+
+
+def expect(station):
+    deadline = time.monotonic() + 10
+    while True:
+        rows = sessions()
+        assert all(row["format"] == "brp" for row in rows), rows
+        if not station and not rows:
+            return
+        if len(rows) == 1 and rows[0]["station"] == station and rows[0]["bytes"] > 0:
+            return rows[0]["bytes"]
+        if time.monotonic() >= deadline:
+            raise AssertionError((station, rows))
+        time.sleep(.15)
+
+
+def shot(name):
+    (root / "build" / f"{name}.png").write_bytes(adb("exec-out", "screencap", "-p"))
+
+
+def swipe(x1, y1, x2, y2):
+    size = shell("wm", "size").split()[-1]
+    width, height = map(int, size.split("x"))
+    shell("input", "swipe", str(int(x1*width)), str(int(y1*height)),
+          str(int(x2*width)), str(int(y2*height)), "350")
+
+
+def launch():
+    shell("am", "start", "-W", "-a", "android.intent.action.MAIN",
+          "-c", "android.intent.category.LAUNCHER", "-n", package + "/.MainActivity")
+
+
+def restart():
+    shell("am", "force-stop", package)
+    launch()
+
+
+def sign_in(remember=True):
+    nodes = screen()
+    fields = [n for n in nodes if n.get("class") == "android.widget.EditText"]
+    assert len(fields) == 2 and fields[1].get("password") == "true"
+    checkbox = next(n for n in nodes if n.get("text") == "Stay signed in")
+    assert checkbox.get("checked") == "true"
+    if not remember:
+        tap(checkbox)
+    tap(fields[0])
+    shell("input", "text", config["user"])
+    tap(fields[1])
+    shell("input", "text", config["pass"])
+    shell("input", "keyevent", "ENTER")
+    find("Stations: North")
+    assert not sessions()
+
+
+assert shell("getprop", "ro.kernel.qemu") == "1"
+adb("install", "-r", root / "build/outputs/apk/debug/Bloodlet-debug.apk")
+assert shell("pm", "clear", package) == "Success"
+shell("input", "keyevent", "KEYCODE_WAKEUP")
+shell("wm", "dismiss-keyguard")
+adb("reverse", "tcp:19071", "tcp:19071")
+guest = "--guest" in sys.argv
+fixture = subprocess.Popen(["node", root / "bin/fixture.mjs", *(["--guest"] if guest else [])], stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, text=True)
+try:
+    config = json.loads(fixture.stdout.readline())
+    launch()
+    tap("https://radio.example.org")
+    shell("input", "text", config["origin"])
+    shell("input", "keyevent", "ENTER")
+    if guest:
+        find("Stations: North")
+        assert not sessions()
+        restart()
+        expect("north")
+        tap("Account")
+        tap("Disconnect")
+        expect(None)
+        restart()
+        find("Connect")
+        assert not sessions()
+        print("PASS: guest autoplay and disconnect")
+        sys.exit(0)
+    sign_in()
+    restart()
+    expect("north")
+    find("Stations: North")
+    find("Tune out")
+    find("Up next")
+    shot("player")
+    original = sessions()[0]["stream"]
+    swipe(.12, .48, .82, .48)
+    find("Close stations")
+    pid = shell("pidof", package)
+    def thumbnail_stats():
+        log = adb("logcat", "-d", "--pid", pid, "-s", "BloodletArt:D").decode()
+        return [tuple(map(int, row)) for row in re.findall(r"open ready=(\d+) rows=(\d+) bytes=(\d+)", log)]
+
+    # Recorded synchronously at the start of the first swipe, before loading
+    # anything for the opened list. North uses player art; Coast has no cover.
+    ready, rows, size = thumbnail_stats()[0]
+    assert ready == 10 and rows == 11 and 0 < size <= 2 * 1024 * 1024, (ready, rows, size)
+    print(f"Before first swipe: {ready} other covers ready, {size} bytes of cached thumbnails")
+    nodes = screen()
+    assert sum(n.get("content-desc", "").startswith("Cover: ") for n in nodes) >= 6
+    assert sum(n.get("content-desc") == "Playing" for n in nodes) == 1
+    shot("sidebar")
+    shell("input", "keyevent", "BACK")
+    find("Stations: North")
+    tap("Stations: North")
+    find("Close stations")
+    swipe(.43, .81, .43, .21)
+    find("Summit")
+    assert "Legacy" not in [n.get("text") for n in screen()]
+    swipe(.78, .5, .15, .5)
+    find("Stations: North")
+    swipe(.18, .46, .78, .46)
+    swipe(.36, .18, .36, .86)
+    find("North")
+    assert sessions()[0]["stream"] == original
+    tap("South")
+    find("Stations: South")
+    find("Tune in")
+    tap("Stations: South")
+    find("Playing")
+    shot("preview-sidebar")
+    tap("Close stations")
+    find("Stations: South")
+    assert all(rows <= 12 and size <= 2 * 1024 * 1024 for _, rows, size in thumbnail_stats())
+    print("PASS: station pictures, horizontal swipe, vertical scroll, Back, preview and tap controls")
+    # Reopening during a preview must preserve the very same stream.
+    before = sessions()[0]["stream"]
+    shell("input", "keyevent", "HOME")
+    launch()
+    find("Stations: South")
+    expect("north")
+    assert sessions()[0]["stream"] == before
+    tap("Tune in")
+    expect("south")
+    shell("input", "keyevent", "HOME")
+    first = expect("south")
+    # Span at least two station transitions and several ring wraps. Count
+    # device underruns separately from HTTP delivery and media state.
+    pid = shell("pidof", package)
+    time.sleep(30)
+    assert expect("south") > first
+    assert "Signal Check · South" in shell("dumpsys", "media_session")
+    shell("cmd", "media_session", "dispatch", "pause")
+    expect(None)
+    # The server releases its slot before the last blocking write returns.
+    # Wait for the output summaries from both the switch and the pause.
+    logs = adb("logcat", "-m", "2", "--pid", pid, "-s", "BloodletAudio:D").decode()
+    outputs = [(int(n), int(m)) for n, m in re.findall(r"frames=(\d+) underruns=(\d+)", logs)]
+    assert outputs and outputs[-1][0] >= 29 * 48000, outputs
+    assert outputs[-1][1] == 0, outputs
+    print(f"AudioTrack: {outputs[-1][0]} stereo frames, zero underruns in background test")
+    shell("cmd", "media_session", "dispatch", "play")
+    expect("south")
+    sessions("disconnect")
+    expect(None)
+    shell("am", "start", "-W", "-n", package + "/.MainActivity")
+    find("Disconnected. Check your account.")
+    find("Tune in")
+    assert not sessions()
+    print("PASS: Basic sign-in, BRP filtering and playback, preview, switch, background, media keys, revocation")
+    # A failed anonymous probe must leave the saved login available for retry.
+    adb("reverse", "--remove", "tcp:19071")
+    try:
+        restart()
+        find("Couldn’t open this Bloodlet server.")
+    finally:
+        adb("reverse", "tcp:19071", "tcp:19071")
+    tap("Connect")
+    expect("south")
+    find("Stations: South")
+    tap("Tune out")
+    expect(None)
+    shell("input", "keyevent", "HOME")
+    launch()
+    expect("south")
+    tap("Tune out")
+    expect(None)
+    restart()
+    expect("south")
+    find("Stations: South")
+    tap("Account")
+    tap("Sign out")
+    expect(None)
+    find("Connect")
+    restart()
+    tap("Connect")
+    sign_in(remember=False)
+    restart()
+    find("Connect")
+    print("PASS: cold and warm autoplay, uninterrupted preview, offline retry, last station, sign-out and opt-out")
+except Exception:
+    shot("test-failure")
+    raise
+finally:
+    shell("am", "force-stop", package)
+    adb("reverse", "--remove", "tcp:19071")
+    fixture.communicate("quit\n", timeout=15)

@@ -1,0 +1,114 @@
+namespace bloodlet
+
+// All presentations share the 48 kHz BRP timebase. Round once per
+// recording, never once per frame (particularly important at 44.1 kHz).
+@export("bl_ticks")
+pub fn wasm_ticks(samples: u64, hz: u64) -> u64 { ticks(samples, hz) }
+
+pub fn ticks(samples: u64, hz: u64) -> u64 {
+    if hz == 0 { return 0 }
+    (samples * 48000 + hz / 2) / hz
+}
+
+@export("bl_cycle")
+pub fn cycle(now: u64, epoch: u64, period: u64) -> u64 {
+    if now < epoch || period == 0 { return epoch }
+    now - (now - epoch) % period
+}
+
+// `ends` is the strictly increasing vector of exclusive track ends.
+@export("bl_track")
+pub fn track_at(elapsed: u64, ends: [u64]) -> u64 {
+    let lo = 0u64
+    let hi = ends.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ends[mid] <= elapsed { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@export("bl_mp3_frame")
+pub fn mp3_frame(elapsed: u64, hz: u64) -> u64 {
+    let frame = elapsed * hz / (48000 * 1152)
+    if ticks((frame + 1) * 1152, hz) <= elapsed { frame + 1 } else { frame }
+}
+
+@export("bl_opus_first")
+pub fn opus_first(elapsed: u64, skip: u64, warm: u64) -> u64 {
+    let packet = (elapsed + skip) / 960
+    if warm == 0 { return packet }
+    if packet < 8 { 0 } else { packet - 8 }
+}
+
+// Fisher-Yates over tracks or whole album groups. Reconstruct any cycle
+// directly, without replaying prior cycles or depending on isolate state.
+@overflow(wrap)
+@export("bl_shuffle")
+pub fn shuffle(mut order: [u64], seed: u64, cycle_number: u64) {
+    let state = seed + cycle_number * 0x9e3779b97f4a7c15u64
+    let size = order.len()
+    while size > 1 {
+        state = state + 0x9e3779b97f4a7c15u64
+        let x = state
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebu64
+        let j = (x ^ (x >> 31)) % size
+        size = size - 1
+        let tmp = order[size]
+        order[size] = order[j]
+        order[j] = tmp
+    }
+}
+
+// Access codes: 0 restricted, 1 signed in, 2 public. Unknown codes deny.
+@export("bl_listen")
+pub fn listen(access: u64, signed_in: u64, grant: u64) -> u64 {
+    if access == 2 { return 1 }
+    if signed_in == 1 && (access == 1 || (access == 0 && grant == 1)) { return 1 }
+    0
+}
+
+test "deterministic permutation and station access" {
+    let a = [0u64, 1u64, 2u64, 3u64, 4u64]
+    let b = [0u64, 1u64, 2u64, 3u64, 4u64]
+    shuffle(mut a, 17, 10000000)
+    shuffle(mut b, 17, 10000000)
+    for i in 0u64..5 {
+        assert a[i] == b[i]
+        assert a[i] < 5
+        for j in 0u64..i { assert a[i] != a[j] }
+    }
+    assert listen(0, 1, 0) == 0
+    assert listen(0, 1, 1) == 1
+    assert listen(1, 0, 1) == 0
+    assert listen(2, 0, 0) == 1
+    assert listen(3, 1, 1) == 0
+}
+
+test "one shared rotation after silence, wraparound and days of downtime" {
+    let ends = [100017u64, 216208u64, 312941u64]
+    let epoch = 84_000_000_000_000u64
+    for loops in [0u64, 1u64, 900000u64] {
+        let start = epoch + loops * ends[2]
+        for at in [0u64, 100016u64, 100017u64, 160000u64, 216208u64, 312940u64] {
+            let origin = cycle(start + at, epoch, ends[2])
+            assert origin == start
+            let expected = if at < ends[0] { 0u64 } else if at < ends[1] { 1u64 } else { 2u64 }
+            assert track_at(start + at - origin, ends) == expected
+        }
+    }
+}
+
+test "frame boundaries round trip without accumulating drift" {
+    for hz in [32000u64, 44100u64, 48000u64] {
+        for i in 1u64..10000 {
+            let start = ticks(i * 1152, hz)
+            assert mp3_frame(start, hz) == i
+            assert mp3_frame(start - 1, hz) == i - 1
+        }
+    }
+    assert opus_first(240000, 312, 1) == 242
+    assert opus_first(647, 312, 1) == 0
+    assert opus_first(648, 312, 0) == 1
+}

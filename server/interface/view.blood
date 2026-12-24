@@ -1,0 +1,52 @@
+namespace directory
+
+// Project ui.web's accessibility labels into native browser controls.
+// The host supplies only station names that the HTTP API authorized.
+struct Model { stations: Vec<str>, playing: bool, muted: bool }
+@derive(Copy)
+enum Action { Tune(u64), Play, Volume }
+
+fn transport(playing: bool) -> str {
+    if playing { "Tune out" } else { "Tune in" }
+}
+
+test "transport action describes the next operation" {
+    assert transport(false) == "Tune in"
+    assert transport(true) == "Tune out"
+}
+
+fn draw(model: Model, mut v: ui.View<Action>) {
+    v.col("radio", ui.Box {}) { mut v =>
+        v.button("play", transport(model.playing), .Play)
+        v.button("mute", if model.muted { "Unmute" } else { "Mute" }, .Volume)
+        for i in 0u64..model.stations.len() {
+            v.button("station-$i", model.stations[i], .Tune(i))
+        }
+    }
+}
+
+fn on(mut _model: Model, move _action: Action, move cmds: ui.Cmds<Action>) -> ui.Cmds<Action> {
+    cmds
+}
+
+@export("bl_controls")
+pub fn controls(names: [u8], flags: u64, mut out: [u8]) -> u64 {
+    let text = try { std.text.from_utf8_slice(names)? } catch { std.Malformed { .. } => return 0 }
+    let model = Model { stations: text.lines(), playing: flags % 2 == 1, muted: flags / 2 == 1 }
+    let surface = ui.web.Surface.open<Action>(640.0, 100000.0, true)
+    let frame = surface.step_with(mut model, 1, 0, 0, 0, 0, draw, on)
+    let names_len = frame.name_bytes.to_u64()
+    if names_len + frame.controls.to_u64() > out.len() { return 0 }
+    let cursor = 0u64
+    let labels = surface.win.a11y.curr.name_bytes()
+    for node in surface.controls {
+        let at = node.label_at.to_u64()
+        for i in at..at + node.label_len.to_u64() {
+            out[cursor] = labels[i]
+            cursor += 1
+        }
+        out[cursor] = 10
+        cursor += 1
+    }
+    cursor
+}

@@ -1,0 +1,140 @@
+namespace bloodlet
+
+// Accessible DOM surface. The browser host binds its audio and network
+// objects once; track updates never recreate the media element.
+@export("bl_layout")
+pub fn layout(mut out: [u8]) -> u64 {
+    let markup = r#"<header>
+  <a class="brand" href="/" aria-label="Bloodlet stations"><svg viewBox="0 0 36 42" aria-hidden="true"><path fill="currentColor" d="M18 1C14 9 2 17 2 26a16 16 0 0 0 32 0C34 17 22 9 18 1Z"/><path d="M9 25v3m6-9v14m6-17v13m6-6v4" stroke="var(--base)" stroke-width="3" stroke-linecap="round"/></svg>bloodlet</a>
+  <nav id="account"><a href="/" id="browse" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Stations</a><!--account--></nav>
+  <form id="logout" method="post" action="/admin/logout" hidden><button type="submit">Sign out</button></form>
+</header>
+<main>
+  <!--directory-->
+  <section id="console" hidden>
+    <div class="section-title"><h1>On air</h1><button id="refresh">Refresh</button></div>
+    <p id="totals" role="status"></p>
+    <h2>Stations</h2><ul id="health"></ul>
+    <h2>Listeners</h2><ul id="sessions"></ul>
+    <section id="accounts" hidden><h2>Accounts</h2><ul id="users"></ul></section>
+    <p id="notice" role="alert"></p>
+    <dialog id="login-dialog" aria-labelledby="edit-title">
+      <form class="credentials" id="edit-login" method="post">
+        <h2 id="edit-title">Edit login</h2>
+        <label>Username<input id="edit-name" autocomplete="off" maxlength="128" required></label>
+        <label>New password<input type="password" id="edit-password" autocomplete="new-password" placeholder="Leave blank to keep current" maxlength="1024"></label>
+        <label>Confirm password<input type="password" id="confirm-password" autocomplete="new-password" maxlength="1024"></label>
+        <p id="edit-hint"></p>
+        <p role="alert" id="edit-error"></p>
+        <div><button id="cancel-login" type="button">Cancel</button><button type="submit" id="save-login">Save login</button></div>
+      </form>
+    </dialog>
+  </section>
+  <a id="listening" hidden>
+    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10v4m4-8v12m4-15v18m4-14v10m4-7v4"/></svg>
+    <span></span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+  </a>
+  <section class="deck" aria-label="Radio player" hidden>
+    <button class="sleeve" id="enlarge" aria-label="View album artwork" aria-haspopup="dialog">
+      <img id="cover" alt="" width="480" height="480" hidden>
+    </button>
+    <div class="panel">
+      <a id="return-player"><span></span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg></a>
+      <div class="station">
+        <label class="tuner">
+          <span id="station-name" aria-hidden="true"></span>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+          <select id="station" aria-label="Station"></select>
+        </label>
+      </div>
+      <div aria-live="polite"><h1 id="title"></h1><div class="credit"><span id="artist"></span><span id="album"></span></div></div>
+      <div class="timeline">
+        <canvas id="wave" aria-hidden="true"></canvas>
+        <div class="times"><time id="elapsed">0:00</time><time id="duration"></time></div>
+      </div>
+      <div class="controls">
+        <button id="play" aria-label="Tune in"><svg aria-hidden="true" viewBox="0 0 60 60">
+          <defs>
+            <clipPath id="liquid"><path class="water"/></clipPath>
+            <path id="drop-icon" stroke-width="2.35" d="M30 16C26 22.4 19.8 27.1 19.8 33.6a10.2 10.2 0 0 0 20.4 0C40.2 27.1 34 22.4 30 16Z"/>
+          </defs>
+          <circle class="echo" cx="30" cy="30" r="30" opacity="0"/>
+          <g class="disc">
+            <circle cx="30" cy="30" r="29.5" fill='#211b1d' stroke-width="1"/>
+            <use href='#drop-icon' stroke='#ff9484'/>
+            <use href='#drop-meter' stroke='#ff9484'/>
+            <g clip-path="url(#liquid)">
+              <circle cx="30" cy="30" r="30" stroke="none" fill="currentColor"/>
+              <g stroke='#211111'>
+                <use href='#drop-icon'/>
+                <g id="drop-meter" class="meter" opacity="0" stroke-width="2.05">
+                  <path d="M24.9 33v2.5"/><path d="M28.3 30.5v7.4"/><path d="M31.7 28.3v8.4"/><path d="M35.1 32v3.2"/>
+                </g>
+              </g>
+            </g>
+          </g>
+          <g class="drip" stroke="none" fill="currentColor">
+            <path class="neck"/><path class="bead"/>
+            <g class="splash" opacity="0">
+              <ellipse cx="30" cy="86" fill="none" stroke="currentColor"/>
+              <circle r="1.25"/><circle r="1.05"/><circle r=".8"/>
+            </g>
+          </g>
+        </svg></button>
+        <button id="mute" aria-label="Mute"><svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3z"/><path class="sound" d="M16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/><path class="quiet" d="m16 10 5 5m0-5-5 5"/></svg></button>
+        <input id="volume" type="range" min="0" max="100" value="65" aria-label="Volume">
+        <span id="level" aria-hidden="true">65%</span>
+        <button id="outside" popovertarget="links" aria-label="Open in player" title="Open in player"><span>Open in player</span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6L10 14m0-9H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5"/></svg></button>
+        <div popover id="links"><button id="copy">Copy stream URL</button><a id="playlist" download>Download playlist</a></div>
+      </div>
+      <small id="status" role="status"></small>
+    </div>
+  </section>
+  <div class="schedule" hidden>
+    <section aria-labelledby="next">
+      <h2 id="next"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18M3 11h10M3 17h7"/><path d="m16 13 6 4-6 4z" fill="currentColor"/></svg>Up next</h2>
+      <ol id="upcoming"></ol>
+    </section>
+    <section aria-labelledby="recent">
+      <h2 id="recent"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2.4 8M3 4v6h6M12 7v5l3 2"/></svg>Recently played</h2>
+      <ol id="tracks"></ol>
+      <p id="no-recent" hidden>No previous tracks yet.</p>
+    </section>
+  </div>
+  <dialog id="art-view" aria-labelledby="art-label">
+    <div id="art-frame"></div>
+    <div class="caption"><div><strong id="art-label"></strong><p id="art-artist"></p></div>
+      <button id="close-art" aria-label="Close artwork" autofocus><svg viewBox="0 0 24 24"><path d="M5 5l14 14m0-14L5 19"/></svg></button>
+    </div>
+  </dialog>
+</main>"#
+    if out.len() < markup.len() { return 0 }
+    for i in 0u64..markup.len() { out[i] = markup.byte(i) }
+    markup.len()
+}
+
+@export("bl_progress")
+pub fn progress(now: u64, start: u64, end: u64) -> u64 {
+    if now <= start || end <= start { return 0 }
+    if now >= end { return 10000 }
+    (now - start) * 10000 / (end - start)
+}
+
+// Preserve the per-packet ABI for open directory tabs that loaded the earlier
+// player.js and fetch Wasm on their first click. New players use bl_schedule.
+@export("bl_playable")
+pub fn playable(pts: u64, start: u64, end: u64, output: u64, until: u64) -> u64 {
+    let first = std.num.max(pts, std.num.max(start, output))
+    let stop = std.num.min(pts + 960, std.num.min(end, until))
+    if first >= stop { return 0 }
+    // Both fields fit in ten bits.
+    (first - pts) * 1024 + (stop - first)
+}
+
+test "browser trims pre-skip, missed prefixes, grants and final padding" {
+    assert playable(1000, 1312, 4000, 900, 5000) == 312 * 1024 + 648
+    assert playable(1000, 1312, 4000, 1412, 1600) == 412 * 1024 + 188
+    assert playable(1960, 1312, 2200, 1960, 5000) == 240
+    assert playable(1000, 1312, 4000, 1960, 5000) == 0
+    assert progress(1500, 1000, 2000) == 5000
+}

@@ -1,0 +1,151 @@
+namespace bloodlet
+
+// Keep transport state independent of Activity and Surface lifetimes. The
+// Android service owns one Listener and one Receiver per active connection.
+@export("bl_android_action")
+pub fn android_action(mut s: Listener, action: u32, value: u32) -> u64 {
+    match action {
+        4 => listener_route(mut s, value, 0),
+        5 => listener_route(mut s, value, 1),
+        _ => listener_transport(mut s, action),
+    }
+    s.shown.to_u64() * 4294967296 + s.playing.to_u64()
+}
+
+// No alternate transport: a definitive failure stops playback. A transient
+// interruption starts a fresh BRP connection with no retained audio.
+@export("bl_android_retry")
+pub fn android_retry(status: u32, started: u32, attempt: u32, jitter: f64) -> i32 {
+    if brp_failure(1, status) != 0 || status == 502 || status == 4001 { return -1 }
+    retry_delay(0, started, attempt, jitter).to_i32()
+}
+
+// [at, revision, count, warm] for the next GET. Positive return is the
+// delay before checking again, negative discards an expired clock.
+@export("bl_android_request")
+pub fn android_request(mut r: Receiver, local: u64, mut out: [u64]) -> i32 {
+    if out.len() < 4 || r.probes == 0 { return -1 }
+    let tick = local.to_f64() + r.offset
+    if tick < 0.0 || tick >= r.until.to_f64() { return -1 }
+    let now = tick.to_u64()
+    let count = plan_request(mut r, now)
+    if count < 0 { return -1 }
+    if count == 0 { return wait_ms(r, now).to_i32() }
+    out[0] = r.at.to_u64()
+    out[1] = r.revision
+    out[2] = count.to_u64()
+    out[3] = r.warm.to_u64()
+    0
+}
+
+// The ring is indexed by AudioTrack frame number. The hardware timestamp
+// estimates the local tick for frame zero, including output latency. The
+// writer may have reserved many frames since the last hardware wakeup.
+@export("bl_android_submit")
+pub fn android_submit(mut r: Receiver, mut ring: [f32], pcm: [f32], cursor: u64, epoch: u64) -> i32 {
+    let device = cursor.to_f64() / 48000.0
+    let presentation = (epoch + cursor).to_f64() + r.offset
+    if schedule_block(mut r, presentation, device, 0.0) == 0 { return 0 }
+    let start = (r.when * 48000.0 + 0.5).to_u64()
+    let first = (r.from * 48000.0 + 0.5).to_u64() * 2
+    let last = first + (r.length * 48000.0 + 0.5).to_u64() * 2
+    if first >= last || last > pcm.len() { return -1 }
+    if enqueue(mut ring, cursor, start, pcm[first..last]) == 0 { return -1 }
+    1
+}
+
+// AudioTrack accepts writes in bursts. Reading a block consumes it exactly
+// once. A short write continues with the remaining samples of that block.
+@export("bl_android_render")
+pub fn android_render(mut ring: [f32], cursor: u64, mut out: [f32]) -> u64 {
+    render_frames(mut ring, cursor, 1.0, mut out)
+    cursor + out.len() / 2
+}
+
+@export("bl_android_position")
+pub fn android_position(tick: u64, start: u64, end: u64) -> u32 {
+    if tick <= start || end <= start { return 0 }
+    if tick >= end { return 10000 }
+    ((tick - start).to_f64() * 10000.0 / (end - start).to_f64()).to_u32()
+}
+
+test "opening the app resumes the restored station once and preserves a preview" {
+    let s = Listener { stations: 3 }
+    let _restored = android_action(mut s, 4, 3)
+    let _opened = android_action(mut s, 2, 0)
+    assert s.playing == 3 && s.shown == 3 && s.tuned == 1
+    let _preview = android_action(mut s, 5, 1)
+    let _reopened = android_action(mut s, 2, 0)
+    assert s.playing == 3 && s.shown == 1 && s.preview == 1
+}
+
+test "phone previews do not retarget a headset resume" {
+    let s = Listener { stations: 3 }
+    let _a = android_action(mut s, 5, 1)
+    let _b = android_action(mut s, 5, 2)
+    let _c = android_action(mut s, 1, 0)
+    assert android_action(mut s, 2, 0) == 8589934593
+    assert android_action(mut s, 0, 0) == 8589934594
+}
+
+test "device queue and pre-roll are removed once before AudioTrack delivery" {
+    let r = Receiver { until: 500000, revision: 1 }
+    let ring = [0.0f32; 5760]
+    let block = [0.0f32; 5760]
+    assert plan_request(mut r, 100000) == 58
+    assert accept_cue(mut r, 1, 100000, 2400, 312, 0, 3, 400, 1200) == 2
+    // At 25 ms lead plus 10 ms output latency, the first useful source
+    // sample is frame 1200 + 480 + 312. It plays at writer tick 101200.
+    block[3984] = 0.25
+    block[3985] = 0.5
+    assert android_submit(mut r, mut ring, block, 0, 100480) == 1
+    let out = [0.0f32; 4]
+    render_frames(mut ring, 1199, 1.0, mut out)
+    assert out[0] == 0.0 && out[2] == 0.25 && out[3] == 0.5
+    render_frames(mut ring, 1199 + 2880, 1.0, mut out)
+    assert out[2] == 0.0 && out[3] == 0.0
+}
+
+test "AudioTrack bursts never repeat cleared frames or skip queued stereo frames" {
+    let ring = [0.0f32; 19200]
+    let chunk = [0.0f32; 960]
+    let cursor = 0u64
+    let submitted = 0u64
+    // Alternate 10 to 80 ms writes, with repeated wraps and nonzero frame
+    // markers in both channels. A silent station alone cannot detect holes.
+    for burst in 0u64..160 {
+        while submitted < cursor + 8 * 480 {
+            for i in 0u64..480 {
+                let marker = (submitted + i + 1).to_f32()
+                chunk[i * 2] = marker
+                chunk[i * 2 + 1] = -marker
+            }
+            assert enqueue(mut ring, cursor, submitted, chunk) == 1
+            submitted += 480
+        }
+        for _write in 0u64..(burst % 8 + 1) {
+            let previous = cursor
+            cursor = android_render(mut ring, cursor, mut chunk)
+            assert cursor == previous + 480
+            for i in 0u64..480 {
+                let expected = (previous + i + 1).to_f32()
+                assert chunk[i * 2] == expected && chunk[i * 2 + 1] == -expected
+            }
+        }
+    }
+    assert cursor == 345600
+}
+
+test "Android never retries denial or unavailable BRP via another transport" {
+    for code in [401u32, 403, 429, 4003, 404, 502] {
+        assert android_retry(code, 1, 0, 0.0) < 0
+    }
+    assert android_retry(0, 1, 0, 0.0) == 50
+    let r = Receiver {}
+    let out = [0u64; 4]
+    assert android_request(mut r, 100000, mut out) < 0
+    assert probe(mut r, 100.0, 1100.0, 1100.0, 100.0, 2, 300000) == 250
+    assert android_request(mut r, 100000, mut out) == 0
+    assert out[0] == 101000 && out[1] == 2 && out[2] == 58 && out[3] == 1
+    assert android_request(mut r, 299000, mut out) < 0
+}

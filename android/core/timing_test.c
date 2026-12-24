@@ -1,0 +1,64 @@
+#include "test.h"
+#include <assert.h>
+#include <stdio.h>
+
+enum { RATE = 48000, RING = 6 * RATE * 2, CHUNK = 480, DURATION = 120 * RATE };
+static float ring[RING], pcm[150 * 1920];
+
+int main(void) {
+    // Arbitrary local uptime and a production-scale clock offset. Tracks
+    // deliberately end in the middle of an Opus packet and a write.
+    const uint64_t epoch = 720000000, station = 84000000000000, length = 11 * RATE + 371;
+    bloodlet_Receiver r;
+    bl_receiver_init(&r);
+    uint64_t cursor = 0, request = 0, reply = 0, probe = 0, previous = 0, checked = 0;
+    uint64_t p[4];
+    unsigned packets = 0;
+    for (unsigned burst = 0; cursor < DURATION; ++burst) {
+        uint64_t now = epoch + (cursor > 5760 ? cursor - 5760 : 0);
+        if (now >= probe) {
+            double server = station + (now - epoch);
+            unsigned delay = bl_probe(&r, now, server, server, now, 1, server + 60 * RATE);
+            assert(delay);
+            probe = now + delay * 48;
+        }
+        if (reply && now >= reply) {
+            uint64_t at = p[0], start = station + (at - station) / length * length;
+            uint64_t first = bl_opus_first(at - start, 312, p[3]);
+            uint64_t count = (length + 312 + 959) / 960 - first;
+            if (count > p[2]) count = p[2];
+            assert(bl_cue(&r, 1, start, length, 312, first, count, 400, count * 400));
+            for (unsigned i = 0; i < count * 960; ++i) {
+                float marker = (float)(start - station + 1000 + first * 960 + i - 312);
+                pcm[2*i] = marker;
+                pcm[2*i+1] = -marker;
+            }
+            // Hardware timestamp noise must not create holes between blocks.
+            int jitter = (int)(burst * 31 % 481) - 240;
+            assert(bl_android_submit(&r, ring, RING, pcm, count * 1920, cursor, epoch + jitter) >= 0);
+            reply = 0;
+            packets += count;
+        }
+        if (!reply && now >= request) {
+            int delay = bl_android_request(&r, now, p, 4);
+            assert(delay >= 0);
+            if (delay) request = now + delay * 48;
+            else reply = now + (20 + burst * 37 % 230) * 48;
+        }
+        for (unsigned n = 0; n < 1 + burst % 8 && cursor < DURATION; ++n) {
+            float out[CHUNK * 2];
+            cursor = bl_android_render(ring, RING, cursor, out, CHUNK * 2);
+            for (unsigned i = 0; i < CHUNK; ++i) {
+                if (!previous && out[i*2] == 0) continue;
+                assert(out[i*2] == -out[i*2+1]);
+                assert(!previous || out[i*2] == previous + 1);
+                previous = out[i*2];
+                checked++;
+            }
+        }
+    }
+    assert(checked > DURATION - RATE);
+    printf("%llu consecutive stereo frames across %u packets, no skips or repeats\n",
+           (unsigned long long)checked, packets);
+    return 0;
+}

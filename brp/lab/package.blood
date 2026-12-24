@@ -1,0 +1,5 @@
+Package {
+    name: "playout"
+    entry: "playout.main"
+    ffi: Ffi { symbols: ["brp_cycle", "brp_first", "brp_limit", "brp_cut", "brp_replay"] }
+}

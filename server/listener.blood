@@ -1,0 +1,118 @@
+namespace bloodlet
+
+// One listener per document. Handles are one-based indexes into the browser's
+// authorized station list; zero is the directory (or no audio). The host reads
+// the first seven u32 fields as the presentation after each event.
+@derive(Copy)
+@repr(C)
+pub struct Listener {
+    shown: u32 = 0
+    playing: u32 = 0
+    deck: u32 = 0 // 0 hidden, 1 full, 2 docked
+    tuned: u32 = 0
+    preview: u32 = 0
+    volume: u32 = 65
+    unmuted: u32 = 65
+    previous: u32 = 0
+    stations: u32
+}
+
+@export("bl_listener_size")
+pub fn listener_size() -> u32 { std.mem.size_of<Listener>().to_u32() }
+
+@export("bl_listener_init")
+pub fn listener_init(mut s: Listener, count: u32, volume: u32, unmuted: u32) {
+    s = Listener { stations: count }
+    if unmuted > 0 && unmuted <= 100 { s.unmuted = unmuted }
+    listener_volume(mut s, volume)
+}
+
+@export("bl_volume")
+pub fn listener_volume(mut s: Listener, value: u32) {
+    if value > 100 { return }
+    s.volume = value
+    if value > 0 { s.unmuted = value }
+}
+
+@export("bl_mute")
+pub fn listener_mute(mut s: Listener) {
+    s.volume = if s.volume == 0 { s.unmuted } else { 0 }
+}
+
+fn present(mut s: Listener) {
+    if s.playing != 0 {
+        s.previous = s.playing
+        if s.deck != 1 {
+            s.shown = s.playing
+            s.deck = 2
+        }
+    }
+    s.tuned = if s.playing != 0 && s.playing == s.shown { 1 } else { 0 }
+    s.preview = if s.playing != 0 && s.playing != s.shown { 1 } else { 0 }
+}
+
+@export("bl_route")
+pub fn listener_route(mut s: Listener, target: u32, selected: u32) {
+    if target > s.stations { return }
+    if target == 0 {
+        s.deck = 0
+    } else {
+        s.shown = target
+        s.deck = 1
+        if selected != 0 && s.playing == 0 { s.playing = target }
+    }
+    present(mut s)
+}
+
+// The drop acts on the displayed station. Media keys always control the
+// audible station, even while the screen is showing a different schedule.
+@export("bl_transport")
+pub fn listener_transport(mut s: Listener, action: u32) {
+    let resume = if s.previous != 0 { s.previous } else { s.shown }
+    s.playing = match action {
+        0 => if s.tuned == 1 { 0 } else { s.shown },
+        1 => 0,
+        2 => if s.playing == 0 { resume } else { s.playing },
+        3 => if s.playing == 0 { resume } else { 0 },
+        _ => return,
+    }
+    present(mut s)
+}
+
+test "preview, dock, pause, resume and explicit switch preserve the listening station" {
+    let s = Listener { stations: 2 }
+    listener_route(mut s, 1, 0)
+    assert s.playing == 0 && s.deck == 1
+    listener_route(mut s, 1, 1)
+    listener_route(mut s, 2, 1)
+    assert s.shown == 2 && s.playing == 1 && s.preview == 1 && s.tuned == 0
+    listener_transport(mut s, 1)
+    assert s.playing == 0 && s.shown == 2
+    listener_transport(mut s, 2)
+    assert s.playing == 1 && s.preview == 1
+    listener_route(mut s, 0, 0)
+    assert s.shown == 1 && s.deck == 2 && s.tuned == 1
+    listener_route(mut s, 2, 0)
+    listener_transport(mut s, 0)
+    assert s.playing == 2 && s.tuned == 1
+    listener_transport(mut s, 0)
+    listener_route(mut s, 0, 0)
+    assert s.deck == 0
+    listener_transport(mut s, 3)
+    assert s.deck == 2 && s.playing == 2
+    listener_route(mut s, 3, 1)
+    assert s.shown == 2
+}
+
+test "zero volume restores muted and preserves the last audible level" {
+    let s = Listener { stations: 1 }
+    listener_init(mut s, 1, 0, 27)
+    assert s.volume == 0
+    listener_mute(mut s)
+    assert s.volume == 27
+    listener_volume(mut s, 100)
+    listener_volume(mut s, 0)
+    listener_volume(mut s, 101)
+    listener_mute(mut s)
+    assert s.volume == 100
+}

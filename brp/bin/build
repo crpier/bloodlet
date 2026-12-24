@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+blood=${BLOOD:-"$HOME/.blood/bin/blood"}
+if [[ ! -x $blood && -z ${BLOOD:-} ]]; then blood=blood; fi
+mkdir -p build/core
+cp package.blood.in build/core/package.blood
+cp ../server/{clock,receiver}.blood ring.blood build/core/
+(
+    cd build/core
+    "$blood" check
+    "$blood" test --release
+    "$blood" build bloodlet --release --emit staticlib --emit-header ../brp.h -o ../libbrp.a
+)
+"${CC:-cc}" -std=c17 -Wall -Wextra -Werror -Ibuild example.c build/libbrp.a \
+    -lm -lpthread -ldl -o build/example
+build/example

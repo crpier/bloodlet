@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Bloodlet
+Name[da]=Bloodlet
+Name[ar]=Bloodlet
+Comment=Listen to live Bloodlet radio stations
+Comment[da]=Lyt til Bloodlet-radiostationer
+Comment[ar]=استمع إلى محطات راديو Bloodlet
+Exec=bloodlet
+Icon=bloodlet
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=bloodlet

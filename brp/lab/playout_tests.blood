@@ -1,0 +1,97 @@
+namespace playout
+
+test "booking a DJ honors the last grant without silently renewing it" {
+    assert book_cut(48000, 48000 + 12) == 84000
+    assert book_cut(48000, 120000) == 120000
+}
+
+test "late live join includes history, partial packet and scheduled audio" {
+    let now = 84_000_000_000_000u64
+    assert replay(now, now + 18 * 960, 32) == 26
+    assert replay(now, now + 18 * 960 + 1, 32) == 27
+    assert replay(now, now - 8 * 960, 32) == 0
+    assert replay(now, now + 48000, 40) == 32
+    assert replay(now, now + 48000, 3) == 3
+}
+
+test "absolute station ticks retain precision across cycle boundaries" {
+    let epoch = 84_000_000_000_000u64
+    let period = 143_997u64
+    assert cycle(epoch + period - 1, epoch, period) == epoch
+    assert cycle(epoch + 91 * period + 1, epoch, period) == epoch + 91 * period
+}
+
+test "packet seeks include pre-skip and exclude the next packet at exact ends" {
+    assert first(0, 312, 1) == 0
+    assert first(647, 312, 0) == 0
+    assert first(648, 312, 0) == 1
+    assert limit(648, 312) == 1
+    assert limit(649, 312) == 2
+    assert first(48000, 312, 1) == 42
+    assert first(48000, 312, 0) == 50
+}
+
+test "a boundary belongs only to the new track; late old data is ignored" {
+    assert offset(2, 1, 2000, 1000, 2000) is .None
+    assert offset(2, 2, 2000, 1000, 1000) is .None
+    assert offset(2, 2, 1999, 2000, 1000) is .None
+    assert offset(2, 2, 2000, 2000, 1000) is .Some(0)
+    assert offset(2, 2, 2345, 2000, 1000) is .Some(345)
+}
+
+test "a connected takeover discards prefetched music without waiting for it" {
+    let row = simulate(Run { takeover: 600, outage: 0 })
+    assert row.first_live == 602
+    assert row.stale == 2
+    assert row.discarded > 2_000_000
+    assert row.silent == 0
+}
+
+test "an unseen takeover and a normal tunnel are indistinguishable until reconnection" {
+    let normal = simulate(Run {})
+    let changed = simulate(Run { takeover: 650 })
+    assert normal.silent == changed.silent
+    assert normal.stale == 0
+    assert changed.stale == 252
+    assert normal.silent == 0
+    assert changed.first_live == 902
+}
+
+test "a validity limit trades offline playback for a bound on stale audio" {
+    let changed = simulate(Run { takeover: 600, valid_for: 20 })
+    assert changed.stale == 20
+    assert changed.silent == 282
+    assert changed.first_live == 902
+}
+
+test "a known show start bounds prefetch and stops offline music at the cut" {
+    let booked = simulate(Run { takeover: 650, announced: true })
+    assert booked.reserve == 50
+    assert booked.stale == 0
+    assert booked.discarded == 0
+    assert booked.silent == 252
+    assert booked.first_live == 902
+}
+
+test "a long outage skips missed music and rejoins at the current clock" {
+    let r = simulate(Run { outage: 900 })
+    assert r.first_return == 1502
+    assert r.silent == 900 - r.reserve + 2
+    assert offset(1, 1, r.first_return, 1500, 50) is .Some(2)
+}
+
+test "both memory and time bound the reserve" {
+    let r = simulate(Run { budget: 256 * 1024 })
+    assert r.peak_bytes <= 256 * 1024
+    assert r.reserve < 66
+    let shorter = simulate(Run { target: 30 })
+    assert shorter.peak_bytes == 120_000
+}
+
+test "a warning helps but cannot be assumed on a sudden cut" {
+    let warned = simulate(Run { adaptive: true, warning: true })
+    let sudden = simulate(Run { adaptive: true })
+    assert warned.silent == 0
+    assert sudden.silent > 0
+    assert warned.reserve > sudden.reserve
+}

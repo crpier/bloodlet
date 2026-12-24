@@ -1,0 +1,29 @@
+{
+  // Platform bindings only. Radio configuration is compiled from station.blood.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "example-radio-staging",
+  "main": ".local/worker.mjs",
+  "compatibility_date": "2026-12-17",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {"PRIVATE_ONLY":true},
+  "observability": {"enabled":false},
+  "rules": [
+    {"type":"Data","globs":["**/*.bin"],"fallthrough":true},
+    {"type":"CompiledWasm","globs":["**/*.wasm"],"fallthrough":true}
+  ],
+  "migrations":[{"tag":"v1","new_sqlite_classes":["Radio"]}],
+  "r2_buckets":[{"binding":"RADIO","bucket_name":"example-radio-staging"}],
+  "durable_objects":{"bindings":[{"name":"COORDINATOR","class_name":"Radio"}]},
+  "env": {
+    "production": {
+      "name":"example-radio",
+      "workers_dev":false,
+      "preview_urls":false,
+      "routes":[{"pattern":"radio.example.org","custom_domain":true,"zone_name":"example.org","previews_enabled":false}],
+      "vars":{"PRIVATE_ONLY":true},
+      "r2_buckets":[{"binding":"RADIO","bucket_name":"example-radio-production"}],
+      "durable_objects":{"bindings":[{"name":"COORDINATOR","class_name":"Radio"}]}
+    }
+  }
+}
