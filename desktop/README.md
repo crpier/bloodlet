@@ -8,13 +8,16 @@ HTTPS when you omit the scheme. Public
 stations open immediately. If the server requires a login, check the address
 on the sign-in screen and enter your listener credentials. **Show password**
 toggles password visibility. **Back** lets you
-change the server. Click a station to start listening.
+change the server. During a manual connection or sign-in, choose **Cancel**
+or press Escape to return to the form. Click a station to start listening.
 
 Choose **Servers → Add server** to connect another server. The sidebar lists
 all stations in server addition order, preserving each directory’s order.
 Matching names include the server address. Use **Servers** to sign in on a
 public server, edit a login, retry an unavailable server or remove one.
 An unavailable directory retains its last station names marked offline.
+From an offline preview, choose **Servers** to retry. The server shows
+**Connecting…** until it replies; other stations remain usable.
 A saved single-server login carries over automatically.
 
 With a saved login, opening the app automatically rejoins the last station

@@ -16,13 +16,19 @@ priv struct ServerCard {
     priv count: u64
     priv signed: bool
     priv online: bool
+    priv connecting: bool
 }
 
-priv fn server_cards(d: Desktop) -> str {
+priv fn refreshing(a: Runtime, origin: str) -> bool {
+    a.loading.contains(origin) || a.waiting.contains(origin)
+}
+
+priv fn server_cards(a: Runtime) -> str {
     let cards: Vec<ServerCard> = []
-    for s in d.prefs.servers {
+    for s in a.desktop.prefs.servers {
         cards.push(ServerCard { origin: s.origin.clone(), count: s.rows.len(),
-            signed: d.members.contains(s.origin), online: d.online.contains(s.origin) })
+            connecting: refreshing(a, s.origin), signed: a.desktop.members.contains(s.origin),
+            online: a.desktop.online.contains(s.origin) })
     }
     std.json.encode(cards)
 }
@@ -57,7 +63,7 @@ priv fn locate(d: Desktop, key: str) -> u32 {
 // Directory replies may arrive out of order. Resolve every live handle by
 // origin + station before replacing the flat list. Never restart another
 // server's audio because the row numbers changed.
-priv fn rebuild_library(mut d: Desktop, mut e: DesktopEffects) {
+priv fn rebuild_library(mut d: Desktop, mut e: DesktopEffects, preserve: bool = false) {
     let playing = station_key(d, d.player.playing)
     let shown = station_key(d, d.player.shown)
     let previous = station_key(d, d.player.previous)
@@ -115,12 +121,14 @@ priv fn rebuild_library(mut d: Desktop, mut e: DesktopEffects) {
     if target == 0 && !d.rows.is_empty() { target = 1 }
     d.player.shown = target
     listener_route(mut d.player, target, 0)
-    d.first = 0
-    d.second = 0
-    d.tracks.clear()
-    d.previews.clear()
-    d.covers = CoverCache { wanted: [], ready: [], pending: [] }
-    e.reset = 1
+    if !preserve {
+        d.first = 0
+        d.second = 0
+        d.tracks.clear()
+        d.previews.clear()
+        d.covers = CoverCache { wanted: [], ready: [], pending: [] }
+        e.reset = 1
+    }
     e.save = 1
     if autoplay { navigate(mut d, mut e, 8, target) }
     else { reconcile_feeds(mut d, mut e) }
@@ -128,12 +136,17 @@ priv fn rebuild_library(mut d: Desktop, mut e: DesktopEffects) {
 
 priv fn accept_server(mut d: Desktop, mut e: DesktopEffects, server: SavedServer, signed: bool) {
     let i = server_index(d.prefs, server.origin)
+    // Restoring an offline server into the same number of slots cannot
+    // shift any live handle. Offline rows own no feeds or cached artwork.
+    // Always reset when changing credentials or the origin key space.
+    let preserve = i < d.prefs.servers.len() && !d.online.is_empty() && !d.online.contains(server.origin) &&
+        d.prefs.servers[i].rows.len() == server.rows.len() && e.accept == 0
     if !d.online.contains(server.origin) { d.online.push(server.origin.clone()) }
     d.members = d.members.filter { origin => origin != server.origin }
     if signed { d.members.push(server.origin.clone()) }
     if i == d.prefs.servers.len() { d.prefs.servers.push(server.clone()) }
     else { d.prefs.servers[i] = server.clone() }
-    rebuild_library(mut d, mut e)
+    rebuild_library(mut d, mut e, preserve)
 }
 
 priv fn manage_server(mut d: Desktop, mut e: DesktopEffects, action: u32, origin: str) {
@@ -204,7 +217,7 @@ priv fn restore_request(mut a: Runtime, pending: RestoringServer, stage: u32) ne
 }
 
 priv fn queue_refresh(mut a: Runtime, origin: str) needs { Dispatch, Wire } {
-    if !a.waiting.contains(origin) && !a.loading.contains(origin) { a.waiting.push(origin.clone()) }
+    if !refreshing(a, origin) { a.waiting.push(origin.clone()) }
     pump_refresh(mut a)
 }
 
@@ -266,6 +279,9 @@ priv fn restore_complete(mut a: Runtime, move entry: RestoringServer, r: Reply, 
     } else {
         if a.desktop.resume == origin { a.desktop.resume = "" }
         if a.desktop.managing { a.desktop.notice = tr("Could not reconnect. Check the server or sign in again.") }
-        if !a.desktop.online.contains(origin) { rebuild_library(mut a.desktop, mut e) }
+        // The first completed directory projects all saved rows as offline
+        // until accepted. A later failure changes no rows; rebuilding would
+        // disconnect healthy feeds and evict their pictures.
+        if a.desktop.rows.is_empty() { rebuild_library(mut a.desktop, mut e) }
     }
 }

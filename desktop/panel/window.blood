@@ -34,6 +34,9 @@ priv struct Snapshot {
     priv managing: bool = false
     priv configuring: bool = false
     priv challenge: str = ""
+    priv tuning: bool = false
+    priv connecting: bool = false
+    priv offline: bool = false
     priv busy: bool = false
     priv startup: u32 = 2
     priv temporary: bool = false
@@ -74,7 +77,10 @@ priv fn on(mut m: Model, move action: Input, move commands: ui.Cmds<Input>) -> u
             commands.focus(login.child(if b { "password" } else { "masked" }))
         }
         .Remember(b) => m.account.remember = b
-        .Select(i) => m.queue.push(Command { code: 5, value: i })
+        .Select(i) => {
+            m.help = false
+            m.queue.push(Command { code: 5, value: i })
+        }
         .Volume(f) => m.queue.push(Command { code: 14, value: f.to_u32() })
         .Transport(code) => m.queue.push(Command { code })
         .Confirm(origin) => m.removing = move origin
@@ -120,16 +126,19 @@ priv fn deck(mut v: ui.View<Input>, m: Model) {
         sleeve(mut v, m.covers, song, if width < 540.0 { 112.0 } else { 148.0 })
         v.col("title", ui.Box { gap: 9.0 }) { mut v =>
             caption(mut v, s.stations[s.shown.to_u64() - 1], 17.0, a.red(), m.cjk)
-            caption(mut v, if song.title.is_empty() { a.tr("Loading station…") } else { song.title.clone() },
-                if width < 540.0 { 24.0 } else { 31.0 }, a.foreground, m.cjk)
+            let title = if s.offline { a.tr("Offline") }
+                else if song.title.is_empty() { a.tr("Loading station…") } else { song.title.clone() }
+            caption(mut v, title, if width < 540.0 { 24.0 } else { 31.0 }, a.foreground, m.cjk)
             caption(mut v, song.artist, 17.0, a.foreground, m.cjk)
             if !song.album.is_empty() { caption(mut v, song.album, 15.0, a.shade(75), m.cjk) }
         }
     }
     wave(mut v, width, m.timeline.bars, m.timeline.count, a)
     v.row("transport", ui.Box { gap: 18.0, align: .Center }) { mut v =>
-        drop(mut v, m.motion, a)
-        if !m.timeline.duration.is_empty() {
+        if s.offline { v.button("servers", a.tr("Servers"), .Account(21)) }
+        else { drop(mut v, m.motion, a) }
+        if s.tuning { caption(mut v, a.tr("Connecting…"), 13.0, a.shade(75)) }
+        else if !m.timeline.duration.is_empty() {
             caption(mut v, "${m.timeline.elapsed}   /   ${m.timeline.duration}", 13.0, a.shade(75))
         }
         v.rect("gap", ui.Box { w: .Fill })
@@ -169,7 +178,7 @@ priv fn draw(m: Model, mut v: ui.View<Input>) {
     }
     if !form && !m.help {
         v.key(.Char { ch: 113 }, ui.Mods {}, .Quit)
-        v.key(.Space, ui.Mods {}, .Transport(0))
+        if !s.offline { v.key(.Space, ui.Mods {}, .Transport(0)) }
         v.key(.Up, ui.Mods {}, .Transport(10))
         v.key(.Down, ui.Mods {}, .Transport(11))
         v.key(.Left, ui.Mods {}, .Transport(12))

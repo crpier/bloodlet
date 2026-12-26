@@ -304,6 +304,76 @@ class Backend(Fixture):
         self.assertFalse(self.view("login guest test")["busy"])
         self.assertFalse(select.select([self.server], [], [], .1)[0])
 
+    def test_cancel_slow_connection(self):
+        self.start()
+        for login in (False, True):
+            v = self.view('connect ' + self.origin)
+            if login:
+                self.directory(status='401 Unauthorized\r\nWWW-Authenticate: Basic')
+                self.wait(lambda v: v['challenge'])
+                v = self.view('login guest test')
+            peer, _, _ = self.accept('/api/stations')
+            self.assertTrue(v['busy'] and v['connecting'])
+            peer.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n[')
+            v = self.view('account 4')
+            self.assertFalse(v['busy'] or v['connecting'])
+            self.assertEqual(v['challenge'], self.origin if login else '')
+            try:
+                self.assertEqual(peer.recv(1), b'')
+            except ConnectionResetError:
+                pass  # Cancellation may reset a socket with unread data.
+        self.view('login guest test')
+        self.directory([{'id': 'recovered'}], signed=True)
+        self.wait(lambda v: v['stations'] == ['recovered'])
+
+    def test_slow_offline_server_leaves_other_station_alone(self):
+        self.start()
+        self.view('sleep 1')
+        first = self.server, self.origin
+        self.view('connect ' + self.origin)
+        self.public([{'id': 'healthy'}], paused=True)
+        self.view('manage 21')
+        self.view('manage 22')
+        self.listen()
+        second = self.server, self.origin
+        self.view('connect ' + self.origin)
+        self.public([{'id': 'slow'}], paused=True)
+        self.wait(lambda v: len(v['stations']) == 2)
+        self.stop(self.p)
+        self.start()
+        self.view('restore')
+        slow, _, _ = self.accept('/api/stations')
+        self.server, self.origin = first
+        self.directory([{'id': 'healthy'}])
+        feed, _, _ = self.accept('/api/stations/healthy/events')
+        self.events(feed)
+        self.schedule(feed, 'healthy', ['cover'], 'Still here')
+        art, _, _ = self.accept('/api/stations/healthy/art/cover')
+        reply(art, body=png(), headers='Content-Type: image/png\r\n')
+        self.wait(lambda v: v['startup'] == 2)
+        reply(slow, '503 Unavailable')
+        v = self.wait(lambda v: not v['servers'][1]['connecting'])
+        self.assertEqual(v['data'].get('track', {}).get('title'), 'Still here')
+        self.assertFalse(select.select([self.server], [], [], .1)[0])
+        self.assertTrue(self.view('transport 4 2')['offline'])
+        self.view('transport 4 1')
+        feed, _, _ = self.accept('/api/stations/healthy/events')
+        self.events(feed)
+        self.schedule(feed, 'healthy', ['cover'], 'Still here')
+        self.wait(lambda v: v['startup'] == 2)
+        self.view('manage 21')
+        self.server, self.origin = second
+        retry = 'manage 25 ' + self.origin
+        self.assertTrue(self.view(retry)['servers'][1]['connecting'])
+        peer, _, _ = self.accept('/api/stations')
+        self.view(retry)
+        self.assertFalse(select.select([self.server], [], [], .2)[0])
+        reply(peer, body=b'[{"id":"slow"}]')
+        v = self.wait(lambda v: v['servers'][1]['online'])
+        self.assertFalse(v['offline'] or v['servers'][1]['connecting'])
+        self.assertEqual(v['data'].get('track', {}).get('title'), 'Still here')
+        self.assertEqual(self.ask('cover ' + first[1] + '/api/stations/healthy/art/cover'), '1')
+
     def test_servers(self):
         first = self.server, self.origin
         self.start()
@@ -355,7 +425,7 @@ class Backend(Fixture):
         self.assertEqual(v['shown'], 3)
         self.view('transport 5 3')
         reply(slow, '503 Unavailable')
-        self.wait(lambda v: 'Offline' in v['stations'][0])
+        self.wait(lambda v: 'Offline' in v['stations'][0] and not v['servers'][0]['connecting'])
         self.server, self.origin = first
         self.view('manage 21')
         self.view('manage 25 ' + self.origin)
@@ -556,7 +626,9 @@ class Settings(Fixture):
         self.addCleanup(sock.close)
         sock.settimeout(5)
         command = self.home / "hyprctl"
-        command.write_text('#!/bin/sh\necho x >> calls\ncat response\n')
+        # Count completed reads: changing the response before the second
+        # query reads it can make the reload test pass its wait too soon.
+        command.write_text('#!/bin/sh\ncat response\necho x >> calls\n')
         command.chmod(0o700)
         response = self.home / "response"
         response.write_text('{"int":4}')
@@ -817,7 +889,7 @@ class Local(Playback):
                 self.wait(lambda v: len(v['stations']) == 3)
                 self.assertFalse(select.select([self.server], [], [], .45)[0])
                 self.view('transport 5 1')
-                self.wait(lambda v: v['live'], seconds=10)
+                self.assertFalse(self.wait(lambda v: v['live'], seconds=10)['tuning'])
                 def authorized(path):
                     peer, _, req = self.accept(path)
                     self.assertIn(b'Authorization: Basic ' + base64.b64encode(b'guest:test'), req)
@@ -876,13 +948,13 @@ class Local(Playback):
             feed = self.public([{"id": "test", "brp": True}])
             self.schedule(feed, "test", ["one"])
             self.images(1)
-            self.view("transport 5 1")
+            self.assertTrue(self.view("transport 5 1")["tuning"])
             peer, _, _ = self.accept("/brp/1/test/control")
             reply(peer, f"{code} Unavailable")
             if code == 404:
                 peer, _, _ = self.accept("/test.mp3")
                 reply(peer, "403 Forbidden")
-            self.wait(lambda v: not v["playing"], seconds=6)
+            self.assertFalse(self.wait(lambda v: not v["playing"], seconds=6)["tuning"])
             self.assertFalse(select.select([self.server], [], [], .1)[0])
             self.stop(self.p)
 

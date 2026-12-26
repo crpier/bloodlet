@@ -93,3 +93,34 @@ test "browsing to or from the audible station snaps the drop, tuning animates" {
     assert !preview_change(2, 1, Snapshot { shown: 2, playing: 2 })
     assert !preview_change(1, 1, live)
 }
+
+test "slow connection can be cancelled without resubmitting the form" {
+    let m = Model { state: Snapshot { busy: true, connecting: true, configuring: true } }
+    let scene = ui.Scene.new<Input>(740.0, 530.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Key { key: .Enter }, draw, on)
+    assert m.queue.is_empty()
+    scene.input_with(mut m, .Key { key: .Escape }, draw, on)
+    assert m.queue.len() == 1 && m.queue[0].value == 4
+}
+
+test "selecting a station dismisses help, offline previews link to servers" {
+    let m = Model { help: true, state: Snapshot { shown: 1, stations: ["One", "Two"] } }
+    let scene = ui.Scene.new<Input>(740.0, 530.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    let radio = ui.key("radio")
+    let id = radio.child("sidebar").child("stations").child("row-1").child("station-1")
+    scene.input_with(mut m, .Activate { id }, draw, on)
+    assert !m.help && m.queue.len() == 1 && m.queue[0].value == 2
+    m.state.shown = 2
+    m.state.offline = true
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Key { key: .Space }, draw, on)
+    scene.input_with(mut m, .Activate { id: radio.child("player").child("transport").child("servers") }, draw, on)
+    assert m.queue.len() == 2 && m.queue[1].value == 21
+}

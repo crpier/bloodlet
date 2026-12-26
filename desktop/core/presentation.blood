@@ -51,7 +51,7 @@ priv fn example_play(title: str, minute: u64, hour: u64) -> ExamplePlay {
     ExamplePlay { track: ExampleSong { title: title.clone(), artist: "Wavelength" }, start: hour + minute * 2880000 }
 }
 
-priv fn window_projection(d: Desktop, opening: bool, radius: u32, appearance: str) -> str {
+priv fn window_projection(d: Desktop, cards: str, opening: bool, radius: u32, appearance: str) -> str {
     let s = d.player
     let stations = d.names
     let schedule = match d.tracks.get_view(s.shown) {
@@ -62,8 +62,12 @@ priv fn window_projection(d: Desktop, opening: bool, radius: u32, appearance: st
     let base = std.json.encode(if d.configuring { d.pending_origin.clone() } else { d.prefs.server.clone() })
     let login = std.json.encode(d.challenge)
     let message = std.json.encode(d.notice)
+    let connecting = d.login.is_some() && !d.restoring
+    let tuning = s.playing != 0 && s.shown == s.playing && s.audible == 0 && !d.fixture
+    let offline = s.shown != 0 && !available_row(d, s.shown)
     let view = "{\"stations\":$stations,\"shown\":${s.shown},\"playing\":${s.playing},\"volume\":${s.volume},"
-    view.push("\"servers\":${server_cards(d)},\"managing\":${d.managing},\"configuring\":${d.configuring},")
+    view.push("\"tuning\":$tuning,\"connecting\":$connecting,\"offline\":$offline,")
+    view.push("\"servers\":$cards,\"managing\":${d.managing},\"configuring\":${d.configuring},")
     view.push("\"data\":$schedule,\"notice\":$message,\"server\":$base,\"challenge\":$login,")
     view.push("\"busy\":${d.busy || d.storing || d.restoring},\"startup\":${stage},\"optional\":${d.optional},")
     view.push("\"signedIn\":${d.signed || d.fixture},\"temporary\":${d.temporary},\"demo\":${d.fixture},")

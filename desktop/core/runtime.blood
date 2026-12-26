@@ -232,8 +232,6 @@ priv fn apply_jobs(mut a: Runtime, e: DesktopEffects, art: CoverChanges, value: 
         arm(mut a, ERASE_TIMER, 20000)
     }
     if !e.refresh.is_empty() {
-        // A user retry supersedes any still-pending startup request.
-        cancel_refresh(mut a, e.refresh)
         queue_refresh(mut a, e.refresh)
     }
     pump_refresh(mut a)
@@ -302,7 +300,16 @@ priv fn perform(mut a: Runtime, kind: u32, value: u32 = 0, status: i32 = 0, data
     needs { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg } {
     let e = DesktopEffects {}
     let now = boottime()
-    if kind == 0 && !a.desktop.prefs.servers.is_empty() {
+    if kind == 4 && a.directory != 0 && !a.desktop.restoring {
+        // Cancel only the interactive request. Keep its form and any other
+        // server's playback; a queued reply no longer matches this token.
+        cancel_job(a.directory)
+        a.directory = 0
+        a.candidate = Endpoint {}
+        a.desktop.login = .None
+        a.desktop.busy = false
+        e.repaint = 1
+    } else if kind == 0 && !a.desktop.prefs.servers.is_empty() {
         let prefs = a.desktop.prefs.clone()
         let resume = if prefs.last_origin.is_empty() { prefs.server.clone() } else { prefs.last_origin.clone() }
         for server in prefs.servers {

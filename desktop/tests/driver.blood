@@ -88,7 +88,7 @@ pub fn test_view(owner: u64, path: std.ffi.CStr, mut out: [u8]) -> i32 {
     let a = std.hot.box_take<Runtime>(owner)
     defer std.hot.box_put<Runtime>(owner, move a)
     if path.len() == 0 {
-        return write_projection(window_projection(a.desktop, true, a.panel.radius, a.style.appearance), mut out)
+        return write_projection(window_projection(a.desktop, server_cards(a), true, a.panel.radius, a.style.appearance), mut out)
     }
     let .Some(image) = a.images.get_view(path.to_str() ?? "") else { return 0 }
     provide { Images } { if decode_cover(image.view_of(), mut out) != 0 { 1 } else { -1 } }

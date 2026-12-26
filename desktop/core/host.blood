@@ -81,7 +81,7 @@ pub fn child_exit(pid: i32, status: i32, owner: u64) {
 priv fn send_snapshot(mut a: Runtime) needs { Linux, Dispatch, LocalChannel } {
     let size = 0i32
     if renderer_snapshot(mut a.panel.state, a.state.startup) != 0 {
-        let body = window_projection(a.desktop, a.panel.state.startup != 0, a.panel.radius, a.style.appearance)
+        let body = window_projection(a.desktop, server_cards(a), a.panel.state.startup != 0, a.panel.radius, a.style.appearance)
         if body.len() <= 1048576 {
             let _ = Linux.copy(a.panel.link.data, body)
             a.panel.state.presented = 1

@@ -82,7 +82,12 @@ priv fn login(mut v: ui.View<Input>, s: Snapshot, a: Account) {
         radius: 18.0, pad: ui.Insets.xy(19.0, 10.0),
     })
     v.col("login", ui.Box { gap: 14.0, max_w: 420.0 }) { mut v =>
-        if challenge {
+        if s.connecting {
+            caption(mut v, theme.tr("Connecting…"), 26.0, theme.foreground)
+            caption(mut v, if challenge { s.challenge.clone() } else { a.server.value.clone() }, 15.0, theme.red())
+            v.button_styled("cancel", theme.tr("Cancel"), secondary, .Account(4))
+            v.key(.Escape, ui.Mods {}, .Account(4))
+        } else if challenge {
             caption(mut v, theme.tr("Sign in"), 26.0, theme.foreground)
             caption(mut v, s.challenge, 15.0, theme.red())
             caption(mut v, theme.tr("Username"), 14.0, theme.shade(75))
@@ -123,6 +128,7 @@ priv fn login(mut v: ui.View<Input>, s: Snapshot, a: Account) {
 priv struct ServerRow {
     priv origin: str
     priv count: u32
+    priv connecting: bool = false
     priv online: bool
     priv signed: bool
 }
@@ -153,14 +159,14 @@ priv fn manager(mut v: ui.View<Input>, s: Snapshot, removing: str, button: ui.St
     for server in s.servers {
         v.col(server.origin, ui.Box { style: card, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v =>
             caption(mut v, server.origin, 17.0, a.foreground)
-            let status = a.tr(if server.online { "Online" } else { "Offline" })
+            let status = a.tr(if server.connecting { "Connecting…" } else if server.online { "Online" } else { "Offline" })
             caption(mut v, "$status  ·  ${a.tr("Stations")}: ${server.count}", 14.0,
                 if server.online { a.shade(75) } else { a.red() })
             if !s.busy {
                 v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
                     let label = a.tr(if server.signed { "Edit login" } else { "Sign in" })
                     v.button_styled("login", label, button, .Target(23, server.origin.clone()))
-                    if !server.online {
+                    if !server.online && !server.connecting {
                         v.button_styled("retry", a.tr("Retry"), button, .Target(25, server.origin.clone()))
                     }
                     v.button_styled("remove", a.tr("Remove"), button, .Confirm(server.origin.clone()))

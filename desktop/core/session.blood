@@ -95,6 +95,7 @@ priv fn login_notice(status: u32) -> str {
 }
 
 priv fn startup_stage(d: Desktop) -> u32 {
+    if !d.restoring && (d.managing || !available_row(d, d.player.shown)) { return 2 }
     startup(bit(d.restoring), d.player.shown, bit(!d.notice.is_empty()),
         bit(d.tracks.contains(d.player.shown)), bit(!d.covers.pending.is_empty()))
 }
@@ -347,7 +348,9 @@ priv fn navigate(mut d: Desktop, mut e: DesktopEffects, action: u32, value: u32)
         return
     }
     d.player = proposed
-    if effects & 2 != 0 { d.notice = "" }
+    if effects & 2 != 0 || (available_row(d, proposed.shown) && d.notice == tr("Server unavailable. Retry in Servers.")) {
+        d.notice = ""
+    }
     desktop_drive(mut d, mut e, effects)
 }
 
