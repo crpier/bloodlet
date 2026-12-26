@@ -1,10 +1,12 @@
 namespace bloodlet
 
-// One account per foreground service. The main Looper owns this value;
+// One player per foreground service. The main Looper owns this value;
 // no Activity, socket, bitmap or credential is retained in a Blood box.
 priv struct Mobile {
     priv phone: Phone
     priv stations: Vec<Listing>
+    priv owners: Vec<u32> = []
+    priv disabled: std.BTreeSet<u32> = std.BTreeSet.new()
     priv feeds: Vec<u32> = []
     priv tracks: Map<u32, MobileTrack> = Map.new()
     priv covers: CoverCache = CoverCache { wanted: [], ready: [], pending: [] }
@@ -153,6 +155,7 @@ priv fn mobile_feed(mut m: Mobile, mut e: PhoneEffects, id: u32, status: u32, da
     let last = match m.tracks.get_view(id) { .Some(row) => row.schedule.tick, .None => 0u64 }
     let station = m.stations[id.to_u64() - 1].id
     let .Some(schedule) = read_schedule(data, station, last) ?? .None else { return false }
+    qualify(mut schedule, owner(m, id.to_u64() - 1))
     let offset = schedule.tick.to_i64() - now
     m.tracks.insert(id, MobileTrack { schedule, offset })
     if targets & 1 != 0 { m.covers.failed.clear() }
@@ -221,6 +224,8 @@ priv fn mobile_step(mut m: Mobile, event: u32, value: i32, status: u32, held: u3
     let e = PhoneEffects {}
     let id = std.num.max(value, 0i32).to_u32()
     if event < 10 || event == 16 || event == 17 {
+        if (event == 4 || event == 5) && m.disabled.contains(id) { return .None }
+        if (event == 16 || event == 17) && !skip_station(mut m.phone.listener, m.disabled, event) { return .None }
         if !mobile_controls(mut m, mut e, event, value, held) { return .None }
     } else {
         match event {
@@ -251,6 +256,7 @@ priv fn mobile_step(mut m: Mobile, event: u32, value: i32, status: u32, held: u3
                 }
                 return .Some(e)
             },
+            19 => e.media = m.phone.listener.playing != 0,
             18 => if !mobile_network(mut m, mut e, value != 0, now) { return .None },
             14 | 15 => {
                 let _ = mobile_controls(mut m, mut e, 1, 0, held)

@@ -30,6 +30,7 @@ const covers=colors.map((color,i)=>{
 });
 const names=["North","South","East","West","Harbor","Solstice","Coast","Arcade","Dusk","Dawn","Summit",
   "Lighthouse","Nightfall","Bay","Horizon","Valley","Legacy"];
+if (process.argv.includes("--pair")) names.length=2;
 const stations=names.map((name,i)=>({
   id:name.toLowerCase(),name,files,epoch_ms:1767225600000+i*12000,
   brp:name!=="Legacy",access:guest?"public":"restricted",artwork:i===6?undefined:covers[i%covers.length]

@@ -110,14 +110,10 @@ pub fn java_directory(raw: u64, instance: u64, connection: u64, base: u64, auth:
                 "prompt" => return 2,
                 "empty" => return 3,
                 "accept" => {
-                    let count = result.stations.len().to_u32()
-                    let ticket = std.hot.box_new_shared<Vec<Listing>>(move result.stations)
-                    peer_send(p, "accept", "(JIIZZZZ)V", [jni.JValue.from_i64(ticket.to_i64()), arg(count),
-                        arg(plan.initial), jni.JValue.from_bool(prefs.optional), jni.JValue.from_bool(plan.forget),
-                        jni.JValue.from_bool(plan.store), jni.JValue.from_bool(plan.reset)]) ?? {
-                            let _ = std.hot.try_box_drop<Vec<Listing>>(ticket)
-                            return 4
-                        }
+                    let rows = std.json.encode(result.stations)
+                    peer_send(p, "accept", "([BIZZZ)V", [peer_bytes(p, rows) ?? return 4, arg(plan.initial),
+                        jni.JValue.from_bool(prefs.optional), jni.JValue.from_bool(plan.store),
+                        jni.JValue.from_bool(plan.reset)]) ?? return 4
                     return 0
                 },
                 _ => return 4,

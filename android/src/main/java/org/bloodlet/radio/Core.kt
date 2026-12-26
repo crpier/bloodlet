@@ -28,10 +28,9 @@ internal object Core {
     external fun ringStats(ring: ByteBuffer, stats: LongArray)
     external fun screen(launch: Boolean): Long
     external fun activity(activity: MainActivity, handle: Long, event: Int, serial: Int, value: Int,
-                          guest: Boolean, optional: Boolean, temporary: Boolean, origin: ByteArray,
+                          temporary: Boolean, origin: ByteArray,
                           connection: Connection?, user: ByteArray?, password: ByteArray?)
-    external fun create(ticket: Long, service: RadioService, origin: String, ciphertext: String?, guest: Boolean, forget: Boolean): Long
-    external fun discard(ticket: Long)
+    external fun relist(listener: Long, rows: ByteArray, initial: Int): Long
     external fun destroy(service: RadioService, listener: Long, held: Boolean)
     external fun step(service: RadioService, listener: Long, event: Int, value: Int, status: Int, held: Boolean,
                       now: Long, jitter: Double, data: ByteArray?): Int

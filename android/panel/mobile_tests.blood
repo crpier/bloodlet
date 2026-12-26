@@ -58,12 +58,12 @@ test "a small phone has working login controls and an optional account action" {
     assert !m.form.remember
     scene.input_with(mut m, .Activate { id: form.child("submit") }, draw, on)
     assert m.action == 2
-    m.state = Display { generation: 2, playing: false, page: "account", guest: true, optional: true }
+    m.state = Display { generation: 2, playing: false, page: "account", servers: [ServerRow { origin: "https://example.org", status: "Connected", guest: true, login: true }] }
     scene.invalidate()
     let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
-    scene.input_with(mut m, .Activate { id: form.child("login") }, draw, on)
-    assert m.action == 3
-    scene.input_with(mut m, .Activate { id: form.child("leave") }, draw, on)
+    scene.input_with(mut m, .Activate { id: form.child("server-0").child("login") }, draw, on)
+    assert m.action == 21
+    scene.input_with(mut m, .Activate { id: form.child("server-0").child("actions").child("leave") }, draw, on)
     assert m.action == 5
 }
 

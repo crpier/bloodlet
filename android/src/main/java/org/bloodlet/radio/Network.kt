@@ -35,26 +35,31 @@ internal class Endpoint(val origin: String, val authorization: ByteArray = byteA
     }
 }
 
-// The directory worker produces one single-use Blood ticket. Always
-// discard it after the main looper accepts or rejects this completion.
+// Only BRP listings validated by the native directory parser cross this boundary.
 @Suppress("unused")
 internal class Connection(var endpoint: Endpoint, var saved: String?) {
-    var ticket = 0L
-    var count = 0
+    var stations = emptyList<Station>()
     var initial = 0
     var optional = false
-    var forget = false
+    fun discover(last: String = "", remember: Boolean = false): Int = runCatching {
+        val origin = endpoint.origin.toByteArray()
+        val result = Core.directory(this, origin, endpoint.authorization, origin, last.toByteArray(), saved != null, remember)
+        if (result == 0 && stations.isEmpty()) 4 else result
+    }.getOrDefault(4)
+
     fun restore(): ByteArray? = runCatching {
         val auth = SavedLogin.open(endpoint.origin, checkNotNull(saved)).toByteArray()
         endpoint = Endpoint(endpoint.origin, auth)
         auth
     }.getOrNull()
-    fun accept(id: Long, total: Int, first: Int, login: Boolean, clear: Boolean, store: Boolean, reset: Boolean) {
-        ticket = id
-        count = total
+    fun accept(rows: ByteArray, first: Int, login: Boolean, store: Boolean, reset: Boolean) {
+        val list = org.json.JSONArray(rows.decodeToString())
+        stations = List(list.length()) { i ->
+            val row = list.getJSONObject(i)
+            Station(row.getString("id"), row.getString("name").take(512).dropLastWhile { it.isHighSurrogate() })
+        }
         initial = first
         optional = login
-        forget = clear
         if (reset) saved = null
         if (store) saved = runCatching { SavedLogin.seal(endpoint.origin, endpoint.authorization.decodeToString()) }.getOrNull()
     }

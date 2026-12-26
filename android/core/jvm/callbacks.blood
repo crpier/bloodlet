@@ -52,7 +52,7 @@ priv fn notify_panel(env: jni.JniEnv, methods: PanelMethods, generation: i32,
         jni.call_static_void_method_a(env, cls, ack, [owner])?
         return
     }
-    if generation <= 0 || code < 0 || code > 10 || field.len() > 8192 || password.len() > 8192 { return }
+    if generation <= 0 || code < 0 || (code > 10 && (code < 20 || code > 22)) || field.len() > 8192 || password.len() > 8192 { return }
     if code != 2 && !password.is_empty() { return }
     if code != 1 && code != 2 && !field.is_empty() { return }
     let text = action_field(env, field)?

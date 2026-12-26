@@ -18,18 +18,26 @@ The app uses English and the system media volume.
 3. Selecting another station previews its schedule while the current one
    plays. The highlight follows the preview and the red dot marks the
    audible station. Tap the drop to switch.
-4. Use notification, lock-screen or headset controls while the app is in
+4. Open **Account → Add server** to connect another server. The sidebar lists
+   all authorized BRP stations in server addition order, then station order.
+   Only duplicate station names show the server address. The same preview,
+   switch and headset controls work across servers. **Account** shows each
+   server's status. Use **Change login** to replace its credentials, **Refresh**
+   to retry discovery, or **Sign out** (**Disconnect** for guests) to remove it.
+   To replace an address, remove the old server and add the new one.
+5. Use notification, lock-screen or headset controls while the app is in
    the background. Pause releases the stream. Play rejoins at the live
    position. With multiple stations, Previous and Next tune the adjacent
-   station from the lock screen, notification or headset. **Account → Sign out** stops playback and removes the saved login
-   and station choice.
+   station from the lock screen, notification or headset. Removing an unrelated
+   server leaves playback running.
 
-The app remembers the server and last successfully played station. Opening
+The app remembers each saved server and the last successfully played station. Opening
 Bloodlet with a saved login or a previous guest connection starts that station
 live. If it is unavailable in the directory, playback starts on the first
 authorized BRP station. Returning from Home after pausing resumes playback.
 An active stream continues uninterrupted, even during a station preview.
-Use **Sign out** or **Disconnect** to forget the connection and stop autoplay.
+A refresh failure marks previously loaded stations unavailable in memory;
+other servers remain usable. Only the audible server owns an audio connection.
 Android's lock-screen media controls show the audible track, artist, station
 and available cover art, even when previewing another station. This information
 can be visible without unlocking the phone. Android's lock-screen settings
@@ -216,15 +224,19 @@ screen, and scrolled station selection.
    [canonical origin](core/address.blood) (scheme, host and port) is authenticated
    with the record. [Activity state](core/activity.blood) rejects stale login
    replies and waits for a foreground Activity before requesting autoplay.
-   [Private preferences](core/jvm/preferences.blood) hold one encrypted login
-   and are excluded from backups. Sign-out commits deletion before disconnecting.
+   [Private preferences](src/main/java/org/bloodlet/radio/Servers.kt) migrate
+   the legacy login and last station without decrypting them on the main thread.
+   They hold one ordered list of origins, guest markers, encrypted logins and
+   station choices, excluded from backups. Sign-out commits deletion before
+   disconnecting.
    Restoration checks the anonymous directory first and uses the saved login
    only after a Basic challenge or an explicit offer of optional sign-in.
-   [Discovery](core/jvm/api.blood) resolves the saved station against the
-   filtered BRP directory and passes the rows to the main looper with a
-   single-use handle. Stale completions discard the handle. An empty directory cannot save
-   a new login. A rejected login prompts for new credentials. Network failures preserve
-   the saved login so **Connect** can retry.
+   [Discovery](core/jvm/api.blood) runs independently for each server and
+   returns only validated BRP listings. The service discards stale completions
+   and [rebases station handles](core/library.blood) when directories arrive
+   out of order. Feed and artwork keys are scoped to the endpoint session;
+   only the original station ID and artwork path go on the wire. An empty
+   directory cannot save a new login. Network errors preserve the saved login.
 6. [Gesture handling](core/swipe.blood) classifies swipes and decides where the
    drawer settles. The release position accounts for missed motion events
    on slow frames. The [sidebar planner](core/sidebar.blood) limits decoded
@@ -265,6 +277,7 @@ With Node 22+, Python 3 and FFmpeg:
 
 ```sh
 ANDROID_SERIAL=emulator-5554 bin/test-emulator
+ANDROID_SERIAL=emulator-5554 bin/test-emulator --servers
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --guest
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --media
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --handoff
@@ -283,7 +296,9 @@ administrative disconnect. It also force-stops the process to test automatic
 sign-in, offline retry, automatic playback of the last station, sign-out and
 opting out. It checks that opening a preview again keeps the same stream
 and that returning from Home after pausing rejoins live. It writes a
-sample player screenshot under `build/`. The `--guest` run checks public
+sample player screenshot under `build/`. The `--servers` run uses two private fixtures with identical station IDs and
+different credentials to exercise preview, switching, restore, headset skips,
+offline refresh and sign-out. The `--guest` run checks public
 station autoplay and disconnect. `--media` removes the Android task, checks
 that the same stream survives 70 seconds of screen-off playback, captures
 `build/lock-screen.png`, and exercises pause and resume without the Activity.

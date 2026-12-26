@@ -15,6 +15,14 @@ priv struct StationRow {
 }
 
 @derive(std.Json)
+priv struct ServerRow {
+    priv origin: str
+    priv status: str
+    priv guest: bool
+    priv login: bool
+}
+
+@derive(std.Json)
 priv struct Display {
     priv generation: i32
     priv playing: bool
@@ -24,8 +32,8 @@ priv struct Display {
     priv page: str = "player"
     priv station: str = ""
     priv origin: str = ""
-    priv guest: bool = false
-    priv optional: bool = false
+    priv back: bool = false
+    priv servers: Vec<ServerRow> = []
     priv rows: Vec<StationRow> = []
     priv first: u32 = 0
     priv total: u32 = 0
@@ -205,7 +213,7 @@ priv fn dispatch(mut app: Activity, handle: u64, ev: ui.engine.HostEvent, reduce
         if app.accessible { app.reader = app.surface.project_reader([]) }
     }
     let flags = app.surface.requests(if app.editing { 1 } else { 0 }, false)
-    if app.player.state.page == "account" || app.player.state.page == "login" {
+    if app.player.state.back || app.player.state.page == "login" {
         flags = flags | ui.android.REQ_BACK
     }
     if app.player.motion.running { flags | ui.android.REQ_WANTS_FRAME } else { flags }

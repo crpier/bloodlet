@@ -29,7 +29,7 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         const val RESUME = 2
         const val PREVIEW = 4
         const val SELECT = 5
-        private const val INITIAL = 7
+        private const val RELIST = 19
         private const val REOPEN = 8
         private const val FOCUS = 9
         private const val PREVIOUS = 16
@@ -38,12 +38,17 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     }
 
     var changed: (() -> Unit)? = null
-    var server: Endpoint? = null
+    lateinit var servers: Servers
         private set
-    var count = 0
+    var directoryChanged: (() -> Unit)? = null
+    var channels = emptyList<Channel>()
         private set
-    var optional = false
-        private set
+    val count get() = channels.size
+    private var audible = 0
+    private var mediaOwner: Endpoint? = null
+    private var lifecycle = 0L
+    private val current get() = channels.getOrNull(audible - 1)
+    private var autoplay = false
     var shown = 0
         private set
     private var playing = false
@@ -118,6 +123,7 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
             if (network == route) return
             route = network
             action(NETWORK, 1)
+            refreshUnavailable()
         }
         private var transport = -1L
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -151,25 +157,72 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
             override fun onPause() = action(PAUSE)
             override fun onStop() { action(PAUSE); finishPlayback() }
         }))
+        servers = Servers(getSharedPreferences("listener", MODE_PRIVATE), ::publish)
+        servers.restore()
         val connectivity = getSystemService(ConnectivityManager::class.java)
         route = connectivity.activeNetwork
         connectivity.registerDefaultNetworkCallback(routes, handler)
     }
 
-    fun connect(connection: Connection) {
-        disconnect()
-        val endpoint = connection.endpoint
-        server = endpoint
-        count = connection.count
-        optional = connection.optional
-        listener = Core.create(connection.ticket, this, endpoint.origin, connection.saved,
-            endpoint.guest, connection.forget).also { check(it != 0L) }
-        action(INITIAL, connection.initial)
+    private fun refreshUnavailable() {
+        servers.accounts.filter { it.error == "Unavailable" }.forEach { servers.refresh(it) }
     }
 
-    fun resumeOnOpen() = action(REOPEN)
+    private fun publish() {
+        val next = servers.channels()
+        val preferred = servers.preferred
+        val initial = next.indexOfFirst { it.endpoint != null && it.account === preferred && it.station.id == preferred?.last }
+            .takeIf { it >= 0 } ?: next.indexOfFirst { it.endpoint != null && it.account === preferred }
+            .takeIf { it >= 0 } ?: next.indexOfFirst { it.endpoint != null }
+        val previous = current
+        if (previous != null && next.none { it.endpoint === previous.endpoint && it.station.id == previous.station.id }) {
+            disconnect()
+        }
+        // Paused media controls can outlive a session. Never leave a removed
+        // account's metadata visible or let its Play button tune a different server.
+        if (mediaOwner != null && next.none { it.endpoint === mediaOwner }) finishPlayback()
+        if (initial < 0) {
+            disconnect()
+        } else {
+            val restore = servers.restoring && preferred?.loading != true
+            val changed = next.size != channels.size || next.indices.any { i ->
+                val a = next[i]; val b = channels[i]
+                a.token != b.token || a.endpoint !== b.endpoint || a.station != b.station || a.label != b.label
+            }
+            if (changed) {
+                val rows = org.json.JSONArray()
+                next.forEach { rows.put(it.row()) }
+                val updated = Core.relist(listener, rows.toString().toByteArray(), initial + 1)
+                check(updated != 0L)
+                subscriptions.values.forEach { it.close() }
+                subscriptions.clear()
+                channels = next
+                listener = updated
+                step(RELIST, 0)
+            }
+            if (restore) {
+                servers.restoring = false
+                step(PREVIEW, initial + 1)
+                autoplay = true
+            }
+        }
+        directoryChanged?.invoke()
+    }
 
-    fun disconnect() {
+    fun resumeOnOpen() {
+        if (!servers.restoring) {
+            autoplay = false
+            step(REOPEN, 0)
+        }
+        refreshUnavailable()
+    }
+
+    fun resumeRestored() { if (autoplay) resumeOnOpen() }
+
+    private fun disconnect() {
+        lifecycle++
+        autoplay = false
+        current?.account?.streaming = false
         if (listener != 0L) Core.destroy(this, listener, focusHeld)
         listener = 0L
         model = byteArrayOf()
@@ -179,11 +232,10 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         loads.values.forEach { it.cancel() }
         loads.clear()
         covers.clear()
-        server = null
+        channels = emptyList()
+        audible = 0
         shown = 0
         playing = false
-        count = 0
-        optional = false
     }
 
     private fun closeStream() {
@@ -193,7 +245,13 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         connection = null
     }
 
-    fun action(kind: Int, value: Int = 0) { step(kind, value) }
+    fun action(kind: Int, value: Int = 0) {
+        if (kind in DROP..SELECT || kind == PREVIOUS || kind == NEXT) {
+            servers.restoring = false
+            autoplay = false
+        }
+        step(kind, value)
+    }
 
     private fun step(event: Int, value: Int, status: Int = 0, data: ByteArray? = null): Int {
         if (listener == 0L) return 0
@@ -212,22 +270,28 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         return if (result < 0) step(-result, 0) else result
     }
 
-    private fun project(seq: Int, display: Int, active: Boolean, delta: Long, view: ByteArray) {
+    private fun project(seq: Int, display: Int, active: Int, delta: Long, view: ByteArray) {
         serial = seq
         shown = display
-        playing = active
+        audible = active
+        playing = active != 0
+        servers.accounts.forEach { it.streaming = it === current?.account }
         model = view
         offset = delta
+    }
+    private fun remember(station: ByteArray) {
+        current?.let { servers.remember(it.account, station.decodeToString()) }
     }
     private fun changed() { changed?.invoke() }
     private fun watch(id: Int, station: ByteArray?) {
         subscriptions.remove(id)?.close()
-        if (station != null) subscriptions[id] = Feed(checkNotNull(server), station) { code, body ->
+        if (station != null) subscriptions[id] = Feed(checkNotNull(channels[id - 1].endpoint), station) { code, body ->
             step(12, id, code, body)
         }.also { it.start() }
     }
     private fun schedule(seq: Int, delay: Int, station: ByteArray) {
-        val owner = listener
+        val owner = lifecycle
+        val server = checkNotNull(current?.endpoint)
         if (retrying) {
             Diagnostics.record("retry", attempt, "delay_ms" to delay.toLong())
             // Failure retires the decoder before its callback. Route changes
@@ -238,9 +302,9 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
             }
         }
         val open = Runnable {
-            if (listener == owner && serial == seq) connection = Playback(checkNotNull(server), station,
-                ready = { if (listener == owner) step(10, seq) },
-                failed = { if (listener == owner) step(11, seq, it) }).also {
+            if (lifecycle == owner && serial == seq) connection = Playback(server, station,
+                ready = { if (lifecycle == owner) step(10, seq) },
+                failed = { if (lifecycle == owner) step(11, seq, it) }).also {
                     it.start()
                     if (BuildConfig.DEBUG) handler.post(monitor)
                 }
@@ -252,7 +316,9 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     private fun loadCover(key: ByteArray) {
         val path = key.decodeToString()
         lateinit var call: SocketIO
-        call = checkNotNull(server).cover(path) { image ->
+        val token = path.substringBefore(':').toInt()
+        val server = checkNotNull(channels.first { it.token == token }.endpoint)
+        call = server.cover(path.substringAfter(':')) { image ->
             if (loads.remove(path, call)) {
                 if (image != null) covers[path] = image
                 step(13, 0, if (image == null) 0 else 1, key)
@@ -266,6 +332,7 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     private val expire = Runnable { if (!playing) finishPlayback() }
     private fun finishPlayback() {
         handler.removeCallbacks(expire)
+        mediaOwner = null
         media.isActive = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -275,6 +342,7 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
                       name: String?, artist: String?, artwork: String): Int {
         handler.removeCallbacks(expire)
         val paused = name == null
+        if (!paused) mediaOwner = current?.endpoint
         val previous = if (paused && resumable && media.isActive) media.controller.metadata else null
         if (paused && previous == null) {
             finishPlayback()
@@ -301,6 +369,8 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
 
     override fun onDestroy() {
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(routes)
+        servers.close()
+        directoryChanged = null
         changed = null
         disconnect()
         media.release()

@@ -11,8 +11,8 @@ import android.widget.FrameLayout
 @Suppress("unused") // Invoked through JNI.
 internal class StationList(context: Context, private val radio: RadioService,
                            private val select: (Int) -> Unit) : FrameLayout(context) {
-    private val count = radio.count
-    private val server = checkNotNull(radio.server)
+    private val directory = radio.channels
+    private val count = directory.size
     private var generation = System.nanoTime()
     private var ready = 0
     private var rows = 0
@@ -84,7 +84,7 @@ internal class StationList(context: Context, private val radio: RadioService,
 
     fun update(id: Int = -1, bitmap: Bitmap? = null, data: ByteArray? = null) {
         removeCallbacks(refresh)
-        if (server !== radio.server || (id >= -1 && (!isAttachedToWindow || windowVisibility != VISIBLE))) return
+        if (directory !== radio.channels || (id >= -1 && (!isAttachedToWindow || windowVisibility != VISIBLE))) return
         Core.drawer(this, radio.listener, generation, ticks(), firstVisiblePosition, active, id,
             bitmap?.allocationByteCount ?: 0, bitmap, data)
     }
@@ -107,10 +107,15 @@ internal class StationList(context: Context, private val radio: RadioService,
         if (wait > 0) postDelayed(refresh, wait)
     }
     private fun start(id: Int, snapshot: Boolean, path: ByteArray) {
+        val server = directory[id].endpoint
+        if (server == null) {
+            post { if (directory === radio.channels) update(id) }
+            return
+        }
         lateinit var call: SocketIO
         call = if (snapshot) server.now(path.decodeToString()) { data ->
             if (pending.remove(id, call)) update(id, data = data)
-        } else server.cover(path.decodeToString(), thumbnail = true) { image ->
+        } else server.cover(path.decodeToString().substringAfter(':'), thumbnail = true) { image ->
             if (pending.remove(id, call)) update(id, image)
         }
         pending[id] = call

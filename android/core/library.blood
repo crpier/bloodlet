@@ -1,0 +1,129 @@
+namespace bloodlet
+
+// A server token is unique to an authenticated endpoint for this service's
+// lifetime. Never construct a URL or choose credentials from remote metadata.
+@derive(std.Json)
+priv struct LibraryRow {
+    priv owner: u32
+    priv id: str
+    priv name: str
+    priv available: bool
+}
+
+priv fn owner(m: Mobile, index: u64) -> u32 { m.owners.get(index) ?? 0 }
+
+priv fn picture_key(server: u32, path: str) -> str {
+    if server == 0 || path.is_empty() { path.clone() } else { "$server:$path" }
+}
+
+// Apply only after read_schedule validates the unqualified paths.
+priv fn qualify(mut s: Schedule, server: u32) {
+    if server == 0 { return }
+    s.track.artwork = picture_key(server, s.track.artwork)
+    for r in mut s.upcoming { r.track.artwork = picture_key(server, r.track.artwork) }
+    for r in mut s.recent { r.track.artwork = picture_key(server, r.track.artwork) }
+    for path in mut s.covers { path = picture_key(server, path) }
+}
+
+priv fn locate(m: Mobile, handle: u32, rows: Vec<LibraryRow>) -> u32 {
+    if handle == 0 { return 0 }
+    let index = handle.to_u64() - 1
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.available && row.owner == owner(m, index) && row.id == m.stations[index].id {
+            return i.to_u32() + 1
+        }
+    }
+    0
+}
+
+// A directory completion may insert stations *before* a playing station.
+// Move the numeric handles, not the stream, decoder, retry or audio focus.
+priv fn relist(mut m: Mobile, rows: Vec<LibraryRow>, initial: u32) -> bool {
+    let s = m.phone.listener
+    let playing = locate(m, s.playing, rows)
+    if s.playing != 0 && playing == 0 { return false }
+    let shown = locate(m, s.shown, rows)
+    let previous = locate(m, s.previous, rows)
+    if shown == 0 { shown = if playing != 0 { playing } else { initial } }
+    if shown == 0 || shown.to_u64() > rows.len() || !rows[shown.to_u64()-1].available { return false }
+    let tracks = Map.new<u32, MobileTrack>()
+    for old in m.tracks.keys_view() {
+        let id = locate(m, old, rows)
+        if id != 0 {
+            if m.tracks.get_cloned(old) is .Some(track) { tracks.insert(id, track) }
+        }
+    }
+    m.tracks = move tracks
+    m.feeds.clear()
+    m.stations.clear()
+    m.owners.clear()
+    m.disabled.clear()
+    for row in rows {
+        m.stations.push(Listing { id: row.id.clone(), name: row.name.clone(), stream: "", brp: true })
+        m.owners.push(row.owner)
+        if !row.available { m.disabled.insert(m.stations.len().to_u32()) }
+    }
+    drawer_suspend(mut m, m.drawer_id, true)
+    s.stations = rows.len().to_u32()
+    s.playing = playing
+    s.previous = previous
+    listener_route(mut s, shown, 0)
+    m.phone.listener = s
+    true
+}
+
+// Skip inaccessible rows on headset controls without temporarily tuning them.
+priv fn skip_station(mut s: Listener, disabled: std.BTreeSet<u32>, event: u32) -> bool {
+    let current = if s.playing != 0 { s.playing } else if s.previous != 0 { s.previous } else { s.shown }
+    let target = current
+    for _ in 0..s.stations {
+        target = if event == 16 {
+            if target == 1 { s.stations } else { target - 1 }
+        } else if target == s.stations { 1u32 } else { target + 1 }
+        if target == current { return false }
+        if !disabled.contains(target) {
+            // Position the cursor one step before target for drive's normal skip.
+            let cursor = if event == 16 {
+                if target == s.stations { 1u32 } else { target + 1 }
+            } else if target == 1 { s.stations } else { target - 1 }
+            if s.playing != 0 { s.playing = cursor } else { s.previous = cursor }
+            return true
+        }
+    }
+    false
+}
+
+test "late directories rebase the active handle and isolate the same station and artwork path" {
+    let m = mobile_session([])
+    let a = LibraryRow { owner: 1, id: "north", name: "One", available: true }
+    let b = LibraryRow { owner: 2, id: "north", name: "Two", available: true }
+    assert relist(mut m, [b.clone()], 1)
+    let start = mobile_step(mut m, 0, 0, 0, 0, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    let song = r#"{"station":"north","track":{"title":"A","artwork":"/api/stations/north/art/a"}}"#
+    let first = mobile_step(mut m, 12, 1, 200, 1, 0, 0.0, song).unwrap_or(PhoneEffects {})
+    assert first.artwork == "2:/api/stations/north/art/a"
+    assert relist(mut m, [a.clone(), b.clone()], 1)
+    let update = mobile_step(mut m, 19, 0, 0, 1, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    assert update.playing == 2 && update.serial == start.serial && !update.retire && update.artwork == first.artwork
+    let _ = mobile_step(mut m, 5, 1, 0, 1, 0, 0.0, "")
+    let preview = mobile_step(mut m, 12, 1, 200, 1, 0, 0.0, song).unwrap_or(PhoneEffects {})
+    assert preview.playing == 2 && preview.display == 1 && preview.art.fetch == ["1:/api/stations/north/art/a"]
+    assert !relist(mut m, [a.clone()], 1)
+    assert relist(mut m, [b.clone()], 1)
+    assert m.phone.listener.shown == 1 && m.phone.listener.playing == 1
+}
+
+test "headset skips unavailable stations across servers and wraps" {
+    let m = mobile_session([])
+    assert relist(mut m, [LibraryRow { owner: 1, id: "a", name: "A", available: true },
+        LibraryRow { owner: 2, id: "b", name: "B", available: false },
+        LibraryRow { owner: 3, id: "c", name: "C", available: true }], 1)
+    assert mobile_step(mut m, 5, 2, 0, 0, 0, 0.0, "").is_none()
+    let next = mobile_step(mut m, 17, 0, 0, 0, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    assert next.playing == 3 && next.focus
+    let previous = mobile_step(mut m, 16, 0, 0, 1, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    assert previous.playing == 1 && previous.retire
+    let wrap = mobile_step(mut m, 16, 0, 0, 1, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    assert wrap.playing == 3
+}

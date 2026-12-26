@@ -8,7 +8,7 @@ pub fn java_screen(raw: u64, instance: u64, launch: u8) -> u64 {
 
 @export("Java_org_bloodlet_radio_Core_activity")
 pub fn java_activity(raw: u64, instance: u64, activity: u64, handle: u64, event: u32, serial: u32, value: u32,
-                     guest: u8, optional: u8, temporary: u8, bytes: u64, connection: u64, user: u64, password: u64) {
+                     temporary: u8, bytes: u64, connection: u64, user: u64, password: u64) {
     let _ = instance
     if event == 13 {
         let _ = std.hot.try_box_drop<Screen>(handle)
@@ -17,32 +17,30 @@ pub fn java_activity(raw: u64, instance: u64, activity: u64, handle: u64, event:
     provide { std.Unsafe } { provide { jni.JniCall } {
         let env = jni.JniEnv.from_raw(raw)
         let p = peer(env, activity) ?? return
-        let flags = guest.to_u32() << 1 | optional.to_u32() << 2 | temporary.to_u32() << 3
+        let origin = std.text.from_utf8_slice(take_bytes(env, bytes, 8192) ?? []) ?? ""
         let .Some(s) = std.hot.try_box_take<Screen>(handle) else { return }
-        let effects = account_event(p, mut s, event, serial, value, flags, bytes) ?? ScreenEffects {}
+        let effects = activity_event(mut s, event, serial, value, temporary != 0, origin)
         let server = s.origin.clone()
         std.hot.box_put<Screen>(handle, move s)
         screen_effects(p, effects, connection, user, password, value != 0, server) ?? ()
     } }
 }
 
-@export("Java_org_bloodlet_radio_Core_create")
-pub fn java_create(raw: u64, instance: u64, ticket: u64, service: u64, origin: u64,
-                  ciphertext: u64, guest: u8, forget: u8) -> u64 {
+@export("Java_org_bloodlet_radio_Core_relist")
+pub fn java_relist(raw: u64, instance: u64, handle: u64, data: u64, initial: u32) -> u64 {
     let _ = instance
-    let .Some(rows) = std.hot.try_box_into_inner<Vec<Listing>>(ticket) else { return 0 }
-    if rows.is_empty() { return 0 }
-    provide { std.Unsafe } { provide { jni.JniCall } {
-        let p = peer(jni.JniEnv.from_raw(raw), service) ?? return 0
-        save_account(p, origin, ciphertext, guest != 0, forget != 0) ?? return 0
+    let bytes = provide { std.Unsafe } { provide { jni.JniCall } {
+        take_bytes(jni.JniEnv.from_raw(raw), data, 2147483647) ?? return 0
     } }
-    std.hot.box_new<Mobile>(mobile_session(move rows))
-}
-
-@export("Java_org_bloodlet_radio_Core_discard")
-pub fn java_discard(raw: u64, instance: u64, ticket: u64) {
-    let _ = (raw, instance)
-    let _ = std.hot.try_box_drop<Vec<Listing>>(ticket)
+    let rows = std.json.decode_bytes<Vec<LibraryRow>>(bytes) ?? return 0
+    let m = if handle == 0 { mobile_session([]) } else {
+        let .Some(current) = std.hot.try_box_take<Mobile>(handle) else { return 0 }
+        current
+    }
+    let ok = relist(mut m, rows, initial)
+    if handle == 0 { return if ok { std.hot.box_new<Mobile>(move m) } else { 0u64 } }
+    std.hot.box_put<Mobile>(handle, move m)
+    if ok { handle } else { 0u64 }
 }
 
 @export("Java_org_bloodlet_radio_Core_destroy")

@@ -250,7 +250,8 @@ def restart():
     launch()
 
 
-def sign_in(remember=True):
+def sign_in(remember=True, added=False):
+    find("Stay signed in")
     nodes = screen()
     fields = [n for n in nodes if n.get("class") == "android.widget.EditText"]
     assert len(fields) == 2
@@ -269,15 +270,75 @@ def sign_in(remember=True):
     shell("input", "text", config["user"])
     nodes = screen()
     assert any(n.get("text") == config["user"] for n in nodes)
-    if remember:
+    if remember and "--servers" not in sys.argv:
         shell("input", "keyevent", "ENTER")  # IME Next
     else:
         tap([n for n in nodes if n.get("class") == "android.widget.EditText"][1])
     assert any(n.get("password") == "true" for n in screen())
     shell("input", "text", config["pass"])
-    shell("input", "keyevent", "ENTER")
-    find("Stations: North")
-    assert not sessions()
+    if "--servers" in sys.argv:
+        tap(find("Sign in", clickable=True))
+    else:
+        shell("input", "keyevent", "ENTER")
+    if not added:
+        find("Stations: North")
+        assert not sessions()
+
+
+def test_servers():
+    global config, fixture
+    first, original = fixture, config
+    second = subprocess.Popen(["node", root / "bin/fixture.mjs", "--pair", "--ephemeral"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    config = json.loads(second.stdout.readline())
+    port = "tcp:" + config["origin"].rsplit(":", 1)[1]
+    adb("reverse", port, port)
+    try:
+        tap("Tune in")
+        expect("north")
+        stream = sessions()[0]["stream"]
+        tap("Account")
+        tap("Add server")
+        tap("https://radio.example.org")
+        assert any(n.get("class") == "android.widget.EditText" and n.get("focused") == "true" for n in screen())
+        shell("input", "text", config["origin"])
+        shell("input", "keyevent", "ENTER")
+        sign_in(added=True)
+        one = "North · " + original["origin"].split("//")[1]
+        two = "North · " + config["origin"].split("//")[1]
+        tap("Stations: " + one)
+        assert int(re.findall(r"\d+", find(one).get("bounds"))[1]) < int(re.findall(r"\d+", find(two).get("bounds"))[1])
+        tap(find(two, clickable=True))
+        find("Stations: " + two)
+        assert sessions()[0]["stream"] == stream
+        tap("Tune in")
+        expect(None)
+        fixture = second
+        expect("north")
+        restart()
+        find("Stations: " + two)
+        expect("north")
+        shell("cmd", "media_session", "dispatch", "previous")
+        expect(None)
+        fixture = first
+        expect("south")
+        stream = sessions()[0]["stream"]
+        adb("reverse", "--remove", port)
+        tap("Account")
+        def last(label):
+            tap([n for n in screen() if label in (n.get("text"), n.get("content-desc"))][-1])
+        last("Refresh")
+        find("Unavailable")
+        last("Sign out")
+        tap("Back")
+        find("Stations: South")
+        assert sessions()[0]["stream"] == stream
+        print("PASS: ordered servers, duplicate IDs, independent credentials, preview, switch, restore, media skip, offline refresh and removal")
+    finally:
+        fixture = first
+        if port in adb("reverse", "--list").decode():
+            adb("reverse", "--remove", port)
+        second.communicate("quit\n", timeout=15)
 
 
 assert shell("getprop", "ro.kernel.qemu") == "1"
@@ -292,6 +353,7 @@ diagnostics = "--diagnostics" in sys.argv
 guest = "--guest" in sys.argv or media_only or handoff or diagnostics
 restore_lock = media_only and shell("locksettings", "get-disabled") == "true"
 fixture = subprocess.Popen(["node", root / "bin/fixture.mjs", *(["--guest"] if guest else []),
+                            *(["--pair"] if "--servers" in sys.argv else []),
                             *(["--diagnostics"] if diagnostics else [])], stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE, text=True)
 try:
@@ -366,6 +428,9 @@ try:
         print("PASS: declined credential storage")
         sys.exit(0)
     sign_in()
+    if "--servers" in sys.argv:
+        test_servers()
+        sys.exit(0)
     restart()
     expect("north")
     find("Stations: North")
@@ -481,7 +546,9 @@ try:
         find("Couldn’t open this Bloodlet server.")
     finally:
         adb("reverse", "tcp:19071", "tcp:19071")
-    tap("Connect")
+    tap("Refresh")
+    find("Back")
+    tap("Back")
     expect("south")
     find("Stations: South")
     tap("Tune out")

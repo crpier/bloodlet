@@ -7,6 +7,8 @@ import android.os.*
 import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
@@ -17,7 +19,10 @@ internal class MainActivity : Activity(), ServiceConnection {
     private var page: Player? = null
     private var screen = 0L
     private var panel: BloodPlayer? = null
-    private var target: Endpoint? = null
+    private var settings = false
+    private var editing = false
+    private var foreground = false
+    private val servers get() = radio.servers
     private val diagnostics = if (BuildConfig.DEBUG) DiagnosticsDialog(this) else null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -41,10 +46,37 @@ internal class MainActivity : Activity(), ServiceConnection {
     override fun onServiceConnected(name: ComponentName, binder: IBinder) {
         radio = (binder as RadioService.Local).radio
         radio.changed = { page?.update() }
-        target = radio.server
-        step(0, value = if (target != null) 1 else 0,
-            origin = target?.origin.orEmpty())
+        radio.directoryChanged = {
+            if (!editing) {
+                if (settings && servers.accounts.isNotEmpty()) manage()
+                else home()
+            }
+        }
+        home()
     }
+
+    private fun home() {
+        editing = false
+        val mode = when {
+            radio.listener != 0L -> 1
+            servers.accounts.isEmpty() -> 0
+            servers.accounts.any { it.loading } -> 2
+            else -> 3
+        }
+        settings = mode == 3
+        step(0, value = mode, origin = if (mode == 0) servers.hint else "")
+        if (mode == 1) {
+            if (page?.directory !== radio.channels) mount(true)
+            if (foreground) radio.resumeRestored()
+        }
+    }
+
+    private fun manage() {
+        editing = false
+        settings = true
+        step(6, value = if (radio.listener == 0L) 0 else 1)
+    }
+
     override fun onServiceDisconnected(name: ComponentName) { finish() }
     @android.annotation.SuppressLint("GestureBackNavigation") // API 33+ uses OnBackInvokedDispatcher.
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
@@ -58,8 +90,13 @@ internal class MainActivity : Activity(), ServiceConnection {
         super.onNewIntent(intent)
         if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) step(12)
     }
-    override fun onResume() { super.onResume(); step(10) }
-    override fun onPause() { step(11); super.onPause() }
+    override fun onResume() {
+        super.onResume()
+        foreground = true
+        step(10)
+        if (page != null) radio.resumeRestored()
+    }
+    override fun onPause() { foreground = false; step(11); super.onPause() }
     private val refresh = object : Runnable {
         override fun run() {
             page?.tick()
@@ -72,7 +109,7 @@ internal class MainActivity : Activity(), ServiceConnection {
         diagnostics?.dismiss()
         step(13)
         screen = 0L
-        if (::radio.isInitialized) radio.changed = null
+        if (::radio.isInitialized) { radio.changed = null; radio.directoryChanged = null }
         unbindService(this)
         super.onDestroy()
     }
@@ -80,11 +117,23 @@ internal class MainActivity : Activity(), ServiceConnection {
     private fun command(code: Int, value: Int, field: ByteArray, password: ByteArray) {
         when (code) {
             1 -> {
-                target = runCatching { Endpoint.parse(field.decodeToString()) }.getOrNull() ?: return step(8)
-                step(1, origin = target!!.origin)
+                val target = runCatching { Endpoint.parse(field.decodeToString()) }.getOrNull() ?: return step(8)
+                if (servers.find(target.origin) != null) return step(8, value = 1)
+                editing = true
+                step(1, origin = target.origin)
             }
             2 -> step(2, value = value, user = field, password = password)
-            else -> step(code)
+            4 -> if (editing && servers.accounts.isNotEmpty()) manage() else home()
+            5 -> servers.accounts.getOrNull(value)?.let {
+                if (!servers.remove(it)) toast("Couldn’t remove the saved login. Clear app storage before reopening.")
+            }
+            20, 21 -> {
+                editing = true
+                settings = false
+                val origin = if (code == 20) "" else servers.accounts.getOrNull(value)?.origin ?: return
+                step(code, value = 1, origin = origin)
+            }
+            22 -> servers.accounts.getOrNull(value)?.let { servers.refresh(it); manage() }
         }
     }
 
@@ -92,14 +141,14 @@ internal class MainActivity : Activity(), ServiceConnection {
                      user: ByteArray? = null, password: ByteArray? = null,
                      connection: Connection? = null, temporary: Boolean = false) {
         if (screen == 0L) return
-        val bound = ::radio.isInitialized
-        Core.activity(this, screen, event, serial, value,
-            (connection?.endpoint ?: target)?.guest == true,
-            connection?.optional ?: (bound && radio.optional), temporary, origin.toByteArray(), connection, user, password)
+        Core.activity(this, screen, event, serial, value, temporary, origin.toByteArray(), connection, user, password)
     }
 
-    private fun disconnect() { radio.disconnect(); target = null }
-    private fun accept(connection: Connection) { radio.connect(connection); target = connection.endpoint }
+    private fun accept(connection: Connection) {
+        if (!servers.connect(connection)) toast("Couldn’t update saved logins. Check device storage.")
+        editing = false
+        settings = false
+    }
     private fun resumeRadio() = radio.resumeOnOpen()
     private fun mount(player: Boolean) {
         page = null
@@ -110,28 +159,31 @@ internal class MainActivity : Activity(), ServiceConnection {
             root.addView(diagnostics?.withEntry(it.view) ?: it.view)
         }
     }
-    private fun present(model: ByteArray) { panel?.present(model, invalidate = true) }
+    private fun present(model: ByteArray) {
+        if (!settings) { panel?.present(model, invalidate = true); return }
+        val rows = JSONArray()
+        for (account in servers.accounts) {
+            val guest = account.endpoint?.guest ?: account.guest
+            rows.put(JSONObject().put("origin", account.origin).put("status", account.status)
+                .put("guest", guest).put("login", !guest || account.optional || account.error == "Sign in required"))
+        }
+        val fields = JSONObject("{${model.decodeToString()}}").put("servers", rows).toString()
+        panel?.present(fields.substring(1, fields.length - 1).toByteArray(), invalidate = true)
+    }
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
     private fun invalid() = step(8)
-    private fun discover(seq: Int, wait: Int, origin: String, header: ByteArray?, saved: String?,
-                         previous: ByteArray, last: ByteArray, remember: Boolean) {
-        if (wait > 0) root.postDelayed({ step(9, seq) }, wait.toLong())
+    private fun discover(seq: Int, origin: String, header: ByteArray?, remember: Boolean) {
         val endpoint = runCatching { Endpoint.parse(origin) }.getOrNull() ?: return invalid()
-        if (header == null) target = endpoint
         val signed = if (header == null) endpoint else Endpoint(endpoint.origin, header)
         thread(name = "Directory") {
-            val next = Connection(signed, saved)
-            val result = runCatching { Core.directory(next, signed.origin.toByteArray(), signed.authorization,
-                previous, last, saved != null, remember) }.getOrDefault(4)
-            val status = if (result == 0 && next.ticket == 0L) 4 else result
-            main.post {
-                try { step(7, seq, status, connection = next, temporary = remember && next.saved == null) }
-                finally { Core.discard(next.ticket) }
-            }
+            val next = Connection(signed, null)
+            val status = next.discover(remember = remember)
+            main.post { step(7, seq, status, connection = next, temporary = remember && next.saved == null) }
         }
     }
 
     private inner class Player {
+        val directory = radio.channels
         private val stations = StationList(this@MainActivity, radio, ::sidebar)
         private val body = BloodPlayer(this@MainActivity) { code, _, _, _ -> control(code) }
         private val width = minOf(resources.configuration.screenWidthDp - 52, 370)
@@ -143,18 +195,23 @@ internal class MainActivity : Activity(), ServiceConnection {
             if (page !== this || shown != radio.shown) return
             when (code) {
                 0 -> radio.action(RadioService.DROP)
-                6 -> step(6)
+                6 -> manage()
                 7 -> drawer.open()
             }
         }
 
         private fun sidebar(handle: Int) {
-            if (page !== this) return
+            if (page !== this || directory !== radio.channels) return
+            if (handle > 0 && directory.getOrNull(handle - 1)?.endpoint == null) {
+                toast("Server unavailable. Refresh it in Account.")
+                return
+            }
             drawer.close()
             if (handle in 1..radio.count) radio.action(RadioService.SELECT, handle)
         }
 
         fun update() {
+            if (directory !== radio.channels) return
             stations.update()
             val changed = shown != radio.shown
             shown = radio.shown

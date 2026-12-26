@@ -40,6 +40,7 @@ priv fn drawer_load(m: Mobile, mut event: DrawerEvent, bytes: [u8]) {
     if bytes.is_empty() || bytes.len() > 65536 || !document(bytes) { return }
     let id = m.stations[event.index.to_u64()].id
     let .Some(s) = read_schedule(bytes, id, 0) ?? .None else { return }
+    qualify(mut s, owner(m, event.index.to_u64()))
     event.track = snapshot_tile(s.track)
     if !s.upcoming.is_empty() { event.next = tile_art(s.upcoming[0].track.artwork) }
     event.remaining = s.end.to_i64() - s.tick.to_i64()
@@ -98,11 +99,12 @@ priv fn drawer_step(mut m: Mobile, generation: u64, now: i64, first: u32, active
     if active {
         let panel = StationPanel { selected: s.shown, audible: s.playing, first: plan.first, total: s.stations }
         for i in 0..plan.tracks.len() {
-            let track = plan.tracks[i]
+            let track = plan.tracks[i].clone()
+            if m.disabled.contains(plan.first + i.to_u32() + 1) { track = Tile { title: "Unavailable" } }
             let path = track.artwork
             if !path.is_empty() && (m.covers.ready.contains(path) || m.thumbnails.contains(path)) &&
                 !panel.data.covers.contains(path) { panel.data.covers.push(path.clone()) }
-            panel.rows.push(DrawerStation { name: m.stations[plan.first.to_u64() + i].name.clone(), track: track.clone() })
+            panel.rows.push(DrawerStation { name: m.stations[plan.first.to_u64() + i].name.clone(), track: track })
         }
         result.visible = panel.data.covers.clone()
         let json = std.json.encode(panel)

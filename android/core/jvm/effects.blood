@@ -55,8 +55,6 @@ priv fn peer_text(p: Peer, value: str) -> jni.JValue
 
 priv fn screen_effects(p: Peer, e: ScreenEffects, connection: u64, user: u64, password: u64, remember: bool, origin: str)
     needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
-    if e.expire { let _ = clear_login(p, false)? }
-    if e.disconnect { peer_send(p, "disconnect", "()V", [])? }
     if e.accept {
         peer_send(p, "accept", "(Lorg/bloodlet/radio/Connection;)V", [jni.JValue.from_obj(jni.JObject.from_raw(connection))])?
     }
@@ -77,11 +75,8 @@ priv fn screen_effects(p: Peer, e: ScreenEffects, connection: u64, user: u64, pa
         }
         header = peer_bytes(p, out[0..n.to_u64()])?
     }
-    let prefs = preferences(p)?
-    let saved = if e.restore { preference_text(prefs, "login")? } else { jni.JValue.null() }
-    peer_send(p, "discover", "(IILjava/lang/String;[BLjava/lang/String;[B[BZ)V",
-        [arg(e.serial), arg(e.wait), peer_text(p, origin)?, header, saved,
-         preference_bytes(prefs, "origin")?, preference_bytes(prefs, "last")?, jni.JValue.from_bool(e.sign && remember)])?
+    peer_send(p, "discover", "(ILjava/lang/String;[BZ)V",
+        [arg(e.serial), peer_text(p, origin)?, header, jni.JValue.from_bool(e.sign && remember)])?
 }
 
 priv struct Subscription {
@@ -90,7 +85,7 @@ priv struct Subscription {
 }
 
 // Resolve numeric handles in the same immutable directory that produced
-// the transition. No second directory or station names live in Kotlin.
+// the transition. The service maps each handle to its scoped endpoint.
 priv struct DeliveryPlan {
     priv watch: Vec<Subscription> = []
     priv station: str = ""
@@ -109,12 +104,12 @@ priv fn mobile_effects(p: Peer, event: u32, e: PhoneEffects, jobs: DeliveryPlan)
     needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
     if e.retry > 0 { return e.retry }
     if event != 13 {
-        peer_send(p, "project", "(IIZJ[B)V", [arg(e.serial), arg(e.display), jni.JValue.from_bool(e.playing != 0),
+        peer_send(p, "project", "(IIIJ[B)V", [arg(e.serial), arg(e.display), arg(e.playing),
             jni.JValue.from_i64(e.offset), peer_bytes(p, e.view)?])?
     }
     if event == 18 { peer_send(p, "closeStream", "()V", [])? }
     if e.retire { stop_devices(p, e.release)? }
-    if !e.remember.is_empty() { remember_station(p, e.remember)? }
+    if !e.remember.is_empty() { peer_send(p, "remember", "([B)V", [peer_bytes(p, e.remember)?])? }
     for id in e.drop { peer_send(p, "watch", "(I[B)V", [arg(id), jni.JValue.null()])? }
     for sub in jobs.watch { peer_send(p, "watch", "(I[B)V", [arg(sub.id), peer_bytes(p, sub.station)?])? }
     for key in e.art.remove { peer_send(p, "removeCover", "([B)V", [peer_bytes(p, key)?])? }

@@ -90,11 +90,26 @@ priv fn account(m: Player, mut v: ui.View<Input>, a: Appearance) {
             caption(mut v, s.notice, 16.0, a.foreground)
         } else {
             v.rect("gap", ui.Box { h: .Fixed(18.0) })
-            caption(mut v, if settings { "Account" } else if login { "Sign in" } else { "Connect to radio" }, 29.0, a.foreground)
-            if settings || login { caption(mut v, s.origin, 15.0, a.shade(75)) }
+            caption(mut v, if settings { "Servers" } else if login { "Sign in" } else { "Connect to radio" }, 29.0, a.foreground)
+            if login { caption(mut v, s.origin, 15.0, a.shade(75)) }
             if settings {
-                if s.optional { v.button_box("login", "Sign in", .Fill, .Fixed(52.0), primary, .Press(3, 0)) }
-                v.button_box("leave", if s.guest { "Disconnect" } else { "Sign out" }, .Fill, .Fixed(52.0), secondary, .Press(5, 0))
+                v.button_box("add", "Add server", .Fill, .Fixed(52.0), primary, .Press(20, 0))
+                for i in 0..s.servers.len() {
+                    let server = s.servers[i]
+                    v.col("server-$i", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+                        caption(mut v, server.origin, 17.0, a.foreground)
+                        caption(mut v, server.status, 15.0, a.shade(75))
+                        if server.login {
+                            v.button_box("login", if server.guest { "Sign in" } else { "Change login" },
+                                .Fill, .Fixed(48.0), secondary, .Press(21, i.to_i32()))
+                        }
+                        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                            v.button_box("retry", "Refresh", .Fill, .Fixed(48.0), secondary, .Press(22, i.to_i32()))
+                            v.button_box("leave", if server.guest { "Disconnect" } else { "Sign out" },
+                                .Fill, .Fixed(48.0), secondary, .Press(5, i.to_i32()))
+                        }
+                    }
+                }
             } else if login {
                 caption(mut v, "Username", 15.0, a.shade(80))
                 f.user.declare(mut v, "user", "Username", field)
@@ -119,7 +134,7 @@ priv fn account(m: Player, mut v: ui.View<Input>, a: Appearance) {
                     v.button_box("submit", if login { "Sign in" } else { "Connect" }, .Fill, .Fixed(54.0),
                         primary, .Press(if login { 2 } else { 1 }, 0))
                 }
-                if login || settings {
+                if login || s.back {
                     v.key(.Escape, ui.Mods {}, .Press(4, 0))
                     v.button_box("back", "Back", .Fill, .Fixed(50.0), secondary, .Press(4, 0))
                 }
