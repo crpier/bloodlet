@@ -78,3 +78,23 @@ test "station rows send absolute handles after the preload window scrolls" {
     scene.input_with(mut m, .Activate { id }, draw, on)
     assert m.action == 10 && m.value == 4 && !m.tapped
 }
+
+test "pending discovery keeps cancellation available without changing the submitted login" {
+    for page in ["connect", "login"] {
+        let m = Player { state: Display { generation: 1, playing: false, page: page.clone() } }
+        m.form.busy = true
+        let scene = ui.Scene.new<Input>(320.0, 360.0)
+        let host = ui.FakeShell {}
+        scene.prefer(.Instant)
+        let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+        let form = ui.key("form")
+        scene.input_with(mut m, .Activate { id: form.child("save").child("action") }, draw, on)
+        apply_input(mut m, .Remember(false))
+        apply_input(mut m, .Reveal)
+        assert m.form.remember && m.form.password.keyboard is .Password
+        apply_input(mut m, .Press(2, 0))
+        assert m.action == 0
+        scene.input_with(mut m, .Activate { id: form.child("cancel") }, draw, on)
+        assert m.action == 4
+    }
+}

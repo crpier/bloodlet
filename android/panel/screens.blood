@@ -86,7 +86,12 @@ priv fn account(m: Player, mut v: ui.View<Input>, a: Appearance) {
     let margin = std.num.max(22.0f32, (v.width() - 420.0) / 2.0)
     v.scroll("form", ui.Box { style: base, h: .Fill, gap: 14.0, pad: ui.Insets.xy(margin, 26.0) }) { mut v =>
         caption(mut v, "bloodlet", 24.0, a.red())
-        if s.page == "waiting" {
+        if f.busy {
+            // Edits would no longer affect the request, including the save switch.
+            caption(mut v, "Connecting…", 16.0, a.foreground)
+            v.key(.Escape, ui.Mods {}, .Press(4, 0))
+            v.button_box("cancel", "Cancel", .Fill, .Fixed(50.0), secondary, .Press(4, 0))
+        } else if s.page == "waiting" {
             caption(mut v, s.notice, 16.0, a.foreground)
         } else {
             v.rect("gap", ui.Box { h: .Fixed(18.0) })
@@ -126,18 +131,14 @@ priv fn account(m: Player, mut v: ui.View<Input>, a: Appearance) {
                 caption(mut v, "Server", 15.0, a.shade(80))
                 f.address.declare(mut v, "address", "https://radio.example.org", field)
             }
-            if f.busy {
-                caption(mut v, "Connecting…", 16.0, a.foreground)
-            } else {
-                if !s.notice.is_empty() { caption(mut v, s.notice, 15.0, a.red()) }
-                if !settings {
-                    v.button_box("submit", if login { "Sign in" } else { "Connect" }, .Fill, .Fixed(54.0),
-                        primary, .Press(if login { 2 } else { 1 }, 0))
-                }
-                if login || s.back {
-                    v.key(.Escape, ui.Mods {}, .Press(4, 0))
-                    v.button_box("back", "Back", .Fill, .Fixed(50.0), secondary, .Press(4, 0))
-                }
+            if !s.notice.is_empty() { caption(mut v, s.notice, 15.0, a.red()) }
+            if !settings {
+                v.button_box("submit", if login { "Sign in" } else { "Connect" }, .Fill, .Fixed(54.0),
+                    primary, .Press(if login { 2 } else { 1 }, 0))
+            }
+            if login || s.back {
+                v.key(.Escape, ui.Mods {}, .Press(4, 0))
+                v.button_box("back", "Back", .Fill, .Fixed(50.0), secondary, .Press(4, 0))
             }
         }
     }

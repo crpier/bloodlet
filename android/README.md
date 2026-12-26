@@ -11,6 +11,8 @@ The app uses English and the system media volume.
    after a Basic challenge. On a mixed server, use **Account → Sign in**.
    Leave **Stay signed in** on to play automatically when you reopen the app.
    Turn it off on a shared device to keep this login in memory only.
+   While connecting or signing in, tap **Cancel** or use Android Back to
+   discard the result without adding a server or changing a saved login.
 2. Tap the drop to listen after the first connection. Swipe right across
    the player or tap the station name to open the sidebar. Each BRP station
    shows the current cover, song and artist. A colored vinyl sleeve stands

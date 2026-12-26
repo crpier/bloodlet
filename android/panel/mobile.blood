@@ -62,10 +62,14 @@ priv struct Activity {
 }
 
 priv fn apply_input(mut m: Player, action: Input) {
+    // Ignore stale form controls until the busy scene replaces them.
+    if m.form.busy {
+        let .Press(code, _) = action else { return }
+        if code != 4 { return }
+    }
     match action {
         .Transport(generation) => m.tapped = generation != 0 && generation == m.state.generation.to_u32()
         .Press(code, value) => {
-            if m.form.busy { return }
             m.action = code
             m.value = value
         }
@@ -213,7 +217,7 @@ priv fn dispatch(mut app: Activity, handle: u64, ev: ui.engine.HostEvent, reduce
         if app.accessible { app.reader = app.surface.project_reader([]) }
     }
     let flags = app.surface.requests(if app.editing { 1 } else { 0 }, false)
-    if app.player.state.back || app.player.state.page == "login" {
+    if app.player.form.busy || app.player.state.back || app.player.state.page == "login" {
         flags = flags | ui.android.REQ_BACK
     }
     if app.player.motion.running { flags | ui.android.REQ_WANTS_FRAME } else { flags }
