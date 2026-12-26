@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Build a signed debug update, or verify an existing APK against an independent pin.
+set -euo pipefail
+fail() { echo "Phone update blocked: $*" >&2; exit 1; }
+tools=${ANDROID_HOME:?Set ANDROID_HOME}/build-tools/37.0.0
+expected=${BLOODLET_UPDATE_SHA256:-}
+[[ $expected =~ ^[0-9a-fA-F]{64}$ ]] || fail 'set BLOODLET_UPDATE_SHA256 from a trusted previous build'
+verify() {
+    local certs digest package
+    certs=$("$tools/apksigner" verify --print-certs "$1") || fail 'invalid APK signature'
+    digest=$(awk '/certificate SHA-256 digest:/ {print $NF}' <<<"$certs")
+    [[ $digest == "${expected,,}" ]] || fail 'wrong signing certificate; recover the original keystore, do not uninstall'
+    package=$("$tools/aapt" dump badging "$1" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+    [[ $package == org.bloodlet.radio ]] || fail 'wrong application ID'
+    echo "Verified $package and phone signing certificate: $1" >&2
+}
+if [[ $# == 2 && $1 == verify ]]; then
+    verify "$2"
+    exit 0
+fi
+[[ $# == 0 ]] || fail 'usage: bin/phone-update [verify APK]'
+[[ ${BLOODLET_UPDATE_STORE:-} == /* && -f $BLOODLET_UPDATE_STORE && -r $BLOODLET_UPDATE_STORE ]] ||
+    fail 'set BLOODLET_UPDATE_STORE to the absolute path of the original debug keystore'
+cd "$(dirname "$0")/.."
+./gradlew assembleDebug >&2
+# Return a separate verified snapshot, never the mutable Gradle output.
+out=$(mktemp -d "$PWD/build/phone-update.XXXXXXXX")
+apk=$out/Bloodlet-diagnostics-update-arm64.apk
+cp build/outputs/apk/debug/Bloodlet-debug.apk "$apk"
+verify "$apk"
+printf '%s\n' "$apk"

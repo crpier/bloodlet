@@ -113,9 +113,27 @@ workspace links the Android shared library against a pinned, checksum-verified
 libopus 1.5.2 built locally. The APK includes the Blood, Opus and desktop notices.
 No server configuration, login or music library is needed at build time.
 
-The debug APK is `build/outputs/apk/debug/Bloodlet-debug.apk`. Install
-with `adb install -r build/outputs/apk/debug/Bloodlet-debug.apk`.
-This is a development build. Keep the local debug key private.
+For disposable emulators, use `adb install -r build/outputs/apk/debug/Bloodlet-debug.apk`.
+
+## Updating an existing debug installation
+
+Android requires a matching signing identity for in-place updates. Keep the
+original debug keystore backed up securely outside Git. Set these environment
+variables locally, not in the repository:
+
+1. `BLOODLET_UPDATE_STORE`: absolute path to the original Android debug keystore
+   (standard debug alias and passwords). Ordinary builds without this variable
+   use the Android plugin's default debug keystore.
+2. `BLOODLET_UPDATE_SHA256`: 64 hexadecimal digits from the signer certificate
+   SHA-256 digest shown by `apksigner verify --print-certs previous.apk` on a
+   **trusted, previously installed APK**, not the candidate update.
+
+Run `bin/phone-update` to build and print the verified APK path on stdout.
+`bin/phone-update verify APK` checks an existing file using only the fingerprint
+and Android build tools. Both check the APK signature, single expected signer
+and application ID. Neither installs or transfers files. If verification fails,
+recover the original key rather than changing the pin or uninstalling the app.
+Android's version downgrade checks still apply.
 
 ## Blood player
 

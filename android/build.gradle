@@ -4,6 +4,11 @@ plugins {
 
 android {
     buildFeatures { buildConfig = true }
+    // Never let the phone-update build guess which Android user home to use.
+    def updateStore = providers.environmentVariable("BLOODLET_UPDATE_STORE").orNull
+    if (updateStore) {
+        signingConfigs.debug.storeFile = file(updateStore)
+    }
     buildTypes {
         debug { versionNameSuffix = '-diagnostics' }
     }
