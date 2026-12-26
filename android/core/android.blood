@@ -170,6 +170,45 @@ pub struct Writer {
     pub epoch: i64 = 0
     pub position: i64 = 0
     pub previous: i64 = 0
+    pub sent: u64 = 0
+    pub missing: u64 = 0
+    pub gap: u64 = 0
+    pub gaps: u64 = 0
+}
+
+// Only the contiguous run is playable before the next hole. Queueing
+// merges adjacent intervals; delivery clips the head to the cursor.
+@export("bl_buffer_depth")
+pub fn buffer_depth(q: Delivery) -> u64 {
+    if q.count == 0 || q.starts[q.head] > q.cursor { return 0 }
+    q.stops[q.head] - q.cursor
+}
+
+priv fn missing_frames(mut w: Writer, frames: u64) {
+    if frames == 0 || w.sent == 0 { return }
+    if w.gap == 0 { w.gaps += 1 }
+    w.gap += frames
+    w.missing += frames
+}
+
+// Inspect occupancy before delivered() consumes it. A single render can
+// straddle startup, multiple holes and actual digital silence. No PCM scan.
+priv fn account_block(mut w: Writer, q: Delivery, frames: u64) {
+    let at = q.cursor
+    let end = at + frames
+    for i in 0..q.count {
+        let slot = (q.head + i) % 32
+        if q.starts[slot] >= end { break }
+        let first = std.num.max(at, q.starts[slot])
+        let last = std.num.min(end, q.stops[slot])
+        if last <= first { continue }
+        missing_frames(mut w, first - at)
+        w.sent += last - first
+        w.gap = 0
+        at = last
+        if at == end { return }
+    }
+    missing_frames(mut w, end - at)
 }
 
 // The next render can only start once the device has accepted the whole
@@ -188,8 +227,32 @@ pub fn device_block(mut w: Writer, mut q: Delivery, mut ring: [f32], mut pcm: [f
         w.position = position
     }
     render_frames(mut ring, start, 1.0, mut pcm)
+    account_block(mut w, q, pcm.len() / 2)
     let _sent = delivered(mut q, start, pcm.len() / 2)
     w.epoch
+}
+
+test "writer ignores startup, counts queued silence and sees holes within and across writes" {
+    let w = Writer {}
+    let q = Delivery {}
+    let ring = [0.0f32; 5760]
+    let pcm = [0.0f32; 960]
+    let silence = [0.0f32; 120]
+    assert device_block(mut w, mut q, mut ring, mut pcm, 50000, 0, 0) > 0
+    assert w.sent == 0 && w.missing == 0 && w.gaps == 0
+    assert queue_samples(mut q, mut ring, 480, 600, silence) == 1
+    assert queue_samples(mut q, mut ring, 480, 700, silence) == 1
+    assert buffer_depth(q) == 0
+    assert device_block(mut w, mut q, mut ring, mut pcm, 50480, 0, 0) > 0
+    assert w.sent == 120 && w.missing == 240 && w.gap == 200 && w.gaps == 2
+    assert device_block(mut w, mut q, mut ring, mut pcm, 50960, 0, 0) > 0
+    assert w.missing == 720 && w.gap == 680 && w.gaps == 2
+    assert queue_samples(mut q, mut ring, 1440, 1450, pcm) == 1
+    assert queue_samples(mut q, mut ring, 1440, 1930, silence) == 1
+    assert queue_samples(mut q, mut ring, 1440, 2000, silence) == 1
+    assert device_block(mut w, mut q, mut ring, mut pcm, 51440, 0, 0) > 0
+    assert w.sent == 590 && w.missing == 730 && w.gap == 0 && w.gaps == 2
+    assert buffer_depth(q) == 70
 }
 
 test "device writer consumes once, ignores a stale stamp and stops before rendering after suspend" {

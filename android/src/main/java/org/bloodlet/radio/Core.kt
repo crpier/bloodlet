@@ -22,6 +22,10 @@ internal object Core {
     external fun decoder(): Long
     external fun retire(d: Long)
     fun ring(): ByteBuffer = ByteBuffer.allocateDirect(size(2))
+    // Under synchronized(ring), reuse LongArray(6). At 48 frames/ms:
+    // cursor, contiguous depth, total missing after startup, active gap,
+    // gap count (including active), total rendered from queued audio.
+    external fun ringStats(ring: ByteBuffer, stats: LongArray)
     external fun screen(launch: Boolean): Long
     external fun activity(activity: MainActivity, handle: Long, event: Int, serial: Int, value: Int,
                           guest: Boolean, optional: Boolean, temporary: Boolean, origin: ByteArray,

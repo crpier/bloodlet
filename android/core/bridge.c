@@ -58,3 +58,13 @@ METHOD(jlong, render)(ARGS, jobject output, jfloatArray block, jlong now, jlong 
     (*env)->SetFloatArrayRegion(env, block, 0, 960, pcm);
     return epoch;
 }
+
+METHOD(void, ringStats)(ARGS, jobject output, jlongArray stats) {
+    Output *o = storage(env, output, sizeof(*o));
+    if (!o || (*env)->GetArrayLength(env, stats) < 6) return;
+    const jlong values[] = {
+        o->delivery.cursor, bl_buffer_depth(&o->delivery), o->writer.missing,
+        o->writer.gap, o->writer.gaps, o->writer.sent
+    };
+    (*env)->SetLongArrayRegion(env, stats, 0, 6, values);
+}

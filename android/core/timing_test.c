@@ -64,6 +64,7 @@ int main(void) {
         }
     }
     assert(checked > DURATION - RATE);
+    assert(writer.sent == checked && !writer.missing && !writer.gaps);
     printf("%llu consecutive stereo frames across %u packets, no skips or repeats\n",
            (unsigned long long)checked, packets);
     return 0;
