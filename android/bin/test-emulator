@@ -26,6 +26,11 @@ def shell(*args):
     return adb("shell", *args).decode().strip()
 
 
+def radio_awake():
+    return any("PARTIAL_WAKE_LOCK" in line and "Bloodlet:radio" in line
+               for line in shell("dumpsys", "power").splitlines())
+
+
 def screen():
     # During a cold launch uiautomator can report a null accessibility
     # root. Retry the dump only; a valid tree still has to pass every check.
@@ -75,6 +80,51 @@ def expect(station):
         if time.monotonic() >= deadline:
             raise AssertionError((station, rows))
         time.sleep(.15)
+
+
+def wait_route(kind):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        dump = shell("dumpsys", "connectivity")
+        active = re.search(r"Active default network: (\d+)", dump)
+        if active and any("NetworkAgentInfo{network{" + active[1] + "}" in row and "ni{" + kind in row
+                          for row in dump.splitlines()):
+            return
+        time.sleep(.1)
+    raise AssertionError("No default " + kind + " route")
+
+
+def test_handoff():
+    # adb reverse stays connected even after Wi-Fi disappears. The old socket
+    # cannot time out to make this test pass: the app must initiate the swap.
+    wait_route("WIFI")
+    shell("input", "keyevent", "HOME")
+    shell("input", "keyevent", "KEYCODE_SLEEP")
+    try:
+        for mode, kind in [("disable", "MOBILE"), ("enable", "WIFI")]:
+            old = sessions()[0]["stream"]
+            shell("svc", "wifi", mode)
+            wait_route(kind)
+            start = time.monotonic()
+            while time.monotonic() - start < 5:
+                rows = sessions()
+                if (len(rows) == 1 and rows[0]["stream"] != old and rows[0]["station"] == "north"
+                        and rows[0]["bytes"] and "state=PLAYING(3)" in shell("dumpsys", "media_session")):
+                    break
+                time.sleep(.1)
+            else:
+                raise AssertionError((kind, rows))
+            print(f"{kind}: fresh stream playing {time.monotonic()-start:.2f}s after route detection")
+            assert radio_awake()
+        shell("cmd", "media_session", "dispatch", "pause")
+        expect(None)
+        shell("svc", "wifi", "disable")
+        wait_route("MOBILE")
+        time.sleep(1)
+        assert not sessions() and not radio_awake()
+        print("PASS: screen-off handoff both ways, paused player stays paused")
+    finally:
+        shell("svc", "wifi", "enable")
 
 
 def shot(name):
@@ -157,7 +207,10 @@ assert shell("pm", "clear", package) == "Success"
 shell("input", "keyevent", "KEYCODE_WAKEUP")
 shell("wm", "dismiss-keyguard")
 adb("reverse", "tcp:19071", "tcp:19071")
-guest = "--guest" in sys.argv
+media_only = "--media" in sys.argv
+handoff = "--handoff" in sys.argv
+guest = "--guest" in sys.argv or media_only or handoff
+restore_lock = media_only and shell("locksettings", "get-disabled") == "true"
 fixture = subprocess.Popen(["node", root / "bin/fixture.mjs", *(["--guest"] if guest else [])], stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE, text=True)
 try:
@@ -173,6 +226,46 @@ try:
         assert not sessions()
         restart()
         expect("north")
+        if handoff:
+            find("Tune out")
+            test_handoff()
+            sys.exit(0)
+        if media_only:
+            find("Tune out")
+            stream = sessions()[0]["stream"]
+            shell("input", "keyevent", "HOME")
+            # Remove only the disposable app's own single-activity task.
+            task = re.search(r"taskId=(\d+): " + re.escape(package + "/" + package + ".MainActivity"),
+                             shell("am", "stack", "list"))
+            assert task
+            shell("am", "stack", "remove", task[1])
+            if restore_lock:
+                shell("locksettings", "set-disabled", "false")
+            shell("input", "keyevent", "KEYCODE_SLEEP")
+            time.sleep(70)
+            assert radio_awake() and sessions()[0]["stream"] == stream
+            assert "isForeground=true" in shell("dumpsys", "activity", "services", package)
+            assert "Signal Check · North" in shell("dumpsys", "media_session")
+            notes = shell("dumpsys", "notification", "--noredact")
+            assert any("pkg=" + package in line and "category=transport" in line and "vis=PUBLIC" in line
+                       for line in notes.splitlines())
+            shell("input", "keyevent", "KEYCODE_WAKEUP")
+            time.sleep(2)
+            assert "showing=true" in shell("dumpsys", "window", "policy")
+            shot("lock-screen")
+            shell("cmd", "media_session", "dispatch", "next")
+            expect("south")
+            shell("cmd", "media_session", "dispatch", "previous")
+            expect("north")
+            shell("cmd", "media_session", "dispatch", "pause")
+            expect(None)
+            assert not radio_awake()
+            assert "Signal Check · North" in shell("dumpsys", "media_session")
+            shell("cmd", "media_session", "dispatch", "play")
+            expect("north")
+            assert radio_awake()
+            print("PASS: task removal, screen off, foreground playback, lock-screen media controls")
+            sys.exit(0)
         tap("Account")
         tap("Disconnect")
         expect(None)
@@ -267,11 +360,17 @@ try:
     # Span at least two station transitions and several ring wraps. Count
     # device underruns separately from HTTP delivery and media state.
     pid = shell("pidof", package)
-    time.sleep(30)
+    # Cross a wake-lock renewal with the screen off and the UI backgrounded.
+    shell("input", "keyevent", "KEYCODE_SLEEP")
+    time.sleep(70)
     assert expect("south") > first
+    assert radio_awake()
+    assert "isForeground=true" in shell("dumpsys", "activity", "services", package)
     assert "Signal Check · South" in shell("dumpsys", "media_session")
     shell("cmd", "media_session", "dispatch", "pause")
     expect(None)
+    assert not radio_awake()
+    assert "Signal Check · South" in shell("dumpsys", "media_session")
     # The server releases its slot before the last blocking write returns.
     # Wait for the output summaries from both the switch and the pause.
     logs = adb("logcat", "-m", "2", "--pid", pid, "-s", "BloodletAudio:D").decode()
@@ -281,6 +380,8 @@ try:
     print(f"AudioTrack: {outputs[-1][0]} stereo frames, zero underruns in background test")
     shell("cmd", "media_session", "dispatch", "play")
     expect("south")
+    shell("input", "keyevent", "KEYCODE_WAKEUP")
+    shell("wm", "dismiss-keyguard")
     sessions("disconnect")
     expect(None)
     shell("am", "start", "-W", "-n", package + "/.MainActivity")
@@ -323,6 +424,10 @@ except Exception:
     print(adb("logcat", "-d", "-s", "BloodletAudio:D", "BloodletArt:D").decode()[-1800:])
     raise
 finally:
+    shell("input", "keyevent", "KEYCODE_WAKEUP")
+    shell("wm", "dismiss-keyguard")
+    if restore_lock:
+        shell("locksettings", "set-disabled", "true")
     shell("am", "force-stop", package)
     adb("reverse", "--remove", "tcp:19071")
     fixture.communicate("quit\n", timeout=15)

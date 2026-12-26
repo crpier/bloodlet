@@ -35,6 +35,7 @@ art and local start times. A colored vinyl sleeve stands in for missing art.
 | ↑ / ↓ | Preview the previous or next station |
 | ← / → | Change volume by five percentage points |
 | Media Play / Pause | Control the station you were listening to |
+| Media Previous / Next | Tune the previous or next station without previewing |
 | Ctrl+W | Minimize and keep listening |
 | ? / F1 | Show keyboard shortcuts |
 | Q / Ctrl+Q | Quit |

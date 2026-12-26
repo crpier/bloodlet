@@ -160,7 +160,7 @@ to compare BRP samples with an uninterrupted decode, render the scheduled
 blocks, check live recovery after a delayed first read, switch protected
 stations and exercise the admin console.
 On Linux, `node --test tests/media-keys.mjs` also checks Chromium's Play,
-Pause and Play/Pause actions with `dbus-daemon` and `busctl` on a private bus.
+Pause, Play/Pause, Previous and Next actions with `dbus-daemon` and `busctl` on a private bus.
 `npm run package:worker` makes two Wrangler dry-run builds using the
 [example bindings](wrangler.example.jsonc). Run build
 commands sequentially because Blood shares a compiler store.

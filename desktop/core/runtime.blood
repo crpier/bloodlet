@@ -34,7 +34,7 @@ priv struct LiveStream {
 }
 
 priv extern service Linux {
-    fn update(bus: u64, state: u32, volume: u32, title: std.ffi.CStr, artist: std.ffi.CStr,
+    fn update(bus: u64, state: u32, volume: u32, skip: u32, title: std.ffi.CStr, artist: std.ffi.CStr,
               station: std.ffi.CStr) = "bl_host_update"
     fn warn(message: std.ffi.CStr) = "bl_host_warn"
     fn query() -> u64 = "bl_host_query"
@@ -195,7 +195,8 @@ priv fn sync_media(a: Runtime) needs { Linux, std.mem.Arena } {
     let title = std.ffi.CStr.from_str(label.title) ?? return
     let artist = std.ffi.CStr.from_str(label.artist) ?? return
     let station = std.ffi.CStr.from_str(label.station) ?? return
-    Linux.update(a.bus, a.state.playback, a.state.volume, title, artist, station)
+    let skip = bit(a.state.playback != 0 && a.desktop.player.stations > 1)
+    Linux.update(a.bus, a.state.playback, a.state.volume, skip, title, artist, station)
 }
 
 priv fn apply_jobs(mut a: Runtime, e: DesktopEffects, art: CoverChanges, value: u32, password: str)

@@ -482,8 +482,14 @@ async function createPlayer(selected,grid,unmuted) {
   audio.onerror=()=>nativeEvent(33);
   play.onclick=()=>transport(0);
   window.addEventListener("pagehide",()=>step(1,0,8|flags()));
-  if (media) for (const [key,action] of [["play",2],["pause",1],["stop",1]])
-    media.setActionHandler(key,()=>transport(action));
+  if (media) {
+    const actions=[["play",2],["pause",1],["stop",1]];
+    if (stations.length>1) actions.push(["previoustrack",16],["nexttrack",17]);
+    for (const [key,action] of actions) {
+      try {media.setActionHandler(key,()=>transport(action));}
+      catch (error) {if (error.name!=="NotSupportedError") throw error;}
+    }
+  }
   window.addEventListener("keydown",event=>{
     if (event.defaultPrevented || event.repeat || !event.key.startsWith("Media")) return;
     const bytes=new Uint8Array(core.memory.buffer,stamp,24);

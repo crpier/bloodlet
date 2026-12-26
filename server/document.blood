@@ -229,7 +229,7 @@ priv fn receive_web(mut b: Browser, s: Listener, event: u32, id: u32, generation
 
 priv fn web_event(mut b: Browser, mut s: Listener, event: u32, id: u32, flags: u32,
              local: f64, bytes: [u8]) -> WebDisplay {
-    if event <= 5 { return navigate_web(mut b, mut s, event, id, flags) }
+    if event <= 5 || event == 16 || event == 17 { return navigate_web(mut b, mut s, event, id, flags) }
     if event >= 20 && event <= 22 { return receive_web(mut b, s, event, id, flags, local, bytes) }
     let view = WebDisplay {}
     match event {

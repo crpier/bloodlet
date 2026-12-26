@@ -378,7 +378,7 @@ priv fn transition(mut d: Desktop, mut e: DesktopEffects, kind: u32, value: u32,
         6 => directory_reply(mut d, mut e, data, status),
         7 => secret_reply(mut d, mut e, value, status != 0),
         8 => if !d.busy && status == 200 { d.optional = optional_login(data) != 0 },
-        10 => if status >= 0 && value <= 15 { navigate(mut d, mut e, value, status.to_u32()) },
+        10 => if status >= 0 && value <= 17 { navigate(mut d, mut e, value, status.to_u32()) },
         11 => {
             let level = desktop_volume(d.player, value, number)
             if level < 0 { return }

@@ -38,6 +38,18 @@ pub fn player_event(mut s: Listener, action: u32, value: u32) -> u32 {
         13 => listener_volume(mut s, std.num.min(s.volume + 5, 100u32)),
         14 => listener_volume(mut s, value),
         15 => listener_mute(mut s),
+        // Unlike arrow-key previews, media skips tune immediately. A paused
+        // session starts from its last station, not the preview on screen.
+        16 | 17 => {
+            let current = if s.playing != 0 { s.playing } else if s.previous != 0 { s.previous } else { s.shown }
+            if s.stations < 2 || current == 0 || current > s.stations { return 0 }
+            let target = if action == 16 {
+                if current == 1 { s.stations } else { current - 1 }
+            } else if current == s.stations { 1u32 } else { current + 1 }
+            s.shown = target
+            s.playing = target
+            present(mut s)
+        },
         _ => return 0,
     }
     let effects = 1u32
@@ -67,8 +79,28 @@ pub fn key_action(bytes: [u8]) -> i32 {
         "MediaPlay" => 2,
         "MediaPause" | "MediaStop" => 1,
         "MediaPlayPause" => 3,
+        "MediaTrackPrevious" => 16,
+        "MediaTrackNext" => 17,
         _ => -1,
     }
+}
+
+test "media skips wrap the audible station, retire attempts and leave a single station alone" {
+    let s = Listener { stations: 3 }
+    assert drive(mut s, 17, 0) == 0
+    let _ = drive(mut s, 5, 1)
+    let _ = drive(mut s, 4, 2)
+    let old = s.serial
+    assert drive(mut s, 16, 0) == 27 && s.shown == 3 && s.playing == 3 && s.preview == 0
+    assert s.serial != old && audio_ready(mut s, old) == 0
+    let _ = drive(mut s, 4, 0)
+    assert drive(mut s, 17, 0) == 27 && s.playing == 1 && s.deck == 2
+    let _ = drive(mut s, 4, 3)
+    let _ = drive(mut s, 1, 0)
+    assert drive(mut s, 17, 0) == 11 && s.playing == 2 && s.tuned == 1
+    let one = Listener { stations: 1, playing: 1, shown: 1 }
+    assert drive(mut one, 16, 0) == 0 && drive(mut one, 17, 0) == 0 && one.serial == 0
+    assert key_action("MediaTrackPrevious") == 16 && key_action("MediaTrackNext") == 17
 }
 
 test "one event stream separates preview, device volume and retiring audio" {

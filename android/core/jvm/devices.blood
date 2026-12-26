@@ -122,13 +122,11 @@ priv fn stop_devices(p: Peer, release: bool)
     peer_send(handler, "removeCallbacks", "(Ljava/lang/Runnable;)V", [jni.JValue.from_obj(p.target)])?
     let lock = wake_lock(p)?
     if peer_flag(lock, "isHeld", "()Z", [])? { peer_send(lock, "release", "()V", [])? }
-    peer_send(p, "stopForeground", "(I)V", [arg(1)])?
-    peer_send(p, "stopSelf", "()V", [])?
 }
 
 priv fn reset_devices(p: Peer, held: bool) needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
     stop_devices(p, held)?
+    peer_send(p, "finishPlayback", "()V", [])?
     let session = media_session(p)?
-    peer_send(session, "setActive", "(Z)V", [jni.JValue.from_bool(false)])?
     peer_send(session, "setMetadata", "(Landroid/media/MediaMetadata;)V", [jni.JValue.null()])?
 }

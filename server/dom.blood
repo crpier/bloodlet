@@ -293,7 +293,9 @@ priv fn deck_event(mut b: Browser, mut s: Listener, grid: Grid, event: u32, id: 
         dom_attr(mut out.dom, "station-name", "aria-hidden", if single { "false" } else { "true" })
     }
     if event == 27 { out.replacePath = b.stations[id.to_u64() - 1].page.clone() }
-    if event == 25 || event == 27 {
+    let skipped = (event == 16 || event == 17) && s.playing != before.playing
+    if skipped && s.deck == 1 { out.replacePath = b.stations[s.shown.to_u64() - 1].page.clone() }
+    if event == 25 || event == 27 || skipped {
         out.dom.dialog = "close"
         out.fit = true
     }

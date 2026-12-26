@@ -5,6 +5,8 @@ import android.content.*
 import android.graphics.Bitmap
 import android.media.*
 import android.media.session.MediaSession
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.*
 
 @Suppress("unused") // Private callbacks invoked by the Blood service binding.
@@ -13,7 +15,10 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     override fun onBind(intent: Intent) = Local()
     override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
         if (intent?.action == "pause") action(PAUSE)
-        if (!playing) stopSelf(id)
+        if (intent?.action == "play") action(RESUME)
+        if (intent?.action == "previous") action(PREVIOUS)
+        if (intent?.action == "next") action(NEXT)
+        if (!playing && !media.isActive) stopSelf(id)
         return START_NOT_STICKY
     }
 
@@ -26,6 +31,9 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         private const val INITIAL = 7
         private const val REOPEN = 8
         private const val FOCUS = 9
+        private const val PREVIOUS = 16
+        private const val NEXT = 17
+        private const val NETWORK = 18
     }
 
     var changed: (() -> Unit)? = null
@@ -61,6 +69,21 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         focus = request
         media = session
     }
+    // Android can replace the default route without first sending onLost.
+    // Observe the app's default (including VPNs), not every nearby network.
+    private var route: Network? = null
+    private val routes = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (network == route) return
+            route = network
+            action(NETWORK, 1)
+        }
+        override fun onLost(network: Network) {
+            if (network != route) return
+            route = null
+            action(NETWORK, 0)
+        }
+    }
     private val noisy = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) { action(PAUSE) }
     }
@@ -71,9 +94,14 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         else registerReceiver(noisy, filter)
         check(Core.attach(this, handler, object : MediaSession.Callback() {
             override fun onPlay() = action(RESUME)
+            override fun onSkipToPrevious() = action(PREVIOUS)
+            override fun onSkipToNext() = action(NEXT)
             override fun onPause() = action(PAUSE)
-            override fun onStop() = action(PAUSE)
+            override fun onStop() { action(PAUSE); finishPlayback() }
         }))
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        route = connectivity.activeNetwork
+        connectivity.registerDefaultNetworkCallback(routes, handler)
     }
 
     fun connect(connection: Connection) {
@@ -156,17 +184,46 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         loads[path] = call
     }
 
-    private fun media(start: Boolean, state: Int, speed: Int,
-                      name: String?, artist: String?): Int = try {
-        if (start) {
-            startForegroundService(Intent(this, RadioService::class.java))
-            media.isActive = true
+    // Retiring a stream (including station changes) must not tear down the
+    // foreground service. Give paused system controls a bounded resume window.
+    private val expire = Runnable { if (!playing) finishPlayback() }
+    private fun finishPlayback() {
+        handler.removeCallbacks(expire)
+        media.isActive = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun media(start: Boolean, resumable: Boolean, state: Int, speed: Int,
+                      name: String?, artist: String?, artwork: String): Int {
+        handler.removeCallbacks(expire)
+        val paused = name == null
+        val previous = if (paused && resumable && media.isActive) media.controller.metadata else null
+        if (paused && previous == null) {
+            finishPlayback()
+            return 0
         }
-        Core.media(this, media, state, speed, name, artist, R.drawable.icon,
-            android.R.drawable.ic_media_pause, intArrayOf(0))
-    } catch (_: IllegalStateException) { 1 }
+        if (paused) handler.postDelayed(expire, 180_000L)
+        return try {
+            if (start && !media.isActive) {
+                startForegroundService(Intent(this, RadioService::class.java))
+                media.isActive = true
+            }
+            val cover = covers[artwork]?.let {
+                if (maxOf(it.width, it.height) <= 320) it else ThumbnailUtils.extractThumbnail(it, 320, 320)
+            } ?: previous?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            Core.media(this, media, state, speed,
+                name ?: previous?.getString(MediaMetadata.METADATA_KEY_TITLE),
+                artist ?: previous?.getString(MediaMetadata.METADATA_KEY_ARTIST), cover, R.drawable.icon,
+                if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+                if (count > 1) android.R.drawable.ic_media_previous else 0,
+                if (count > 1) android.R.drawable.ic_media_next else 0,
+                if (count > 1) intArrayOf(0, 1, 2) else intArrayOf(0))
+        } catch (_: IllegalStateException) { 1 }
+    }
 
     override fun onDestroy() {
+        getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(routes)
         changed = null
         disconnect()
         media.release()

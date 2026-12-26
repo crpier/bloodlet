@@ -180,7 +180,7 @@ priv fn prop(name: std.ffi.CStr, value: u64) -> u64 needs { DBus } {
 }
 
 @export("bl_bus_update")
-pub fn bus_update(mut b: DesktopBus, state: u32, volume: u32, title: std.ffi.CStr, artist: std.ffi.CStr, station: std.ffi.CStr) {
+pub fn bus_update(mut b: DesktopBus, state: u32, volume: u32, skip: u32, title: std.ffi.CStr, artist: std.ffi.CStr, station: std.ffi.CStr) {
     if b.player == 0 { return }
     provide { DBus } {
         let status = if state == 0 { c"Stopped" } else if state == 1 { c"Paused" } else { c"Playing" }
@@ -195,6 +195,7 @@ pub fn bus_update(mut b: DesktopBus, state: u32, volume: u32, title: std.ffi.CSt
         let props = DBus.own(DBus.array(c"{sv}", [
             prop(c"PlaybackStatus", DBus.string(status)), prop(c"Volume", DBus.real(volume.to_f64() / 100.0)),
             prop(c"Metadata", DBus.array(c"{sv}", track)), prop(c"CanPlay", DBus.boolean(available)),
+            prop(c"CanGoNext", DBus.boolean(skip)), prop(c"CanGoPrevious", DBus.boolean(skip)),
             prop(c"CanPause", DBus.boolean(available)), prop(c"CanControl", DBus.boolean(available)),
         ]))
         if b.props != 0 {
@@ -220,8 +221,7 @@ pub fn bus_property(b: DesktopBus, key: std.ffi.CStr) -> u64 {
         if name == "Category" { return DBus.string(c"ApplicationStatus") }
         if name == "Status" { return DBus.string(c"Active") }
         if name == "CanQuit" || name == "CanRaise" { return DBus.boolean(1) }
-        if name == "ItemIsMenu" || name == "HasTrackList" || name == "CanSeek" ||
-            name == "CanGoNext" || name == "CanGoPrevious" { return DBus.boolean(0) }
+        if name == "ItemIsMenu" || name == "HasTrackList" || name == "CanSeek" { return DBus.boolean(0) }
         if name == "Rate" || name == "MinimumRate" || name == "MaximumRate" { return DBus.real(1.0) }
         if name == "Position" { return DBus.integer(0) }
         if name == "SupportedUriSchemes" || name == "SupportedMimeTypes" { return DBus.array(c"s", []) }
@@ -236,6 +236,8 @@ pub fn bus_action(method: std.ffi.CStr) -> u32 {
     if name == "Pause" || name == "Stop" { return 1 }
     if name == "Play" { return 2 }
     if name == "PlayPause" || name == "SecondaryActivate" { return 3 }
+    if name == "Previous" { return 16 }
+    if name == "Next" { return 17 }
     if name == "Raise" { return 4 }
     if name == "Activate" || name == "ContextMenu" { return 5 }
     if name == "Quit" { return 6 }

@@ -17,7 +17,8 @@ internal object Core {
     external fun renew(service: RadioService, listener: Long)
     external fun write(output: Output, device: android.media.AudioTrack, block: FloatArray): Long
     external fun media(service: RadioService, session: android.media.session.MediaSession, state: Int, speed: Int,
-                       title: String?, artist: String?, logo: Int, pause: Int, compact: IntArray): Int
+                       title: String?, artist: String?, artwork: android.graphics.Bitmap?, logo: Int, control: Int,
+                       previous: Int, next: Int, compact: IntArray): Int
     external fun decoder(): Long
     external fun retire(d: Long)
     fun ring(): ByteBuffer = ByteBuffer.allocateDirect(size(2))

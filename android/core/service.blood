@@ -9,6 +9,7 @@ priv struct Mobile {
     priv tracks: Map<u32, MobileTrack> = Map.new()
     priv covers: CoverCache = CoverCache { wanted: [], ready: [], pending: [] }
     priv notice: str = ""
+    priv handoff_until: i64 = 0
     priv drawer: Vec<SnapshotRow> = []
     priv drawer_id: u64 = 0
     priv requests: Map<u32, DrawerJob> = Map.new()
@@ -40,6 +41,7 @@ priv struct PhoneEffects {
     priv interval: u32 = 0
     priv title: str = ""
     priv subtitle: str = ""
+    priv artwork: str = ""
     priv view: str = ""
     priv offset: i64 = 0
 }
@@ -58,6 +60,7 @@ priv fn mobile_controls(mut m: Mobile, mut e: PhoneEffects, action: u32, value: 
     let effects = plan[2]
     if effects == 0 { return false }
     if effects & 2 != 0 {
+        m.handoff_until = 0
         e.retire = true
         e.release = effects & 64 != 0
         e.focus = effects & 8 != 0
@@ -85,7 +88,35 @@ priv fn mobile_watch(mut m: Mobile, mut e: PhoneEffects) {
     }
 }
 
-priv fn mobile_failure(mut m: Mobile, mut e: PhoneEffects, serial: u32, status: u32, jitter: f64, held: u32) -> bool {
+// Retire the old attempt and invalidate its delayed opens without abandoning
+// focus, the wake lease, or the user's choice of station. A new default
+// network preempts the offline watchdog, even during a pending retry.
+priv fn mobile_network(mut m: Mobile, mut e: PhoneEffects, online: bool, now: i64) -> bool {
+    let s = m.phone.listener
+    if s.playing == 0 || s.blocked != 0 { return false }
+    let watchdog = interrupt_audio(mut m.phone.listener, s.serial, 0, 1, 0.0)
+    if watchdog < 0 { return false }
+    e.delay = watchdog
+    if online {
+        e.delay = timeout_budget(2, 5).to_i32()
+        // Recreate the long-lived metadata sockets on the new route too.
+        // watch() closes each old subscription before opening its replacement.
+        m.feeds.clear()
+        if s.started != 0 { m.handoff_until = now + 36 * 48000 }
+    }
+    m.notice = "Reconnecting…"
+    e.media = true
+    true
+}
+
+priv fn mobile_failure(mut m: Mobile, mut e: PhoneEffects, serial: u32, status: u32, jitter: f64, held: u32, now: i64) -> bool {
+    // A vanished network can strand the old listener slot until the server's
+    // 35-second control timeout. Only retry capacity during a live handoff.
+    if status == 429 && now < m.handoff_until {
+        if interrupt_audio(mut m.phone.listener, serial, 0, 1, 0.0) < 0 { return false }
+        e.delay = 2000
+        return true
+    }
     let plan = [0i32; 2]
     service_retry(mut m.phone.listener, serial, status, jitter, mut plan)
     if plan[0] == -4 { return false }
@@ -141,6 +172,7 @@ priv fn mobile_media(m: Mobile, mut e: PhoneEffects) {
     if m.tracks.get_view(e.playing) is .Some(row) {
         label.title = row.schedule.track.title.clone()
         label.artist = row.schedule.track.artist.clone()
+        e.artwork = row.schedule.track.artwork.clone()
     }
     media_label(mut label)
     e.title = label.title
@@ -168,30 +200,39 @@ priv fn mobile_view(mut m: Mobile, mut e: PhoneEffects, now: i64) {
         e.offset = row.offset
         m.covers.wanted = row.schedule.covers.clone()
     }
+    // A preview can change all visible covers without changing the radio.
+    if e.playing != 0 && e.playing != e.display {
+        if m.tracks.get_view(e.playing) is .Some(row) {
+            let art = row.schedule.track.artwork
+            if !art.is_empty() && !m.covers.wanted.contains(art) { m.covers.wanted.push(art.clone()) }
+        }
+    }
     e.art = sync_artwork(mut m.covers)
     let data = std.json.encode(player)
     e.view = data[1..data.len() - 1].clone()
 }
 
 // 0–9 transport and focus, 10 ready, 11 failed, 12 feed, 13 image,
-// 14 foreground start failure, 15 focus denied. Image completions update
-// the cache only; they never serialize the waveform or rebuild MediaSession.
+// 14 foreground start failure, 15 focus denied, 16/17 previous/next station.
+// 18 default route lost or replaced. Only the audible cover refreshes
+// system metadata on completion; no image completion reserializes the waveform.
 priv fn mobile_step(mut m: Mobile, event: u32, value: i32, status: u32, held: u32,
                now: i64, jitter: f64, data: [u8]) -> Option<PhoneEffects> {
     let e = PhoneEffects {}
     let id = std.num.max(value, 0i32).to_u32()
-    if event < 10 {
+    if event < 10 || event == 16 || event == 17 {
         if !mobile_controls(mut m, mut e, event, value, held) { return .None }
     } else {
         match event {
             10 => {
                 let ready = audio_ready(mut m.phone.listener, id)
                 if ready == 0 { return .None }
+                m.handoff_until = 0
                 e.remember = m.stations[ready.to_u64() - 1].id.clone()
                 m.notice = ""
                 e.media = true
             },
-            11 => if !mobile_failure(mut m, mut e, id, status, jitter, held) { return .None },
+            11 => if !mobile_failure(mut m, mut e, id, status, jitter, held, now) { return .None },
             12 => if !mobile_feed(mut m, mut e, id, status, data, now, held) {
                 if e.retry > 0 { return .Some(e) }
                 return .None
@@ -201,8 +242,16 @@ priv fn mobile_step(mut m: Mobile, event: u32, value: i32, status: u32, held: u3
                 if !m.covers.pending.contains(path) { return .None }
                 cover_event(mut m.covers, path, status != 0)
                 e.art = sync_artwork(mut m.covers)
+                e.playing = m.phone.listener.playing
+                if status != 0 && e.playing != 0 {
+                    if m.tracks.get_view(e.playing) is .Some(row) {
+                        e.media = row.schedule.track.artwork == path
+                    }
+                    if e.media { mobile_media(m, mut e) }
+                }
                 return .Some(e)
             },
+            18 => if !mobile_network(mut m, mut e, value != 0, now) { return .None },
             14 | 15 => {
                 let _ = mobile_controls(mut m, mut e, 1, 0, held)
                 m.notice = if event == 14 { "Open Bloodlet to resume playback." } else { "Audio is in use." }
@@ -233,4 +282,48 @@ test "phone preview preserves media ownership, ignores stale failure and denies 
     assert mobile_step(mut m, 11, 0, 403, 1, 0, 0.0, "").is_none()
     let denied = mobile_step(mut m, 12, 1, 403, 1, 0, 0.0, "").unwrap_or(PhoneEffects {})
     assert denied.release && denied.retire && denied.playing == 0 && denied.drop == [1u32]
+}
+
+test "lock screen keeps the audible cover while preview artwork loads" {
+    let m = mobile_session([
+        Listing { id: "north", name: "North", stream: "", brp: true },
+        Listing { id: "south", name: "South", stream: "", brp: true },
+    ])
+    let _ = mobile_step(mut m, 5, 1, 0, 0, 0, 0.0, "")
+    let song = """
+        {"station":"north","track":{"title":"A","artwork":"/api/stations/north/art/a"}}
+        """
+    let first = mobile_step(mut m, 12, 1, 200, 1, 0, 0.0, song).unwrap_or(PhoneEffects {})
+    assert first.artwork == "/api/stations/north/art/a" && first.art.fetch == [first.artwork.clone()]
+    let preview = mobile_step(mut m, 5, 2, 0, 1, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    assert preview.art.cancel.is_empty() && !preview.media
+    let other = """
+        {"station":"south","track":{"title":"B","artwork":"/api/stations/south/art/b"}}
+        """
+    let _ = mobile_step(mut m, 12, 2, 200, 1, 0, 0.0, other)
+    let image = mobile_step(mut m, 13, 0, 1, 1, 0, 0.0, "/api/stations/south/art/b").unwrap_or(PhoneEffects {})
+    assert !image.media
+    let update = mobile_step(mut m, 13, 0, 1, 1, 0, 0.0, first.artwork).unwrap_or(PhoneEffects {})
+    assert update.media && update.artwork == first.artwork && update.title == "A" && !update.focus
+}
+
+test "route replacement preempts offline retry without stealing focus or changing station" {
+    let m = mobile_session([
+        Listing { id: "north", name: "North", stream: "", brp: true },
+        Listing { id: "south", name: "South", stream: "", brp: true },
+    ])
+    let start = mobile_step(mut m, 5, 1, 0, 0, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    let _ = mobile_step(mut m, 10, start.serial.to_i32(), 0, 1, 0, 0.0, "")
+    let _ = mobile_step(mut m, 5, 2, 0, 1, 0, 0.0, "")
+    let lost = mobile_step(mut m, 18, 0, 0, 1, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    assert lost.delay == 30000 && lost.state == 6 && lost.serial != start.serial
+    let back = mobile_step(mut m, 18, 1, 0, 1, 100, 0.0, "").unwrap_or(PhoneEffects {})
+    assert back.delay == 250 && back.serial != lost.serial && back.playing == 1 && back.display == 2
+    assert back.add.len() == 2 && !back.retire && !back.focus && !back.release
+    assert mobile_step(mut m, 11, start.serial.to_i32(), 403, 1, 110, 0.0, "").is_none()
+    let busy = mobile_step(mut m, 11, back.serial.to_i32(), 429, 1, 120, 0.0, "").unwrap_or(PhoneEffects {})
+    assert busy.delay == 2000 && busy.playing == 1
+    let denied = mobile_step(mut m, 11, busy.serial.to_i32(), 403, 1, 130, 0.0, "").unwrap_or(PhoneEffects {})
+    assert denied.playing == 0 && denied.release
+    assert mobile_step(mut m, 18, 1, 0, 0, 140, 0.0, "").is_none()
 }

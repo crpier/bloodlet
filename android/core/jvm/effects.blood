@@ -112,6 +112,7 @@ priv fn mobile_effects(p: Peer, event: u32, e: PhoneEffects, jobs: DeliveryPlan)
         peer_send(p, "project", "(IIZJ[B)V", [arg(e.serial), arg(e.display), jni.JValue.from_bool(e.playing != 0),
             jni.JValue.from_i64(e.offset), peer_bytes(p, e.view)?])?
     }
+    if event == 18 { peer_send(p, "closeStream", "()V", [])? }
     if e.retire { stop_devices(p, e.release)? }
     if !e.remember.is_empty() { remember_station(p, e.remember)? }
     for id in e.drop { peer_send(p, "watch", "(I[B)V", [arg(id), jni.JValue.null()])? }
@@ -122,8 +123,9 @@ priv fn mobile_effects(p: Peer, event: u32, e: PhoneEffects, jobs: DeliveryPlan)
     if e.media {
         let title = if e.lease == 0 { jni.JValue.null() } else { peer_text(p, e.title)? }
         let artist = if e.lease == 0 { jni.JValue.null() } else { peer_text(p, e.subtitle)? }
-        let status = peer_ask(p, "media", "(ZIILjava/lang/String;Ljava/lang/String;)I", [jni.JValue.from_bool(e.focus),
-            arg(e.state), arg(e.speed), title, artist])?
+        let status = peer_ask(p, "media", "(ZZIILjava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+            [jni.JValue.from_bool(e.focus), jni.JValue.from_bool(event == 0 || event == 1 || event == 9),
+             arg(e.state), arg(e.speed), title, artist, peer_text(p, e.artwork)?])?
         if status != 0 && e.playing != 0 { return -14 }
     }
     if e.focus {

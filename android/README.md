@@ -20,7 +20,8 @@ The app uses English and the system media volume.
    audible station. Tap the drop to switch.
 4. Use notification, lock-screen or headset controls while the app is in
    the background. Pause releases the stream. Play rejoins at the live
-   position. **Account → Sign out** stops playback and removes the saved login
+   position. With multiple stations, Previous and Next tune the adjacent
+   station from the lock screen, notification or headset. **Account → Sign out** stops playback and removes the saved login
    and station choice.
 
 The app remembers the server and last successfully played station. Opening
@@ -29,7 +30,10 @@ live. If it is unavailable in the directory, playback starts on the first
 authorized BRP station. Returning from Home after pausing resumes playback.
 An active stream continues uninterrupted, even during a station preview.
 Use **Sign out** or **Disconnect** to forget the connection and stop autoplay.
-Track and station names appear in Android media controls.
+Android's lock-screen media controls show the audible track, artist, station
+and available cover art, even when previewing another station. This information
+can be visible without unlocking the phone. Android's lock-screen settings
+control whether the player appears.
 The station list and artwork are held in memory. Audio is never saved to disk.
 
 ## Build
@@ -109,7 +113,9 @@ screen, and scrolled station selection.
    Blood remembers a transient focus loss across station previews. An
    explicit pause cancels automatic resume.
    It grants a two-minute wake lock renewed every minute during playback
-   and buffering. Pausing releases the lock and removes the notification.
+   and buffering. Switching stations keeps the foreground service running.
+   Pause releases the stream and lock immediately but keeps Play available for
+   three minutes. Stop, disconnect and terminal errors dismiss the controls.
    The [shared listener](../server/engine.blood) processes station selection,
    pause, headset resume and reopening. The UI can be recreated without restarting
    the stream. Autoplay waits for the Activity to be in the foreground and
@@ -118,7 +124,12 @@ screen, and scrolled station selection.
    accepts only station-specific artwork paths from the selected origin.
 4. BRP control authenticates the WebSocket upgrade directly. Audio requests
    carry `BRP-Session`. Transient failures use a bounded BRP retry with a
-   fresh clock and ring. Denial, revocation or an unsupported stream stops
+   fresh clock and ring. When Android changes the default network during
+   playback, the service replaces the old audio and metadata sockets without
+   waiting for a read timeout. It keeps focus and rejoins the same live station.
+   If the old connection still occupies a listener slot, the player retries
+   a capacity response for up to 36 seconds (the server expires idle control
+   sockets after 35 seconds). Denial, revocation or an unsupported stream stops
    playback. There is no MP3 endpoint request or alternate decoder.
    Blood runs the [WebSocket](../brp/network.blood) and [HTTP reads](../brp/exchange.blood)
    on independent workers. The same reader handles discovery, snapshots,
@@ -181,6 +192,8 @@ With Node 22+, Python 3 and FFmpeg:
 ```sh
 ANDROID_SERIAL=emulator-5554 bin/test-emulator
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --guest
+ANDROID_SERIAL=emulator-5554 bin/test-emulator --media
+ANDROID_SERIAL=emulator-5554 bin/test-emulator --handoff
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --rotate
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --opt-out
 ```
@@ -189,14 +202,21 @@ The test starts a temporary local Worker with silent tracks and random
 credentials. It connects through `adb reverse` on port 19071, tests the
 Basic challenge, BRP filtering, sidebar gestures, Back, authenticated pictures,
 thumbnail availability before the first swipe, the cache budget while scrolling,
-preview and explicit switch, background
-delivery over 30 seconds, AudioTrack underruns, media pause/resume and
+preview and explicit switch, screen-off
+delivery over 70 seconds, foreground service and wake-lock ownership, AudioTrack underruns, media pause/resume and
 administrative disconnect. It also force-stops the process to test automatic
 sign-in, offline retry, automatic playback of the last station, sign-out and
 opting out. It checks that opening a preview again keeps the same stream
 and that returning from Home after pausing rejoins live. It writes a
 sample player screenshot under `build/`. The `--guest` run checks public
-station autoplay and disconnect. `--opt-out` checks password visibility
+station autoplay and disconnect. `--media` removes the Android task, checks
+that the same stream survives 70 seconds of screen-off playback, captures
+`build/lock-screen.png`, and exercises pause and resume without the Activity.
+`--handoff` requires working emulator Wi-Fi and mobile data. It toggles Wi-Fi
+with the screen off and verifies a fresh stream on each default route, then
+checks that a paused player stays paused. The local fixture runs over `adb
+reverse`, so timings measure the app response, not carrier latency.
+`--opt-out` checks password visibility
 and verifies that declining storage brings back Connect on restart.
 On a portrait phone emulator, `--rotate`
 also checks landscape scrolling, restored controls and uninterrupted

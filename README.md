@@ -45,6 +45,11 @@ While listening, choose another station to preview its cover and schedule.
 Press the drop to switch. Pausing releases the listener slot; playing again
 rejoins the live position.
 
+On the web, Linux and Android, **Previous track** and **Next track** tune
+another station immediately. They follow the station list in both directions,
+wrapping at the ends. They start from the station you were listening to,
+not the one you’re previewing. If paused, they start the new station live.
+
 ## How playback works
 
 The [native Blood publisher](server/OPERATIONS.md#build-and-publish) prepares

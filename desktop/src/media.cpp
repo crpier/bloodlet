@@ -15,7 +15,7 @@ bool Media::open() {
            GVariant *args, GDBusMethodInvocation *call, void *ctx) {
             auto &m = *static_cast<Media *>(ctx);
             const auto code = bl_bus_action(name);
-            if (code >= 1 && code <= 3)
+            if ((code >= 1 && code <= 3) || code == 16 || code == 17)
                 event(m.radio, 10, code);
             else if (code >= 4 && code <= 6)
                 m.window(code - 3);
@@ -52,7 +52,7 @@ bool Media::open() {
     return true;
 }
 
-extern "C" void bl_host_update(bloodlet_DesktopBus *bus, unsigned state, unsigned volume,
+extern "C" void bl_host_update(bloodlet_DesktopBus *bus, unsigned state, unsigned volume, unsigned skip,
                                const char *title, const char *artist, const char *station) {
-    bl_bus_update(bus, state, volume, title, artist, station);
+    bl_bus_update(bus, state, volume, skip, title, artist, station);
 }

@@ -560,6 +560,10 @@ class Media(BusFixture):
         self.assertIn("Violet Horizon", self.bus("get-property", *self.player, "Metadata"))
         self.view("transport 4 2")
         self.assertIn("Solar Flare", self.bus("get-property", *self.player, "Metadata"))
+        for cmd, station in [("Previous", "The Cut"), ("Next", "Solar Flare")]:
+            self.assertIn("true", self.bus("get-property", *self.player, "CanGo" + cmd))
+            self.bus("call", *self.player, cmd)
+            self.assertIn(station, self.bus("get-property", *self.player, "Metadata"))
         self.bus("set-property", *self.player, "Volume", "d", "0.37")
         self.assertEqual(self.view()["volume"], 37)
         self.bus("call", *self.tray, "Scroll", "is", "120", "vertical")

@@ -9,7 +9,7 @@ import {setTimeout as delay} from "node:timers/promises";
 import {chromium} from "playwright-core";
 import {start} from "../tools/local.mjs";
 
-test("Linux Play and Pause rejoin the audible station while previewing another",{
+test("Linux media keys resume and cycle live stations independently of previews",{
   skip:process.platform!=="linux",timeout:60000
 },async t=>{
   const dir=await mkdtemp(".local/keys-");
@@ -70,9 +70,16 @@ test("Linux Play and Pause rejoin the audible station while previewing another",
     }
     await background.close();
     await page.bringToFront();
-    if (other==="mp3") {
-      await page.click("#play");
-      await page.waitForFunction(()=>document.querySelector("audio").currentTime>.25);
-    }
+    call("call",...path,id==="opus"?"Next":"Previous");
+    await page.waitForFunction(id=>navigator.mediaSession.metadata.album===id,other);
+    await expectState("Playing");
+    assert.equal(new URL(page.url()).pathname,`/play/${other}`);
+    assert.equal(await page.inputValue("#station"),other);
+    if (other==="mp3") await page.waitForFunction(()=>document.querySelector("audio").currentTime>.25);
   }
+  // A media key without a preview updates the address, not just the audio.
+  await page.evaluate(()=>window.dispatchEvent(new KeyboardEvent("keydown",{key:"MediaTrackNext"})));
+  await page.waitForFunction(()=>navigator.mediaSession.metadata.album==="mp3");
+  assert.equal(new URL(page.url()).pathname,"/play/mp3");
+  assert.equal(await page.inputValue("#station"),"mp3");
 });
