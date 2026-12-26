@@ -92,14 +92,22 @@ priv fn read_body(socket: u64, cancel: u64, deadline: u64, head: http.ReplyHead,
     }
 }
 
+priv fn exchange_headers(dest: Destination, session: str) -> str {
+    let headers = "Accept-Encoding: identity\r\n"
+    if !dest.auth.is_empty() { headers = "${headers}Authorization: ${dest.auth}\r\n" }
+    if !session.is_empty() {
+        headers = "${headers}BRP-Session: $session\r\n"
+        if !dest.trace.is_empty() { headers = "${headers}X-Bloodlet-Trace: ${dest.trace}\r\n" }
+    }
+    headers
+}
+
 priv fn exchange(dest: Destination, path: str, cancel: u64, session: str, mut cue: [u8],
             mut out: [u8], mut body: Body) -> i32 needs { Wire, Channel, std.sys.Clock } {
     let timeout = if !session.is_empty() { timeout_budget(1, 2).to_u64() } else { 10000u64 }
     let deadline = http.read_deadline(std.sys.Clock.now(), timeout)
     let url = http.parse_url("${dest.origin}$path") ?? return 0
-    let headers = "Accept-Encoding: identity\r\n"
-    if !dest.auth.is_empty() { headers = "${headers}Authorization: ${dest.auth}\r\n" }
-    if !session.is_empty() { headers = "${headers}BRP-Session: $session\r\n" }
+    let headers = exchange_headers(dest, session)
     let request = http.format_request_head(.Get, url, "*/*", headers, 0, false) ?? return 0
     let socket = dial(dest, cancel, deadline)
     if socket == 0 { return 0 }

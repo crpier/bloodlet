@@ -56,10 +56,11 @@ internal object Core {
     external fun timeout(phase: Int): Long
     external fun resource(origin: ByteArray, key: ByteArray, auth: ByteArray, socket: SocketIO, picture: Boolean): ByteArray?
     external fun events(origin: ByteArray, station: ByteArray, auth: ByteArray, socket: SocketIO): Int
-    external fun control(origin: ByteArray, station: ByteArray, auth: ByteArray, sink: Playback, socket: SocketIO): Int
+    external fun control(origin: ByteArray, station: ByteArray, auth: ByteArray, sink: Playback,
+                         socket: SocketIO, trace: ByteArray): Int
     external fun grant(d: Long, offset: Double, rev: Long, until: Long, id: ByteArray): Int
     external fun fetch(origin: ByteArray, station: ByteArray, auth: ByteArray,
-                       query: ByteArray, out: ByteBuffer, socket: SocketIO): Int
+                       query: ByteArray, out: ByteBuffer, socket: SocketIO, trace: ByteArray): Int
     external fun decodeReply(d: Long, response: ByteBuffer, sizes: Int): Boolean
     external fun request(target: Playback, d: Long, now: Long): Int
     external fun submit(d: Long, ring: ByteBuffer, epoch: Long): Int

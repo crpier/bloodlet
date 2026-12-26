@@ -175,14 +175,18 @@ pub fn mobile_pulse(owner: u64, offset: f64, revision: u64, until: u64, session:
 }
 
 @export("Java_org_bloodlet_radio_Core_control")
-pub fn mobile_control(raw: u64, instance: u64, base: u64, station: u64, auth: u64, sink: u64, socket: u64) -> u32 {
+pub fn mobile_control(raw: u64, instance: u64, base: u64, station: u64, auth: u64, sink: u64,
+                      socket: u64, trace: u64) -> u32 {
     let _ = instance
     provide { std.Unsafe } { provide { jni.JniCall } {
         let env = jni.JniEnv.from_raw(raw)
         let a = arguments(env, base, station, auth) ?? return 0
         let binding = bind_socket(env, socket, sink, false) ?? return 0
         defer std.hot.box_drop<MobileSocket>(binding)
-        control_socket(binding, binding, 2, a.origin, a.route, a.header)
+        let tag = take_bytes(env, trace, 16) ?? return 0
+        provide { Wire, Channel, std.sys.Clock.Live, std.sys.Random.Live } {
+            traced_control(binding, binding, 2, a.origin, a.route, a.header, tag)
+        }
     } }
 }
 
@@ -244,7 +248,7 @@ test "snapshot and image workers cannot request each other's routes" {
 }
 
 @export("bl_mobile_fetch")
-pub fn mobile_fetch(raw: u64, base: u64, station: u64, auth: u64, socket: u64, args: u64,
+pub fn mobile_fetch(raw: u64, base: u64, station: u64, auth: u64, socket: u64, args: u64, trace: u64,
                     mut cue: [u8], mut music: [u8]) -> i32 {
     provide { std.Unsafe } { provide { jni.JniCall } {
         let env = jni.JniEnv.from_raw(raw)
@@ -256,6 +260,10 @@ pub fn mobile_fetch(raw: u64, base: u64, station: u64, auth: u64, socket: u64, a
         let binding = bind_socket(env, socket, 0, false) ?? return 0
         defer std.hot.box_drop<MobileSocket>(binding)
         let bytes = request.view_of()
-        fetch_music(binding, a.origin, a.route, a.header, bytes[1..end], bytes[end..bytes.len()], mut cue, mut music)
+        let tag = take_bytes(env, trace, 16) ?? return 0
+        provide { Wire, Channel, std.sys.Clock.Live } {
+            traced_music(binding, a.origin, a.route, a.header, bytes[1..end], bytes[end..bytes.len()],
+                         tag, mut cue, mut music)
+        }
     } }
 }

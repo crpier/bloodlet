@@ -30,11 +30,11 @@ METHOD(jint, swipe)(ARGS, jobject buf, jint action, jint width, jint slop, jfloa
 }
 
 METHOD(jint, fetch)(ARGS, jbyteArray base, jbyteArray station, jbyteArray header,
-                    jbyteArray args, jobject result, jobject socket) {
+                    jbyteArray args, jobject result, jobject socket, jbyteArray trace) {
     uint8_t *out = storage(env, result, 16384 + 60000);
     if (!out) return 0;
     return bl_mobile_fetch((uintptr_t)env, (uintptr_t)base, (uintptr_t)station, (uintptr_t)header,
-                           (uintptr_t)socket, (uintptr_t)args, out, 16384, out + 16384, 60000);
+                           (uintptr_t)socket, (uintptr_t)args, (uintptr_t)trace, out, 16384, out + 16384, 60000);
 }
 
 METHOD(jboolean, decodeReply)(ARGS, jlong handle, jobject response, jint sizes) {

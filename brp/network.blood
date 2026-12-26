@@ -12,6 +12,7 @@ priv struct Destination {
     priv origin: str
     priv station: str
     priv auth: str
+    priv trace: str = ""
 }
 
 // Only the audio worker mutates its Receiver. Refresh the clock without
@@ -109,11 +110,26 @@ priv fn flush_control(mut ws: http.WsClient, socket: u64, cancel: u64, due: u64)
     true
 }
 
+// A diagnostic tag belongs to one playback attempt, never to the saved endpoint.
+priv fn attempt_trace(input: [u8]) -> str {
+    if input.len() != 16 { return "" }
+    for b in input {
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return "" }
+    }
+    std.text.from_utf8_slice(input) ?? ""
+}
+
+priv fn control_headers(dest: Destination) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [("Origin", dest.origin.clone())]
+    if !dest.auth.is_empty() { headers.push(("Authorization", dest.auth.clone())) }
+    if !dest.trace.is_empty() { headers.push(("X-Bloodlet-Trace", dest.trace.clone())) }
+    headers
+}
+
 priv fn run_control(dest: Destination, handle: u64, cancel: u64, platform: u32) -> u32
     needs { Wire, Channel, std.sys.Clock, std.sys.Random } fails { http.WsError } {
     let authority = dest.origin[if dest.origin.starts_with("http://") { 7u64 } else { 8u64 }..dest.origin.len()]
-    let headers: Vec<(str, str)> = [("Origin", dest.origin.clone())]
-    if !dest.auth.is_empty() { headers.push(("Authorization", dest.auth.clone())) }
+    let headers = control_headers(dest)
     let seed = std.sys.Random.bytes(16) ?? return 0
     if seed.len() != 16 { return 0 }
     let nonce = [0u8; 16]
@@ -172,16 +188,23 @@ priv fn run_control(dest: Destination, handle: u64, cancel: u64, platform: u32) 
 
 @export("bl_control")
 pub fn control_socket(handle: u64, cancel: u64, platform: u32, origin: [u8], station: [u8], auth: [u8]) -> u32 {
-    let .Some(dest) = destination(origin, station, auth) else { return 0 }
     provide { Wire, Channel, std.sys.Clock.Live, std.sys.Random.Live } {
-        // Only a rejected upgrade carries an HTTP status. Report a broken
-        // WebSocket as transport loss (zero) on both native platforms.
-        let result = try run_control(dest, handle, cancel, platform)
-        match result {
-            .Ok(code) => code,
-            .Err(.BadUpgrade { status, .. }) => status.to_u32(),
-            .Err(_) => 0,
-        }
+        traced_control(handle, cancel, platform, origin, station, auth, [])
+    }
+}
+
+priv fn traced_control(handle: u64, cancel: u64, platform: u32, origin: [u8], station: [u8], auth: [u8],
+                       trace: [u8]) -> u32
+    needs { Wire, Channel, std.sys.Clock, std.sys.Random } {
+    let .Some(dest) = destination(origin, station, auth) else { return 0 }
+    dest.trace = attempt_trace(trace)
+    // Only a rejected upgrade carries an HTTP status. Report a broken
+    // WebSocket as transport loss (zero) on both native platforms.
+    let result = try run_control(dest, handle, cancel, platform)
+    match result {
+        .Ok(code) => code,
+        .Err(.BadUpgrade { status, .. }) => status.to_u32(),
+        .Err(_) => 0,
     }
 }
 
@@ -190,7 +213,16 @@ pub fn control_socket(handle: u64, cancel: u64, platform: u32, origin: [u8], sta
 @export("bl_fetch_music")
 pub fn fetch_music(cancel: u64, origin: [u8], station: [u8], auth: [u8], session: [u8], query: [u8],
                    mut cue: [u8], mut raw: [u8]) -> i32 {
+    provide { Wire, Channel, std.sys.Clock.Live } {
+        traced_music(cancel, origin, station, auth, session, query, [], mut cue, mut raw)
+    }
+}
+
+priv fn traced_music(cancel: u64, origin: [u8], station: [u8], auth: [u8], session: [u8], query: [u8],
+                     trace: [u8], mut cue: [u8], mut raw: [u8]) -> i32
+    needs { Wire, Channel, std.sys.Clock } {
     let .Some(dest) = destination(origin, station, auth) else { return 0 }
+    dest.trace = attempt_trace(trace)
     if session.is_empty() || session.len() > 128 || query.is_empty() || query.len() >= 64 { return 0 }
     for b in session { if !token_char(b) { return 0 } }
     for b in query { if !token_char(b) && b != 38 && b != 61 { return 0 } }
@@ -198,10 +230,8 @@ pub fn fetch_music(cancel: u64, origin: [u8], station: [u8], auth: [u8], session
     let args = std.text.from_utf8_slice(query) ?? ""
     if cue.len() < 16384 || raw.len() < 60000 { return 0 }
     let body = Body {}
-    provide { Wire, Channel, std.sys.Clock.Live } {
-        exchange(dest, "/brp/1/${dest.station}/music?$args", cancel, id,
-                 mut cue[0..16384], mut raw[0..60000], mut body)
-    }
+    exchange(dest, "/brp/1/${dest.station}/music?$args", cancel, id,
+             mut cue[0..16384], mut raw[0..60000], mut body)
 }
 
 test "native transport pins credentials to a validated origin and station" {
@@ -214,4 +244,19 @@ test "native transport pins credentials to a validated origin and station" {
     assert destination("http://127.0.0.1:80@other", "north", "") is .None
     assert destination("https://example.org", "../north", "") is .None
     assert destination("https://example.org", "north", "Basic a\r\nX: b") is .None
+}
+
+test "attempt tag is optional, strict and shared by upgrade and audio only" {
+    let dest = Destination { origin: "https://example.org", station: "north", auth: "" }
+    assert control_headers(dest).len() == 1
+    assert !exchange_headers(dest, "session").contains("X-Bloodlet-Trace")
+    for bad in ["", "0123456789abcde", "0123456789abcdef0", "0123456789abcdeF", "0123456789abcd\r\n"] {
+        assert attempt_trace(bad).is_empty()
+    }
+    dest.trace = attempt_trace("0123456789abcdef")
+    let headers = control_headers(dest)
+    assert headers.len() == 2
+    assert headers[1].0 == "X-Bloodlet-Trace" && headers[1].1 == "0123456789abcdef"
+    assert exchange_headers(dest, "session").ends_with("BRP-Session: session\r\nX-Bloodlet-Trace: 0123456789abcdef\r\n")
+    assert !exchange_headers(dest, "").contains("X-Bloodlet-Trace")
 }
