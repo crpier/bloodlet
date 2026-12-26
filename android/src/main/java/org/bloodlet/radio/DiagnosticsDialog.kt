@@ -32,7 +32,7 @@ internal class DiagnosticsDialog(private val activity: Activity) {
     private fun open() {
         if (dialog != null) return
         Diagnostics.init(activity.applicationContext)
-        val summary = TextView(activity).apply { text = "Loading history…" }
+        val summary = TextView(activity).apply { setText(R.string.loading_history) }
         fun refresh() = Diagnostics.summary { text ->
             if (summary.isAttachedToWindow) summary.text = text
         }
@@ -51,7 +51,7 @@ internal class DiagnosticsDialog(private val activity: Activity) {
         }
         mark.isEnabled = Diagnostics.enabled
         val toggle = Switch(activity).apply {
-            text = "Record diagnostics"
+            setText(R.string.record_diagnostics)
             isChecked = Diagnostics.enabled
             setOnCheckedChangeListener { _, checked ->
                 Diagnostics.setEnabled(checked)
@@ -84,7 +84,7 @@ internal class DiagnosticsDialog(private val activity: Activity) {
             addView(share)
             addView(clear)
             addView(TextView(activity).apply {
-                text = "Playback events stay on this device for up to 7 days (10 MB). No audio is saved. Turning recording off keeps existing history. Export opens Android’s share menu."
+                setText(R.string.history_notice)
             })
         }
         dialog = AlertDialog.Builder(activity)

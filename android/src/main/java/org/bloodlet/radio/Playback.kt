@@ -4,6 +4,8 @@ import android.media.*
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.os.SystemClock
+import java.util.concurrent.ThreadLocalRandom
 import android.util.Log
 import java.nio.ByteBuffer
 import java.util.concurrent.RejectedExecutionException
@@ -25,6 +27,8 @@ internal class Output(private val started: () -> Unit, private val failed: () ->
     private val stamp = AudioTimestamp()
     private val block = FloatArray(960)
     private lateinit var device: AudioTrack
+    @Volatile var active: AudioTrack? = null
+        private set
 
     @Suppress("unused") // Invoked on the writer thread through JNI.
     private fun fill(sample: Boolean, first: Boolean): Boolean {
@@ -46,10 +50,12 @@ internal class Output(private val started: () -> Unit, private val failed: () ->
         try {
             device = Core.track()
             track = device
+            active = device
             written = Core.write(this, device, block)
         } catch (_: RuntimeException) {
             // A device may disappear mid-write. Rejoin using a fresh clock.
         } finally {
+            active = null
             runCatching {
                 Log.d("BloodletAudio", "frames=$written underruns=${track?.underrunCount}")
             }
@@ -62,18 +68,23 @@ internal class Output(private val started: () -> Unit, private val failed: () ->
 
 internal class Playback(server: Endpoint, private val stationId: ByteArray,
                         private val ready: () -> Unit, private val failed: (Int) -> Unit) {
+    private val generation = Diagnostics.generation
+    private val token = if (Diagnostics.enabled) ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE) else 0L
+    private val header = token.toString(16).padStart(16, '0').encodeToByteArray()
+    val attempt get() = if (Diagnostics.enabled && generation == Diagnostics.generation) token else 0L
+    private val trace get() = if (attempt != 0L) header else byteArrayOf()
     private val worker = HandlerThread("BRP").apply { start() }
     private val io = Handler(worker.looper)
     private val origin = server.origin.toByteArray()
     private val auth = server.authorization
     private val response by lazy { ByteBuffer.allocateDirect(16384 + 60000) }
     private var decoder = 0L
-    private val output = Output({ deliver { request() } }) { deliver { fail(0) } }
+    private val output = Output({ deliver { request() } }) { deliver { fail(0, "writer") } }
     private val control = SocketIO()
     @Volatile private var call: SocketIO? = null
     @Volatile private var ended = false
     @Volatile private var retired = false
-    private val deadline = Runnable { fail(0) }
+    private val deadline = Runnable { fail(0, "grant_timeout") }
 
     // Serialize callbacks with retirement of the decoder thread.
     @Synchronized private fun deliver(block: () -> Unit) {
@@ -82,14 +93,15 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
 
     fun start() {
         deliver {
+            Diagnostics.record("open", attempt)
             decoder = Core.decoder()
-            if (decoder == 0L) return@deliver fail(0)
+            if (decoder == 0L) return@deliver fail(0, "decoder")
             io.postDelayed(deadline, Core.timeout(0))
             dispatch {
-                val code = Core.control(origin, stationId, auth, this, control)
+                val code = Core.control(origin, stationId, auth, this, control, trace)
                 retired = true
                 call?.cancel()
-                deliver { fail(code) }
+                deliver { fail(code, "control") }
             }
         }
     }
@@ -97,7 +109,7 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
     private fun dispatch(block: () -> Unit) {
         try {
             transport.execute { if (!ended && !retired) block() }
-        } catch (_: RejectedExecutionException) { fail(0) }
+        } catch (_: RejectedExecutionException) { fail(0, "busy") }
     }
 
     // Called synchronously by the native socket worker. The handler alone
@@ -107,8 +119,9 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
         if (ended || retired) return 0
         if (id != null) deliver {
             if (retired) return@deliver
+            Diagnostics.record("grant", attempt, "offset_ticks" to offset.toLong())
             when (Core.grant(decoder, offset, rev, until, id)) {
-                -1 -> fail(0)
+                -1 -> fail(0, "invalid_grant")
                 1 -> {
                     io.removeCallbacks(deadline)
                     output.start()
@@ -116,6 +129,50 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
             }
         }
         return ticks()
+    }
+
+    // Called on the service looper. No formatting, sampling of Android device
+    // state, queueing or file I/O on the real-time writer thread.
+    private val stats = LongArray(6)
+    private var underruns = 0
+    private var route = -1
+    private var nextHealth = 0L
+    private var lastGap = false
+    private var sampledGeneration = generation
+    private val baseline = LongArray(6)
+    fun sample(now: Long, continuity: Continuity) {
+        synchronized(output.ring) { Core.ringStats(output.ring, stats) }
+        // Reset all cumulative metrics on clear/re-enable. Never replay a
+        // previous gap or underrun from the still-running native audio ring.
+        if (sampledGeneration != Diagnostics.generation || (token == 0L && nextHealth == 0L)) {
+            sampledGeneration = Diagnostics.generation
+            stats.copyInto(baseline)
+            nextHealth = 0L
+            route = -1
+            underruns = -1
+        }
+        if (stats[5] != baseline[5]) baseline[3] = 0
+        for (i in 2..5) stats[i] -= baseline[i]
+        stats[0] -= baseline[0]
+        continuity.sample(now, stats[0], stats[5], stats[2], stats[3])
+        val starved = stats[3] >= 4800
+        if (starved != lastGap || now >= nextHealth) {
+            Diagnostics.record("health", attempt, "depth_ms" to stats[1] / 48,
+                "cursor" to stats[0], "missing_frames" to stats[2], "gap_ms" to stats[3] / 48,
+                "gaps" to stats[4], "delivered" to stats[5])
+            lastGap = starved
+            nextHealth = now + 2000
+        }
+        // A disappearing device can be released concurrently with this read.
+        val device = output.active ?: return
+        try {
+            val count = device.underrunCount
+            if (underruns >= 0 && count > underruns) Diagnostics.record("underrun", attempt, "count" to (count - underruns).toLong())
+            underruns = count
+            val type = device.routedDevice?.type ?: 0
+            if (route != type) Diagnostics.record("output", attempt, "type" to type.toLong())
+            route = type
+        } catch (_: IllegalStateException) { /* writer retired */ }
     }
 
     fun close() {
@@ -133,15 +190,16 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
         worker.quit()
     }
 
-    private fun fail(code: Int) {
+    private fun fail(code: Int, stage: String) {
         if (ended) return
+        Diagnostics.record(stage, attempt, "failure" to 1L, "status" to code.toLong())
         finish()
         main.post { failed(code) }
     }
 
     private fun request() {
         if (ended || retired) return
-        if (Core.request(this, decoder, ticks()) != 1) fail(0)
+        if (Core.request(this, decoder, ticks()) != 1) fail(0, "query")
     }
 
     @Suppress("unused")
@@ -152,11 +210,16 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
         val wire = SocketIO()
         call = wire
         dispatch {
-            val sizes = Core.fetch(origin, stationId, auth, args, response, wire)
+            val start = SystemClock.elapsedRealtime()
+            val sizes = Core.fetch(origin, stationId, auth, args, response, wire, trace)
+            val received = SystemClock.elapsedRealtime()
             deliver {
                 if (retired) return@deliver
-                if (sizes <= 0) fail(-sizes)
-                else if (!Core.decodeReply(decoder, response, sizes)) fail(502)
+                Diagnostics.record("request", attempt, "duration_ms" to received - start,
+                    "queue_ms" to SystemClock.elapsedRealtime() - received,
+                    "status" to if (sizes > 0) 200L else -sizes.toLong())
+                if (sizes <= 0) fail(-sizes, "fetch")
+                else if (!Core.decodeReply(decoder, response, sizes)) fail(502, "decode")
                 else submit()
             }
         }
@@ -166,7 +229,7 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
         val result = synchronized(output.ring) {
             Core.submit(decoder, output.ring, output.epoch)
         }
-        if (result < 0) return fail(0)
+        if (result < 0) return fail(0, "submit")
         if (result > 0) main.post { ready() }
         request()
     }

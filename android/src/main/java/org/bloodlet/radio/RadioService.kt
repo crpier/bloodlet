@@ -7,6 +7,7 @@ import android.media.*
 import android.media.session.MediaSession
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.*
 
 @Suppress("unused") // Private callbacks invoked by the Blood service binding.
@@ -62,7 +63,47 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     private lateinit var lock: PowerManager.WakeLock
     private lateinit var focus: AudioFocusRequest
     private val handler = main
-    override fun run() = Core.renew(this, listener)
+    override fun run() {
+        Core.renew(this, listener)
+        Diagnostics.record("wake", attempt, "held" to if (lock.isHeld) 1L else 0L)
+    }
+
+    private val attempt get() = connection?.attempt ?: 0L
+    private var retrying = false
+    private var generation = -1L
+    private fun continuity() = Continuity { ms, kind ->
+        Diagnostics.record("gap", attempt, "duration_ms" to ms, "kind" to kind)
+    }
+    private var history = continuity()
+    private var powerState = -1L
+    private val monitor = object : Runnable {
+        override fun run() {
+            val stream = connection ?: return
+            if (Diagnostics.enabled) {
+                val now = SystemClock.elapsedRealtime()
+                if (generation != Diagnostics.generation) {
+                    history = continuity()
+                    generation = Diagnostics.generation
+                    powerState = -1
+                }
+                stream.sample(now, history)
+                val pm = getSystemService(PowerManager::class.java)
+                val state = (if (pm.isInteractive) 1L else 0L) + (if (pm.isPowerSaveMode) 2L else 0L) +
+                    (if (pm.isDeviceIdleMode) 4L else 0L) + (if (lock.isHeld) 8L else 0L)
+                if (powerState != state) Diagnostics.record("power", attempt, "flags" to state)
+                powerState = state
+            }
+            handler.postDelayed(this, if (Diagnostics.enabled) 250L else 2000L)
+        }
+    }
+
+    private fun retireHistory(retry: Boolean) {
+        handler.removeCallbacks(monitor)
+        if (!Diagnostics.enabled || generation != Diagnostics.generation) return
+        val now = SystemClock.elapsedRealtime()
+        connection?.sample(now, history)
+        history.retire(now, retry)
+    }
     override fun onAudioFocusChange(change: Int) = action(FOCUS, change)
     private fun attach(wake: PowerManager.WakeLock, request: AudioFocusRequest, session: MediaSession) {
         lock = wake
@@ -78,6 +119,16 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
             route = network
             action(NETWORK, 1)
         }
+        private var transport = -1L
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (route != network || !Diagnostics.enabled) return
+            val flags = (if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) 1L else 0L) +
+                (if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) 2L else 0L) +
+                (if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) 4L else 0L) +
+                (if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 8L else 0L)
+            if (transport != flags) Diagnostics.record("transport", attempt, "flags" to flags)
+            transport = flags
+        }
         override fun onLost(network: Network) {
             if (network != route) return
             route = null
@@ -89,6 +140,7 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     }
     override fun onCreate() {
         super.onCreate()
+        Diagnostics.init(applicationContext)
         val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisy, filter, RECEIVER_NOT_EXPORTED)
         else registerReceiver(noisy, filter)
@@ -135,6 +187,8 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     }
 
     private fun closeStream() {
+        if (retrying && !playing) Diagnostics.record("terminal", attempt)
+        retireHistory(retrying && playing)
         connection?.close()
         connection = null
     }
@@ -143,7 +197,18 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
 
     private fun step(event: Int, value: Int, status: Int = 0, data: ByteArray? = null): Int {
         if (listener == 0L) return 0
-        val result = Core.step(this, listener, event, value, status, focusHeld, ticks(), Math.random(), data)
+        when (event) {
+            NETWORK -> Diagnostics.record("network", attempt, "online" to value.toLong())
+            FOCUS -> Diagnostics.record("focus", attempt, "change" to value.toLong())
+            in 0..8, PREVIOUS, NEXT -> Diagnostics.record("action", attempt, "kind" to event.toLong())
+        }
+        // Native callbacks are synchronous. Preserve a gap across transient
+        // failures and handoffs, never across explicit user actions.
+        val previous = retrying
+        retrying = event == NETWORK || event == 11
+        val result = try {
+            Core.step(this, listener, event, value, status, focusHeld, ticks(), Math.random(), data)
+        } finally { retrying = previous }
         return if (result < 0) step(-result, 0) else result
     }
 
@@ -163,10 +228,22 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     }
     private fun schedule(seq: Int, delay: Int, station: ByteArray) {
         val owner = listener
+        if (retrying) {
+            Diagnostics.record("retry", attempt, "delay_ms" to delay.toLong())
+            // Failure retires the decoder before its callback. Route changes
+            // already went through closeStream and have no active connection.
+            if (connection != null) {
+                retireHistory(true)
+                connection = null
+            }
+        }
         val open = Runnable {
             if (listener == owner && serial == seq) connection = Playback(checkNotNull(server), station,
                 ready = { if (listener == owner) step(10, seq) },
-                failed = { if (listener == owner) step(11, seq, it) }).also { it.start() }
+                failed = { if (listener == owner) step(11, seq, it) }).also {
+                    it.start()
+                    if (BuildConfig.DEBUG) handler.post(monitor)
+                }
         }
         if (delay == 0) open.run() else main.postDelayed(open, delay.toLong())
     }

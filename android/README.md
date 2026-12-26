@@ -36,6 +36,62 @@ can be visible without unlocking the phone. Android's lock-screen settings
 control whether the player appears.
 The station list and artwork are held in memory. Audio is never saved to disk.
 
+## Debug playback diagnostics
+
+The debug APK (`-diagnostics` version suffix) records by default. The release
+build does not initialize the recorder, expose the controls or tag requests.
+These builds use the same app ID; they are not side-by-side installations.
+Do not uninstall to work around a signature mismatch: that erases local data.
+
+1. Listen normally, including with the screen locked. After a problem, open
+   **Account → Diagnostics** (also available from the connection forms).
+   **Mark a playback issue** adds the current time and one category, not audio.
+   Use it for headphone problems too: Android can report successful output even
+   when you hear nothing. A marker is optional, not required for capture.
+2. **Export diagnostics** opens the Android share sheet. Choose a trusted
+   destination. The read-only ZIP contains `summary.txt` and `events.jsonl`.
+   Its in-memory link expires after ten minutes, on clear, on replacement or
+   when the process exits. Copies you share are outside the app's control.
+3. **Record diagnostics** disables new records without erasing history.
+   **Clear history** removes the local records. Storage is private, not backed
+   up, and capped at 10 MB. Segments expire after seven days or earlier under
+   the size cap. Cleanup runs on initialization, access and hourly while running;
+   if the app is stopped, old data may remain until it next runs.
+
+The app does not upload reports. While recording, a random `X-Bloodlet-Trace`
+label accompanies each BRP attempt (control and music only). After disabling or
+clearing, subsequent requests omit the old label; correlation resumes on the
+next new attempt with recording enabled. An already-open control socket may
+still generate a server close event. The server independently opts in and
+retains its own limited records. See [server operations](../server/OPERATIONS.md#optional-brp-playback-diagnostics)
+for access, deletion and matching `attempt` to `trace`. Clearing the phone does
+not delete server history. Treat reports as private: they contain activity
+times, build information and connection history, but no credentials, addresses,
+device names, station or song metadata, location or audio.
+
+### Reading a report
+
+1. `wall_ms` is Unix time; `elapsed_ms` is time since boot, including sleep.
+   `gap` is emitted at recovery or when a starved ring is retired. `kind=1`
+   measures missing queued frames after playback begins, not sample volume.
+   Holes resolving within one 250 ms sample interval are summed; only totals
+   ≥100 ms appear as gaps. `kind=2` estimates time from connection retirement
+   to first observed rendering on the replacement. `kind=3` includes estimated
+   stalled writer time when the cursor had stopped for ≥500 ms. These are not
+   exact speaker timings. An unrecovered disconnect has no recovery duration;
+   check `failure`, `retry` and `terminal` events. Pause and station changes
+   cancel reconnect tracking. Focus changes are separate `focus` events.
+2. `health` samples every two seconds and on sustained starvation transitions.
+   Frame counters use 48 frames/ms. `depth_ms` counts only contiguous playable
+   frames; `underrun` measures Android device underruns separately. `output`
+   uses AudioDeviceInfo type numbers. `power.flags` bits 1/2/4/8 mean interactive,
+   power saver, idle and wake lock held. `transport.flags` bits 1/2/4/8 mean
+   Wi-Fi, cellular, VPN and validated. Flags can combine.
+3. Compare `request.duration_ms` and decoder `queue_ms` with `grant.offset_ticks`,
+   retries and server processing time. Status zero means no usable HTTP status.
+   `marker.kind` values 1–5 mean stopped, skipped, stuttered, distorted or other.
+   Dropped records indicate the bounded queue or storage could not keep up.
+
 ## Build
 
 Use Linux x86-64, JDK 17, Android SDK platform 37, build tools 37, NDK
@@ -44,7 +100,7 @@ Set `JAVA_HOME`, `ANDROID_HOME` and, if necessary, `BLOOD` (the executable)
 and `ANDROID_NDK_HOME`. Run from `android/`:
 
 ```sh
-./gradlew assembleDebug lintDebug
+./gradlew assembleDebug testDebugUnitTest lintDebug
 ```
 
 `bin/native` uses the server's `clock`, `listener`, `client`, `engine`, `metadata`,
@@ -194,6 +250,7 @@ ANDROID_SERIAL=emulator-5554 bin/test-emulator
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --guest
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --media
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --handoff
+ANDROID_SERIAL=emulator-5554 bin/test-emulator --diagnostics
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --rotate
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --opt-out
 ```
@@ -212,7 +269,10 @@ sample player screenshot under `build/`. The `--guest` run checks public
 station autoplay and disconnect. `--media` removes the Android task, checks
 that the same stream survives 70 seconds of screen-off playback, captures
 `build/lock-screen.png`, and exercises pause and resume without the Activity.
-`--handoff` requires working emulator Wi-Fi and mobile data. It toggles Wi-Fi
+`--diagnostics` runs against a disposable, opt-in local server. It interrupts
+HTTP delivery, checks that the recovery gap and both client/server attempts
+match, then exercises marker, disable, clear, re-enable and the share sheet.
+It does not send the ZIP. `--handoff` requires working emulator Wi-Fi and mobile data. It toggles Wi-Fi
 with the screen off and verifies a fresh stream on each default route, then
 checks that a paused player stays paused. The local fixture runs over `adb
 reverse`, so timings measure the app response, not carrier latency.

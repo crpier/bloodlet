@@ -94,6 +94,42 @@ def wait_route(kind):
     raise AssertionError("No default " + kind + " route")
 
 
+def history():
+    # Synthetic fixture only; run-as requires the debuggable build.
+    raw = shell("run-as", package, "sh", "-c", "'cat no_backup/diagnostics/*'")
+    return [json.loads(row) for row in raw.splitlines() if row.endswith("}")]
+
+
+def test_outage():
+    # Interrupt new HTTP connections while the control socket stays up.
+    time.sleep(3)
+    adb("reverse", "--remove", "tcp:19071")
+    try:
+        # Restore after the failure, before exhausting the bounded retries.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if any(r["event"] == "fetch" for r in history()):
+                time.sleep(1.1)
+                break
+            time.sleep(.1)
+    finally:
+        adb("reverse", "tcp:19071", "tcp:19071")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        rows = history()
+        if any(r["event"] == "gap" and r["duration_ms"] > 1000 for r in rows):
+            break
+        time.sleep(.5)
+    else:
+        raise AssertionError("No recovery gap recorded")
+    assert any(r["event"] == "retry" for r in rows)
+    client = {r["attempt"] for r in rows if r["event"] == "request" and r["status"] == 200}
+    server = sessions("diagnostics")
+    for event in ("control", "music"):
+        assert len(client & {r["trace"] for r in server if r["event"] == event}) >= 2, server
+    print("PASS: forced outage, recovery gap and correlated phone/server attempts")
+
+
 def test_diagnostics():
     def confirm(label):
         # Android themes can uppercase system dialog buttons.
@@ -108,6 +144,7 @@ def test_diagnostics():
                 return
         raise AssertionError(f"Missing diagnostic summary: {expected}")
 
+    test_outage()
     stream = sessions()[0]["stream"]
     tap("Account")
     tap("Diagnostics")
@@ -123,7 +160,14 @@ def test_diagnostics():
     summary("No events")
     tap("Record diagnostics")
     assert find("Mark a playback issue").get("enabled") == "true"
-    find("Export diagnostics")  # Keep the report on the disposable emulator.
+    tap("Export diagnostics")
+    deadline = time.monotonic() + 10
+    while "ChooserActivity" not in shell("dumpsys", "activity", "activities"):
+        if time.monotonic() >= deadline:
+            raise AssertionError("Missing Android sharesheet")
+        time.sleep(.2)
+    shell("input", "keyevent", "BACK")  # Never send the report to another app.
+    find("Playback diagnostics")
     confirm("Done")
     tap("Back")
     find("Tune out")
@@ -249,7 +293,8 @@ handoff = "--handoff" in sys.argv
 diagnostics = "--diagnostics" in sys.argv
 guest = "--guest" in sys.argv or media_only or handoff or diagnostics
 restore_lock = media_only and shell("locksettings", "get-disabled") == "true"
-fixture = subprocess.Popen(["node", root / "bin/fixture.mjs", *(["--guest"] if guest else [])], stdin=subprocess.PIPE,
+fixture = subprocess.Popen(["node", root / "bin/fixture.mjs", *(["--guest"] if guest else []),
+                            *(["--diagnostics"] if diagnostics else [])], stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE, text=True)
 try:
     config = json.loads(fixture.stdout.readline())

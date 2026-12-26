@@ -40,7 +40,8 @@ const config={stations,users:[{name:"listener",secret:"PASS",limit:1},{name:"adm
 const admin=randomBytes(16).toString("hex");
 const pass=randomBytes(5).toString("hex");
 const port=process.argv.includes("--ephemeral")?0:19071;
-const server=await start({port,config,privateOnly:!guest,secrets:{PASS:pass,ADMIN:admin}});
+const brpDiagnostics=process.argv.includes("--diagnostics");
+const server=await start({brpDiagnostics,port,config,privateOnly:!guest,secrets:{PASS:pass,ADMIN:admin}});
 const headers={Authorization:"Basic "+Buffer.from(`admin:${admin}`).toString("base64"),"X-Bloodlet":"admin"};
 console.log(JSON.stringify({origin:server.origin,user:"listener",pass}));
 const input=createInterface({input:process.stdin});
@@ -49,6 +50,10 @@ for (const signal of ["SIGINT","SIGTERM"]) process.once(signal,()=>input.close()
 try {
   for await (const command of input) {
     if (command==="quit") break;
+    if (brpDiagnostics && command==="diagnostics") {
+      console.log(JSON.stringify(await server.internal("brp-diagnostics")));
+      continue;
+    }
     const url=server.origin+"/api/admin/sessions";
     const sessions=await (await fetch(url,{headers})).json();
     if (command==="disconnect") {

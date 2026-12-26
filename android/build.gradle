@@ -3,6 +3,14 @@ plugins {
 }
 
 android {
+    buildFeatures { buildConfig = true }
+    buildTypes {
+        debug { versionNameSuffix = '-diagnostics' }
+    }
+    def revision = providers.exec {
+        commandLine 'git', 'rev-parse', '--short=12', 'HEAD'
+        ignoreExitValue = true
+    }.standardOutput.asText.get().trim() ?: 'unknown'
     namespace 'org.bloodlet.radio'
     compileSdk = 37
     ndkVersion = '27.1.12297006'
@@ -10,7 +18,8 @@ android {
         applicationId 'org.bloodlet.radio'
         minSdk = 28
         targetSdk = 37
-        versionCode = 7
+        versionCode = 8
+        buildConfigField "String", "REVISION", "\"${revision}\""
         versionName = '0.1.0'
         ndk { abiFilters 'arm64-v8a' }
     }
@@ -34,3 +43,8 @@ tasks.register('panel', Exec) {
     commandLine 'bash', 'bin/panel'
 }
 tasks.named('preBuild') { dependsOn 'panel' }
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}
