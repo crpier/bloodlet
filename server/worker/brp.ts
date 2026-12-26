@@ -8,7 +8,7 @@ export function ticket(request:Request) {
   return /^brp1,\s*ticket\.([0-9a-f-]{36})$/.exec(request.headers.get("Sec-WebSocket-Protocol")??"")?.[1];
 }
 
-export function control(request:Request,id:string,rev:number,signal:AbortSignal,release:()=>void) {
+export function control(request:Request,id:string,rev:number,signal:AbortSignal,release:(code:number)=>void) {
   const [client, socket] = Object.values(new WebSocketPair());
   socket.accept();
   let closed=false,timer:ReturnType<typeof setTimeout>;
@@ -16,7 +16,7 @@ export function control(request:Request,id:string,rev:number,signal:AbortSignal,
     if (closed) return;
     closed=true;
     clearTimeout(timer);
-    release();
+    release(code);
     if (socket.readyState===WebSocket.OPEN) socket.close(code);
   }
   socket.addEventListener("close",()=>finish(1000));

@@ -8,13 +8,14 @@ import client from "../web/brp.js";
 import silence from "../web/media-session.flac";
 import {Station,now,clock,model,Ledger,type Answer,type Plan,type Play} from "./station";
 import {mp3,events} from "./stream";
+import {Diagnostics,traceId} from "./diagnostics";
 import {control,music,ticket} from "./brp";
 import {Authentication,challenge,forbidden,credential,type Credential,type Release,type User} from "./access";
 import {Database,prepare,playable,type Snapshot,type Totals,matches} from "./storage";
 
-type Env={RADIO:R2Bucket;COORDINATOR:DurableObjectNamespace;PUBLISH_TOKEN?:string;LOCAL?:boolean;PRIVATE_ONLY?:boolean};
+type Env={RADIO:R2Bucket;COORDINATOR:DurableObjectNamespace;PUBLISH_TOKEN?:string;LOCAL?:boolean;PRIVATE_ONLY?:boolean;BRP_DIAGNOSTICS?:boolean};
 type Connection={user?:string;station:string;controller:AbortController;format:string};
-type Session=Connection & {id:string;handle:number};
+type Session=Connection & {id:string;handle:number;trace?:string;sampleAt?:number;lastRead?:number};
 const counters=(rows?:[string,Totals][])=>rows?.map(([station,{bytes,tuneIns}])=>({station,bytes,tuneIns}));
 function reply(body:BodyInit|null,type:string,status=200) {
   return new Response(body,{status,headers:{"Content-Type":type,"Cache-Control":"private, no-store, no-transform",
@@ -90,6 +91,12 @@ export default {
 // Streaming here also lets a revocation cancel the owning reader immediately.
 export class Radio {
   private db:Database;
+  private storage:DurableObjectStorage;
+  private diagnostics?:Diagnostics;
+  async alarm() {
+    // Expire existing records even if capture was disabled meanwhile.
+    await (this.diagnostics??new Diagnostics(this.storage)).expire();
+  }
   private auth=new Authentication();
   private policy?:Release;
   private revision="";
@@ -103,6 +110,10 @@ export class Radio {
   private changing=false;
   private generation=0;
   constructor(state:DurableObjectState,private env:Env) {
+    this.storage=state.storage;
+    if (env.BRP_DIAGNOSTICS===true) {
+      try {this.diagnostics=new Diagnostics(this.storage);} catch { /* Continue without capture. */ }
+    }
     this.db=new Database(state.storage);
     const data=this.db.read<Snapshot>("active");
     if (data) {
@@ -147,6 +158,11 @@ export class Radio {
     const {action,previous,snapshot,importState:restoring}=model<{
       action:string;previous:boolean;snapshot:boolean;importState:boolean
     }>(clock.bl_operator,{path,method:request.method,active:!!this.policy,changing:this.changing});
+    if (action==="diagnostics") return this.diagnostics?json(this.diagnostics.read()):missing();
+    if (action==="clearDiagnostics") {
+      (this.diagnostics??new Diagnostics(this.storage)).clear();
+      return json({cleared:true});
+    }
     if (action==="backup") return json({...this.snapshot(),totals:this.ledger.run(2)});
     if (action==="status") return json({revision:this.revision,stations:this.ledger.run(7)});
     if (action==="busy") return json({error:"Publication in progress"},409);
@@ -233,6 +249,7 @@ export class Radio {
     const h=request.headers;
     // Include only the state relevant to this request. A music read never
     // serializes other listeners, and an event feed needs no census.
+    const trace=this.diagnostics && (action==="control" || action==="music")?traceId(h):undefined;
     const pool=action==="join"?[...this.tickets]:undefined;
     const owner=action==="music"?this.sessions.get(h.get("BRP-Session")??""):undefined;
     const id=action==="control" || action==="mp3"?crypto.randomUUID():"";
@@ -246,6 +263,8 @@ export class Radio {
       id,owner:owner?.handle,
       pool:pool && {now:Date.now(),deadlines:pool.map(([,v])=>v.expires)},
     });
+    if (trace && status!==200 && (action==="music" || action==="control"))
+      this.diagnostics?.record(trace,action,status);
     if (status===403) return forbidden();
     if (error) return json({error},status);
     if (status!==200) return new Response(null,{status});
@@ -256,10 +275,25 @@ export class Radio {
       return json({ticket:key});
     }
     if (format==="music" && owner) {
+      const start=Date.now();
+      let code=500,delivered=0;
       try {
-        return await music(s,this.env.RADIO,url.searchParams,owner.controller.signal,
-          (bytes,through)=>this.account(owner,1,bytes,through));
-      } finally {this.ledger.deliver(owner.handle,3,0,0);}
+        const response=await music(s,this.env.RADIO,url.searchParams,owner.controller.signal,
+          (bytes,through)=>{this.account(owner,1,bytes,through);delivered=bytes;});
+        code=response.status;
+        return response;
+      } finally {
+        this.ledger.deliver(owner.handle,3,0,0);
+        if (trace && owner.trace===trace) {
+          const at=Date.now(),elapsed=at-start;
+          const idle=Math.max(0,start-(owner.lastRead??start));
+          owner.lastRead=at;
+          if (code!==200 || elapsed>=500 || idle>=5000 || at>=(owner.sampleAt??0)) {
+            this.diagnostics?.record(trace,"music",code,elapsed,delivered,idle);
+            if (code===200) owner.sampleAt=at+30000;
+          }
+        }
+      }
     }
     if (format!=="events" && format!=="mp3" && format!=="brp") return forbidden();
     const controller=new AbortController();
@@ -270,13 +304,20 @@ export class Radio {
       this.connections.add(connection);
       return reply(events(current,controller.signal,()=>this.connections.delete(connection)),"text/event-stream");
     }
-    const session={...connection,id,handle};
+    const session={...connection,id,handle,trace};
     this.connections.add(session);
     this.sessions.set(id,session);
     const release=()=>this.account(session,2);
     try {
       if (save) this.saveStats();
-      if (format==="brp") return control(request,id,s.plan.revision??1,controller.signal,release);
+      if (format==="brp") {
+        const response=control(request,id,s.plan.revision??1,controller.signal,code=>{
+          release();
+          if (trace) this.diagnostics?.record(trace,"close",code);
+        });
+        if (trace) this.diagnostics?.record(trace,"control",101);
+        return response;
+      }
       const response=reply(mp3(this.env.RADIO,settings,{
         current,signal:controller.signal,
         backup:(key,offset,length)=>this.db.backup(key,offset,length),
@@ -287,6 +328,7 @@ export class Radio {
       if (icy) response.headers.set("icy-metaint",String(clock.bl_icy_interval()));
       return response;
     } catch (error) {
+      if (trace) this.diagnostics?.record(trace,"control",500);
       // The stream may fail during construction, before it owns cancellation.
       release();
       throw error;

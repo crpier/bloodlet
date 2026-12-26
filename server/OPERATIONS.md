@@ -222,6 +222,57 @@ compiled into the executable. Treat that executable as private.
    Changed rotations start after the last committed track. Unchanged stations
    keep their clocks. Policy changes take effect immediately.
 
+## Optional BRP playback diagnostics
+
+Off by default, independent of aggregate `analytics`. Before enabling for real
+listeners, agree on collection, retention and access. Set `BRP_DIAGNOSTICS`
+to the boolean `true` in the intended environment's Worker `vars` only.
+This requires a Worker deployment, not a catalog change. A client must also
+send `X-Bloodlet-Trace` (16 lowercase hex digits, freshly random per attempt)
+on the control upgrade and each music request. Missing or malformed values
+never affect playback. This untrusted label is not a credential. Never derive
+it from an account, device or session. A retry uses a new label: use the
+client report to identify related attempts, not timing alone.
+
+The existing publish-token gate protects `GET /internal/brp-diagnostics`.
+Use the matching operator environment above; never put the token in a URL,
+command-line argument or report. For example, inspect just one attempt on
+an authorized terminal with shell tracing off (Bash, curl and jq):
+
+```sh
+trace=0123456789abcdef  # replace with the report's attempt label
+printf 'Authorization: Bearer %s\n' "$BLOODLET_PUBLISH_TOKEN" |
+  curl --proto '=https' -fsS -H @- "$BLOODLET_ORIGIN/internal/brp-diagnostics" |
+  jq --arg trace "$trace" '.[] | select(.trace == $trace)'
+```
+
+The private, no-store JSON array covers **all** tagged attempts on the
+coordinator. Keep any approved export outside Git, separate from credentials.
+Every row contains only `trace`, `at` (Unix ms at completion), `event`, `code`,
+`bytes` (Opus payload prepared), `elapsed` (music processing including R2, ms)
+and `idle` (ms from previous matched read completion to this read start;
+zero when unavailable). No addresses, station or song details, audio, user
+identifiers, session values or error text. Interpret rows as follows:
+
+1. `control`: HTTP result, including 101 for upgrade and 429 for capacity.
+   Authentication and routing failures before admission aren't recorded.
+2. `music`: admission failures or, for a matching control trace, response
+   status. Look for 409 (revision change), 416 (outside timing window), 502
+   (storage or payload failure). Ordinary successes are sampled on the first
+   read and after 30 seconds; errors, processing ≥500 ms or idle ≥5 seconds
+   bypass sampling. A 200 proves response preparation, not receipt or playback.
+3. `close`: server-side classification, 1000 peer close, 4000 socket error
+   or idle timeout, 4001 protocol/send failure, 4002 rotation, 4003 aborted.
+
+Private coordinator SQLite retains up to 16,384 fixed-field rows (under 10 MB
+of record data) for seven days, outside application backups. Reads exclude
+expired rows; a Durable Object alarm prunes them even after capture is disabled.
+Platform recovery retention may differ. Capture is best effort, capped at 240
+writes per minute per coordinator instance; gaps alone do not prove an outage.
+`DELETE /internal/brp-diagnostics` with the same operator authorization clears
+**all** records, even with collection disabled. Disable collection separately
+by removing the variable or setting it to `false` (GET then returns 404).
+
 ## Listener and admin HTTP API
 
 Use Basic Auth over HTTPS for protected paths. Missing or invalid credentials

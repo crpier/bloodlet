@@ -6,7 +6,7 @@ import {generate} from "./demo.mjs";
 import {publisher,localPublish} from "./native.mjs";
 
 export async function start({port=0,bars=16,password="",config=publisher(),peaks,dir=".local/demo",
-    secrets=process.env,persist,token=randomBytes(32).toString("hex"),resume=false,privateOnly=false}={}) {
+    secrets=process.env,persist,token=randomBytes(32).toString("hex"),resume=false,privateOnly=false,brpDiagnostics=false}={}) {
   if (!config.stations) config={stations:[{access:config.demo?"public":"restricted",...config}]};
   if (password && (!config.users?.length || config.users.every(u=>u.secret==="BLOODLET_ADMIN_PASSWORD"))) {
     config={...config,stations:config.stations.map(s=>({...s,access:"restricted"})),
@@ -32,7 +32,7 @@ export async function start({port=0,bars=16,password="",config=publisher(),peaks
       {type:"Data", path:"directory.bin", contents:await readFile(".local/directory.bin")},
       {type:"Data", path:"font.bin", contents:await readFile("node_modules/@fontsource-variable/manrope/files/manrope-latin-wght-normal.woff2")},
     ],
-    bindings:{LOCAL:true,PUBLISH_TOKEN:token,PRIVATE_ONLY:privateOnly},
+    bindings:{LOCAL:true,PUBLISH_TOKEN:token,PRIVATE_ONLY:privateOnly,BRP_DIAGNOSTICS:brpDiagnostics},
     durableObjects:{COORDINATOR:{className:"Radio",useSQLite:true}},
     r2Buckets:["RADIO"],
   });

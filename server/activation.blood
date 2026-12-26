@@ -15,6 +15,11 @@ priv struct OperatorPlan {
 }
 
 priv fn operator_plan(r: OperatorRequest) -> OperatorPlan {
+    if r.path == "/internal/brp-diagnostics" {
+        if r.method == "GET" { return OperatorPlan { action: "diagnostics" } }
+        if r.method == "DELETE" { return OperatorPlan { action: "clearDiagnostics" } }
+        return OperatorPlan {}
+    }
     if r.method == "GET" {
         if r.path == "/internal/status" { return OperatorPlan { action: "status" } }
         if r.active && r.path == "/internal/backup" { return OperatorPlan { action: "backup" } }
@@ -55,6 +60,12 @@ test "only a restore imports credentials and counters, and reads stay available 
     assert operator_plan(r).action == "backup"
     r.path = "/internal/status"
     assert operator_plan(r).action == "status"
+    r.path = "/internal/brp-diagnostics"
+    assert operator_plan(r).action == "diagnostics"
+    r.method = "POST"
+    assert operator_plan(r).action == "missing"
+    r.method = "DELETE"
+    assert operator_plan(r).action == "clearDiagnostics"
 }
 
 // A release can be uploaded independently of the bundled publisher. Check
