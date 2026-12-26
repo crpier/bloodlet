@@ -38,7 +38,11 @@ For Japanese labels, install **Noto Sans CJK JP** or **Noto Sans JP**.
 The visible player keeps up to 12 recent station previews and 96 compressed
 covers (16 MiB of artwork history) in memory. A preview is reused only while
 the song is current, for at most five minutes, as the live feed reconnects.
-Hiding the window clears the history.
+While audio is playing, Bloodlet loads other stations’ current covers first,
+then their schedule thumbnails, one request at a time. This uses the metadata
+and artwork endpoints, not extra audio streams. Hiding the window stops
+background loading and clears the history. Browsing switches the drop button
+instantly; tuning in or out animates it.
 
 | Key | Action |
 |---|---|

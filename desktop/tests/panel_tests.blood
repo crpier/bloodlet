@@ -84,3 +84,12 @@ test "Japanese labels use a registered face without replacing Latin or Arabic UI
     }
     for label in ["City lights", "موسيقى"] { assert label_face(label, ui.FACE_USER) == ui.FACE_MEDIUM }
 }
+
+test "browsing to or from the audible station snaps the drop, tuning animates" {
+    let live = Snapshot { shown: 1, playing: 1 }
+    let browsing = Snapshot { shown: 2, playing: 1 }
+    assert preview_change(1, 1, browsing) && preview_change(2, 1, live)
+    assert !preview_change(1, 1, Snapshot { shown: 1, playing: 0 })
+    assert !preview_change(2, 1, Snapshot { shown: 2, playing: 2 })
+    assert !preview_change(1, 1, live)
+}

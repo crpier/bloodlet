@@ -271,6 +271,18 @@ priv fn fresh_preview(d: Desktop, id: u32) -> bool {
     row.expires > d.now
 }
 
+priv const PREVIEW_LIMIT: u64 = 12
+
+priv fn keep_preview(mut d: Desktop, id: u32) {
+    d.previews = d.previews.filter { key => key != id }
+    d.previews.push(id)
+    if d.previews.len() > PREVIEW_LIMIT {
+        let oldest = d.previews[0]
+        let _ = d.tracks.remove(oldest)
+        d.previews = d.previews.filter { key => key != oldest }
+    }
+}
+
 priv fn reconcile_feeds(mut d: Desktop, mut e: DesktopEffects) {
     let plan = [0u32; 4]
     let visible = d.player
@@ -283,12 +295,7 @@ priv fn reconcile_feeds(mut d: Desktop, mut e: DesktopEffects) {
         // Keep only clocked, still-current previews. The socket always
         // retires; returning schedules a fresh subscription immediately.
         if fresh_preview(d, id) && !d.asleep {
-            d.previews.push(id)
-            if d.previews.len() > 12 {
-                let oldest = d.previews[0]
-                let _ = d.tracks.remove(oldest)
-                d.previews = d.previews.filter { key => key != oldest }
-            }
+            keep_preview(mut d, id)
         } else { let _ = d.tracks.remove(id) }
         if d.first == id { d.first = 0 }
         if d.second == id { d.second = 0 }
@@ -404,11 +411,13 @@ priv fn playback_failure(mut d: Desktop, mut e: DesktopEffects, serial: u32, rea
     }
 }
 
-priv fn schedule_event(mut d: Desktop, id: u32, data: [u8], now: u64) -> bool {
+priv fn schedule_event(mut d: Desktop, id: u32, data: [u8], now: u64, background: bool = false) -> bool {
+    if id == 0 || id.to_u64() > d.rows.len() { return false }
     let targets = feed_action(d.player, id, 200)
-    if targets == 0 || data.len() > 262144 || !document(data) { return false }
+    if (targets == 0) != background || data.len() > 262144 || !document(data) { return false }
     let last = match d.tracks.get_view(id) { .Some(row) => row.tick, .None => 0u64 }
     let .Some(s) = read_schedule(data, d.rows[id.to_u64() - 1].id, last) ?? .None else { return false }
+    if background && s.tick == 0 { return false }
     // Give the panel and cache distinct texture keys even when servers
     // publish identical station IDs and relative artwork paths.
     if d.prefs.servers.len() > 1 {

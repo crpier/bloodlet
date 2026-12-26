@@ -794,6 +794,57 @@ class Playback(BusFixture):
 
 
 class Local(Playback):
+    def test_prefetch_during_playback(self):
+        # Play synthetic silence on one server; the other deliberately has
+        # the same station ID but a different login and image content.
+        with sp.Popen(['node', ROOT.parent / 'android/bin/fixture.mjs', '--ephemeral', '--pair'],
+                      stdin=sp.PIPE, stdout=sp.PIPE, text=True) as fixture:
+            try:
+                config = json.loads(fixture.stdout.readline())
+                self.start()
+                self.view('volume 0')
+                self.view('connect ' + config['origin'])
+                self.wait(lambda v: v['challenge'])
+                self.view('login listener ' + config['pass'])
+                self.wait(lambda v: v['shown'] == 1 and 'track' in v['data'])
+                self.view('manage 21')
+                self.view('manage 22')
+                self.view('connect ' + self.origin)
+                self.directory(status='401 Unauthorized\r\nWWW-Authenticate: Basic')
+                self.wait(lambda v: v['challenge'])
+                self.view('login guest test')
+                self.directory([{'id': 'north'}], signed=True)
+                self.wait(lambda v: len(v['stations']) == 3)
+                self.assertFalse(select.select([self.server], [], [], .45)[0])
+                self.view('transport 5 1')
+                self.wait(lambda v: v['live'], seconds=10)
+                def authorized(path):
+                    peer, _, req = self.accept(path)
+                    self.assertIn(b'Authorization: Basic ' + base64.b64encode(b'guest:test'), req)
+                    return peer
+                folder = '/api/stations/north/art/'
+                schedule = dict(station='north', tick=48000, start=0, end=48000 * 121,
+                                track=dict(title='Prefetched', artwork=folder + 'a'),
+                                upcoming=[dict(start=48000 * 121, track=dict(title='Next', artwork=folder + 'b'))])
+                reply(authorized('/api/stations/north/now?schedule=1'), body=json.dumps(schedule).encode())
+                for key in 'ab':
+                    reply(authorized(folder + key), body=png(), headers='Content-Type: image/png\r\n')
+                self.assertFalse(select.select([self.server], [], [], .2)[0])
+                v = self.view('transport 4 3')
+                self.assertTrue(v['live'] and v['playing'] == 1)
+                self.assertEqual(v['data']['track']['title'], 'Prefetched')
+                for key in 'ab':
+                    self.assertEqual(self.ask('cover ' + self.origin + folder + key), '1')
+                self.events(authorized('/api/stations/north/events'))
+                self.assertFalse(select.select([self.server], [], [], .2)[0])
+                self.assertTrue(self.view()['live'])
+            finally:
+                if hasattr(self, 'p'):
+                    self.stop(self.p)
+                fixture.stdin.write('quit\n')
+                fixture.stdin.close()
+                fixture.wait(timeout=8)
+
     def test_audio(self):
         with sp.Popen(["node", ROOT.parent / "android/bin/fixture.mjs", "--ephemeral"],
                       stdin=sp.PIPE, stdout=sp.PIPE, text=True) as fixture:

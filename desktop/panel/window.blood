@@ -210,6 +210,11 @@ priv fn draw(m: Model, mut v: ui.View<Input>) {
     }
 }
 
+// Browsing changes what the button represents, not the audio state.
+priv fn preview_change(shown: u32, playing: u32, after: Snapshot) -> bool {
+    shown != after.shown && playing == after.playing
+}
+
 priv fn run_panel(path: str) -> i32 needs { Desktop, Visual, ui.WindowHost } {
     let capture = !path.is_empty()
     let mode: ui.SurfaceMode = if capture { .Headless { scale: .Scale1x } } else { .Standard { min_w_pt: 740.0, min_h_pt: 530.0 } }
@@ -248,12 +253,16 @@ priv fn run_panel(path: str) -> i32 needs { Desktop, Visual, ui.WindowHost } {
             scene.invalidate()
         }
         if n < 0 || n.to_u64() > bytes.len() { return -2 }
+        let snap = false
         if n > 0 {
+            let shown = model.state.shown
+            let playing = model.state.playing
             let light = model.state.appearance.light
             let configuring = model.state.configuring
             model.state = try { std.json.decode_bytes<Snapshot>(bytes[0..n.to_u64()])? } catch {
                 std.json.Bad { .. } => return -3,
             }
+            snap = preview_change(shown, playing, model.state)
             model.state.appearance.radius = model.state.rounding
             if light != model.state.appearance.light { let _ = window.set_theme(model.state.appearance.scheme()) }
             if !model.state.managing { model.removing = "" }
@@ -287,7 +296,7 @@ priv fn run_panel(path: str) -> i32 needs { Desktop, Visual, ui.WindowHost } {
         }
         let tuned = model.state.shown != 0 && model.state.shown == model.state.playing
         if model.motion.running { scene.invalidate() }
-        advance(mut model.motion, tuned, ui.WindowHost.now_ns())
+        advance(mut model.motion, tuned, ui.WindowHost.now_ns(), snap)
         first = false
         let kind = scene.step_host_with(model, mut window, draw)
         let next = model.motion.running || scene.wants_frame()

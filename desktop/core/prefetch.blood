@@ -1,0 +1,119 @@
+namespace bloodlet
+
+// One bounded HTTP request at a time, never an audio or events connection.
+// First pass: load a snapshot and the front cover for each nearby station.
+// Second pass: fill in the rest of each schedule. A completed pass only
+// revisits expired snapshots, not images evicted by the byte budget.
+priv const WARM_TIMER: u32 = 16
+priv struct Warmer {
+    priv token: u64 = 0
+    priv target: u32 = 0
+    priv attempted: Map<u32, u64> = Map.new()
+    priv filled: Map<u32, u64> = Map.new()
+    priv remaining: Vec<str> = []
+}
+
+priv fn stop_warming(mut a: Runtime) needs { Dispatch, Wire } {
+    disarm(mut a, WARM_TIMER)
+    cancel_job(a.warmer.token)
+    a.warmer = Warmer {}
+}
+
+priv fn warming_allowed(d: Desktop) -> bool {
+    d.artwork && !d.asleep && !d.fixture && d.player.audible != 0 && d.rows.len() > 1
+}
+
+priv fn plan_warming(mut a: Runtime) needs { Dispatch, Wire } {
+    if !warming_allowed(a.desktop) {
+        stop_warming(mut a)
+        return
+    }
+    if a.warmer.target != 0 && a.warmer.target == a.desktop.player.shown {
+        cancel_job(a.warmer.token)
+        a.warmer.token = 0
+        let _ = a.warmer.filled.remove(a.warmer.target)
+        a.warmer.target = 0
+        a.warmer.remaining.clear()
+    }
+    if a.warmer.token == 0 && !a.timers.contains(WARM_TIMER) { arm(mut a, WARM_TIMER, 350) }
+}
+
+priv fn warm_next(mut a: Runtime) needs { Dispatch, Wire } {
+    if !warming_allowed(a.desktop) || a.warmer.token != 0 { return }
+    if !a.desktop.covers.pending.is_empty() || a.workers.pending[0] >= 4 {
+        arm(mut a, WARM_TIMER, 400)
+        return
+    }
+    let now = boottime()
+    let count = a.desktop.rows.len()
+    let playing = a.desktop.player.playing.to_u64()
+    let shown = a.desktop.player.shown
+    let target = a.warmer.target
+    let path = ""
+    let event = PICTURE_JOB
+    // Finish a snapshot's front cover or the remaining thumbnail queue.
+    if target != 0 && target != shown {
+        for key in a.warmer.remaining {
+            if !a.cache.data.contains(key) && !a.images.contains(key) {
+                path = key.clone()
+                break
+            }
+        }
+        a.warmer.remaining = a.warmer.remaining.filter { key => key != path }
+    }
+    if path.is_empty() {
+        a.warmer.remaining.clear()
+        target = 0
+        let limit = std.num.min(PREVIEW_LIMIT, count - 1)
+        for step in 0..limit {
+            let id = ((playing + step) % count + 1).to_u32()
+            if id == shown || !available_row(a.desktop, id) { continue }
+            let expires = match a.desktop.tracks.get_view(id) { .Some(row) => row.expires, .None => 0u64 }
+            if expires <= now && (a.warmer.attempted.get(id) ?? 0) <= now {
+                target = id
+                event = PREVIEW_JOB
+                path = "/api/stations/${a.desktop.rows[id.to_u64() - 1].id}/now?schedule=1"
+                a.warmer.attempted.insert(id, now + 48000 * 30)
+                break
+            }
+        }
+        if target == 0 {
+            // The audible station still receives live metadata while the
+            // listener browses elsewhere. Include it without polling /now.
+            let candidates = a.desktop.previews.clone()
+            if playing != shown.to_u64() { candidates.push(playing.to_u32()) }
+            for id in candidates {
+                let .Some(row) = a.desktop.tracks.get_view(id) else { continue }
+                if row.expires <= now || id == shown || (a.warmer.filled.get(id) ?? 0) == row.expires { continue }
+                target = id
+                a.warmer.target = id
+                a.warmer.filled.insert(id, row.expires)
+                a.warmer.remaining = row.covers.clone()
+                break
+            }
+            arm(mut a, WARM_TIMER, if target == 0 { 5000 } else { 40 })
+            return
+        }
+    }
+    let .Some(endpoint) = a.endpoints.get_cloned(owner_of(a.desktop, target)) else { return }
+    a.warmer.target = target
+    a.warmer.token = request(mut a, event, target, endpoint, path)
+}
+
+priv fn warmed(mut a: Runtime, move r: Reply) needs { Dispatch, Wire } {
+    if r.slot.token != a.warmer.token { return }
+    Wire.unref(r.slot.token)
+    a.warmer.token = 0
+    let id = r.slot.value
+    if r.code == 200 && id != a.desktop.player.shown {
+        if r.slot.event == PREVIEW_JOB {
+            if schedule_event(mut a.desktop, id, r.data, boottime(), true) {
+                keep_preview(mut a.desktop, id)
+                if a.desktop.tracks.get_view(id) is .Some(row) {
+                    if !row.covers.is_empty() { a.warmer.remaining.push(row.covers[0].clone()) }
+                }
+            }
+        } else { remember_image(mut a.cache, r.path, move r.data) }
+    }
+    arm(mut a, WARM_TIMER, 70)
+}

@@ -8,6 +8,8 @@ priv const IDENTITY_JOB: u32 = 8
 priv const FEED_DATA: u32 = 16
 priv const FEED_JOB: u32 = 17
 priv const COVER_JOB: u32 = 19
+priv const PREVIEW_JOB: u32 = 20
+priv const PICTURE_JOB: u32 = 21
 priv const GRANT_DATA: u32 = 30
 priv const MUSIC_JOB: u32 = 32
 priv const MP3_DATA: u32 = 33
@@ -282,7 +284,7 @@ pub fn job_run(handle: u64, sink: u64, channel: u64, producer: u64) {
                 provide { LocalChannel } { LocalChannel.clear(mut data) }
             },
             _ => {
-                let path = if event == COVER_JOB && w.path.starts_with("${w.endpoint.origin}/api/") {
+                let path = if (event == COVER_JOB || event == PICTURE_JOB) && w.path.starts_with("${w.endpoint.origin}/api/") {
                     w.path[w.endpoint.origin.len()..w.path.len()].clone()
                 } else { w.path.clone() }
                 let n = provide { Channel, std.sys.Clock.Live } {

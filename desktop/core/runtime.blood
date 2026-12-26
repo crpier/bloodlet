@@ -20,6 +20,7 @@ priv struct Runtime {
     priv secret: u64 = 0
     priv feeds: Map<u32, u64> = Map.new()
     priv pending: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv warmer: Warmer = Warmer {}
     priv cache: ArtworkHistory = ArtworkHistory {}
     priv images: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
     priv timers: Map<u32, u32> = Map.new()
@@ -162,6 +163,7 @@ priv fn stop_feed(mut a: Runtime, id: u32) needs { Wire, Dispatch } {
 }
 
 priv fn clear_account(mut a: Runtime) needs { Wire, Dispatch } {
+    stop_warming(mut a)
     cancel_job(a.probe)
     a.probe = 0
     for id in a.feeds.keys_view() {
@@ -347,6 +349,7 @@ priv fn finish_transition(mut a: Runtime, mut e: DesktopEffects, value: u32, pas
     }
     a.state = e.clone()
     apply_jobs(mut a, e, art, value, password)
+    plan_warming(mut a)
     if e.repaint != 0 { changed_panel(mut a) }
 }
 
@@ -375,6 +378,7 @@ priv fn deliver(mut a: Runtime, move r: Reply)
         return
     }
     match event {
+        PREVIEW_JOB | PICTURE_JOB => warmed(mut a, move r),
         DIRECTORY_JOB if token == a.directory => {
             a.directory = 0
             Wire.unref(token)
@@ -432,6 +436,7 @@ priv fn timer_event(mut a: Runtime, kind: u32)
     needs { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg, Opus } {
     let serial = a.state.serial
     match kind {
+        WARM_TIMER => warm_next(mut a),
         OPEN_TIMER => open_selected(mut a),
         DEVICE_TIMER | OUTPUT_TIMER => {
             let code = pipe_status(a.stream.device, kind == DEVICE_TIMER)
