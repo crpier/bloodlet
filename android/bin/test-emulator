@@ -94,6 +94,43 @@ def wait_route(kind):
     raise AssertionError("No default " + kind + " route")
 
 
+def test_diagnostics():
+    def confirm(label):
+        # Android themes can uppercase system dialog buttons.
+        node = next(n for n in screen() if n.get("resource-id") == "android:id/button1")
+        assert node.get("text", "").casefold() == label.casefold()
+        tap(node)
+
+    def summary(expected):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if any(expected in n.get("text", "") for n in screen()):
+                return
+        raise AssertionError(f"Missing diagnostic summary: {expected}")
+
+    stream = sessions()[0]["stream"]
+    tap("Account")
+    tap("Diagnostics")
+    assert find("Record diagnostics").get("checked") == "true"
+    tap("Mark a playback issue")
+    tap("Stuttered")
+    summary("Markers: 1")
+    tap("Record diagnostics")
+    assert find("Mark a playback issue").get("enabled") == "false"
+    summary("Markers: 1")
+    tap("Clear history")
+    confirm("Delete")
+    summary("No events")
+    tap("Record diagnostics")
+    assert find("Mark a playback issue").get("enabled") == "true"
+    find("Export diagnostics")  # Keep the report on the disposable emulator.
+    confirm("Done")
+    tap("Back")
+    find("Tune out")
+    assert sessions()[0]["stream"] == stream
+    print("PASS: marker, disable, clear, re-enable without restarting playback")
+
+
 def test_handoff():
     # adb reverse stays connected even after Wi-Fi disappears. The old socket
     # cannot time out to make this test pass: the app must initiate the swap.
@@ -209,7 +246,8 @@ shell("wm", "dismiss-keyguard")
 adb("reverse", "tcp:19071", "tcp:19071")
 media_only = "--media" in sys.argv
 handoff = "--handoff" in sys.argv
-guest = "--guest" in sys.argv or media_only or handoff
+diagnostics = "--diagnostics" in sys.argv
+guest = "--guest" in sys.argv or media_only or handoff or diagnostics
 restore_lock = media_only and shell("locksettings", "get-disabled") == "true"
 fixture = subprocess.Popen(["node", root / "bin/fixture.mjs", *(["--guest"] if guest else [])], stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE, text=True)
@@ -226,6 +264,10 @@ try:
         assert not sessions()
         restart()
         expect("north")
+        if diagnostics:
+            find("Tune out")
+            test_diagnostics()
+            sys.exit(0)
         if handoff:
             find("Tune out")
             test_handoff()

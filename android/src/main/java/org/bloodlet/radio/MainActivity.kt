@@ -18,6 +18,7 @@ internal class MainActivity : Activity(), ServiceConnection {
     private var screen = 0L
     private var panel: BloodPlayer? = null
     private var target: Endpoint? = null
+    private val diagnostics = if (BuildConfig.DEBUG) DiagnosticsDialog(this) else null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,6 +69,7 @@ internal class MainActivity : Activity(), ServiceConnection {
     override fun onStart() { super.onStart(); refresh.run() }
     override fun onStop() { main.removeCallbacks(refresh); super.onStop() }
     override fun onDestroy() {
+        diagnostics?.dismiss()
         step(13)
         screen = 0L
         if (::radio.isInitialized) radio.changed = null
@@ -104,7 +106,9 @@ internal class MainActivity : Activity(), ServiceConnection {
         panel = null
         root.removeAllViews()
         if (player) page = Player().also { root.addView(it.drawer); it.update() }
-        else panel = BloodPlayer(this, command = ::command).also { root.addView(it.view) }
+        else panel = BloodPlayer(this, command = ::command).also {
+            root.addView(diagnostics?.withEntry(it.view) ?: it.view)
+        }
     }
     private fun present(model: ByteArray) { panel?.present(model, invalidate = true) }
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
