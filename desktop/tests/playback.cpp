@@ -79,6 +79,11 @@ void player(bool bus) {
         args >> cmd;
         std::getline(args >> std::ws, value);
         if (cmd == "demo") event(radio, 20);
+        if (cmd == "origin") {
+            int n = bl_test_origin(bytes(value), value.size(), buffer.data(), buffer.size());
+            std::cout << text(buffer.data(), n) << std::endl;
+            continue;
+        }
         if (cmd == "connect") event(radio, 1, 0, 0, value);
         if (cmd == "login" || cmd == "remember") {
             auto pos = value.find(' ');

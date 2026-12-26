@@ -279,11 +279,19 @@ class Backend(Fixture):
 
     def test_origins(self):
         self.start()
-        for url in ["http://station.invalid", "https://station.invalid:0", "https://@station.invalid",
+        for url in ["station.invalid/path", "station.invalid?query", "user@station.invalid",
+                    "station.invalid:0", "ftp://station.invalid", "http://station.invalid", "https://station.invalid:0", "https://@station.invalid",
                     "https://user@station.invalid", "https://station.invalid/path",
                     "https://station.invalid/?query", "https://station.invalid/#fragment"]:
             v = self.view("connect " + url)
             self.assertTrue(v["notice"] and not v["busy"] and not v["challenge"])
+
+    def test_bare_host_defaults_to_https(self):
+        self.start()
+        for address, expected in [("Radio.Example/", "https://radio.example"),
+                                  ("radio.example:8443", "https://radio.example:8443"),
+                                  ("https://radio.example", "https://radio.example")]:
+            self.assertEqual(self.ask("origin " + address), expected)
 
     def test_only_basic_prompts(self):
         self.start()

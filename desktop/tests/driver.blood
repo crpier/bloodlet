@@ -103,3 +103,10 @@ pub fn test_manage(owner: u64, action: u32, origin: [u8]) {
         perform(mut a, action, 0, 0, origin)
     }
 }
+
+@export("bl_test_origin")
+pub fn test_origin(input: [u8], mut out: [u8]) -> i32 {
+    provide { Environment, Wire, std.mem.Arena } {
+        write_projection(canonical_origin(input), mut out)
+    }
+}

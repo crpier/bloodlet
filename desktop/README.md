@@ -3,7 +3,8 @@
 # Bloodlet for Linux
 
 Open **Bloodlet** from the app launcher. Enter your Bloodlet server address
-(for example, `https://radio.example.org`), then choose **Connect**. Public
+(for example, `radio.example.org`), then choose **Connect**. Bloodlet uses
+HTTPS when you omit the scheme. Public
 stations open immediately. If the server requires a login, check the address
 on the sign-in screen and enter your listener credentials. **Show password**
 toggles password visibility. **Back** lets you

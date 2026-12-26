@@ -29,6 +29,7 @@ priv extern service Environment {
 
 priv fn canonical_origin(bytes: [u8]) -> str needs { Environment, Wire, std.mem.Arena } {
     let value = (std.text.from_utf8_slice(bytes) ?? "").trim()
+    if !value.contains("://") { value = "https://$value" }
     if value.ends_with("/") { value = value[0..value.len() - 1].clone() }
     let start = value.find("://") ?? return ""
     if value.ends_with(":") { return "" }
