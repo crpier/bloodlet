@@ -297,7 +297,13 @@ async function init() {
   const grid=directory();
   const unmuted=restoreVolume();
   let player,loading,pending;
+  // Native audio can already be audible while the deck is still downloading.
+  // Leave the selected link in place as a stop control until handoff.
+  const tuning=element("small","Tuning in… Cancel");
+  tuning.className="tuning";
+  tuning.setAttribute("aria-live","polite");
   function cancelPending() {
+    tuning.remove();
     pending?.context?.close();
     if (pending?.native) clearNative();
     pending=null;
@@ -308,13 +314,20 @@ async function init() {
     const id=location.pathname.split("/")[2];
     if (id && !player) {
       const request=pending=card?beginListening(card):{};
-      player=await (loading??=createPlayer(id,grid,unmuted));
+      if (card) card.append(tuning);
+      try {player=await (loading??=createPlayer(id,grid,unmuted));}
+      catch (error) {
+        if (pending!==request) return;
+        throw error;
+      }
       if (pending!==request) return;
     }
+    tuning.remove();
     grid.show(!id);
     $("browse").hidden=!id;
     player?.show(card?(pending??{}):null);
     pending=null;
+    if (card) window.scrollTo(0,0);
     if (focus) {
       const target=id?$("play"):document.querySelector("#directory h1");
       if (!id) target.tabIndex=-1;
@@ -334,11 +347,20 @@ async function init() {
     const link=event.target.closest(".brand, #browse, #stations a, #return-player, #listening");
     if (!link || link.origin!==location.origin) return;
     event.preventDefault();
-    if (link.pathname!==location.pathname) {
-      history.pushState(null,"",link.pathname);
-      navigate(link.matches("#stations a")?link:null);
+    if (link===tuning.parentElement || (tuning.isConnected && link.pathname==="/")) {
+      cancelPending();
+      history.back();
+      return;
     }
-    window.scrollTo(0,0);
+    const card=link.matches("#stations a")?link:null;
+    if (link.pathname!==location.pathname) {
+      // Switching before the deck opens is one visit, not a stack of
+      // unfinished player pages. Cancel always leads back to the directory.
+      if (tuning.isConnected && card) history.replaceState(null,"",link.pathname);
+      else history.pushState(null,"",link.pathname);
+      navigate(card);
+    }
+    if (!card) window.scrollTo(0,0);
   });
   window.addEventListener("popstate",()=>navigate());
   await render();

@@ -31,6 +31,9 @@ a { text-decoration:none; }
   --bar:linear-gradient(var(--accent),var(--accent));
   background:var(--bar) left center/3px 50%,var(--bar) center/3px 100%,var(--bar) right center/3px 70%;
   background-repeat:no-repeat; }
+#stations a:has(.tuning) { border-color:var(--accent); }
+#stations a:has(.tuning)>small:not(.tuning) { display:none; }
+#stations a>small.tuning { color:var(--accent); font-weight:700; }
 #stations b,#stations a>span,#stations a>small { grid-column:2; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 #stations b { font-size:clamp(18px,1.8vw,23px); font-weight:760; line-height:1.25; letter-spacing:-.035em; align-self:end; }
 #stations a>span { font-size:15px; color:#e4e3e7; margin:9px 0 3px; }

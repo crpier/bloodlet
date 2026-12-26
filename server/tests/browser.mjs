@@ -175,3 +175,43 @@ test("cached listener and separate admin login, credential edits, revocation and
   assert.equal(await probe("operator",updated,"/api/admin/users"),200);
   assert.deepEqual(errors,[]);
 });
+
+test("a slow first tune stays in view and can be cancelled before the player loads",async t=>{
+  const server=await fixture("",{secrets:{}});
+  t.after(()=>server.close());
+  await server.reload({stations:Array.from({length:7},(_,i)=>({
+    id:"fm"+i,name:"Radio "+i,epoch_ms:1767225600000,files:[server.files[i%3]],access:"public"
+  }))});
+  const browser=await chromium.launch({executablePath:process.env.CHROMIUM||"/usr/bin/chromium",
+    chromiumSandbox:true,ignoreDefaultArgs:["--enable-unsafe-swiftshader"],args:["--use-angle=vulkan","--mute-audio"]});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:320,height:560}});
+  page.setDefaultTimeout(7500);
+  const errors=[];
+  page.on("pageerror",error=>errors.push(error.message));
+  const gate=Promise.withResolvers();
+  await page.route("**/directory.wasm",async route=>{await gate.promise;await route.continue();});
+  try {
+    await page.goto(server.origin,{waitUntil:"domcontentloaded"});
+    const cards=page.locator("#stations a"),last=cards.last();
+    await last.click();
+    await page.waitForFunction(()=>document.querySelector("audio").currentTime>.1);
+    const box=await last.boundingBox();
+    assert.ok(box.y>=0 && box.y+box.height<=560,"keep the pending station visible");
+    assert.match(await last.innerText(),/Cancel/);
+    await cards.nth(5).click();
+    assert.doesNotMatch(await last.innerText(),/Cancel/);
+    await page.getByRole("link",{name:/Radio 5.*Cancel/}).press("Enter");
+    await page.waitForURL(server.origin+"/");
+    assert.equal(await page.getAttribute("audio","src"),null);
+    assert.doesNotMatch(await page.innerText("#stations"),/Cancel/);
+    await last.click();
+  } finally {gate.resolve();}
+  await page.waitForSelector("#play.active");
+  assert.equal(await page.textContent("#station-name"),"Radio 6");
+  assert.equal(await page.evaluate(()=>scrollY),0);
+  await page.goBack();
+  await page.waitForSelector(".compact #play.active");
+  assert.doesNotMatch(await page.innerText("#stations"),/Cancel/);
+  assert.deepEqual(errors,[]);
+});
