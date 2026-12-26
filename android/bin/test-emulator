@@ -161,11 +161,9 @@ def test_diagnostics():
     tap("Record diagnostics")
     assert find("Mark a playback issue").get("enabled") == "true"
     tap("Export diagnostics")
-    deadline = time.monotonic() + 10
-    while "ChooserActivity" not in shell("dumpsys", "activity", "activities"):
-        if time.monotonic() >= deadline:
-            raise AssertionError("Missing Android sharesheet")
-        time.sleep(.2)
+    # Wait for the ZIP preview, not just a pending chooser activity. An
+    # early Back goes to the diagnostics dialog underneath on cold launches.
+    find("bloodlet.zip")
     shell("input", "keyevent", "BACK")  # Never send the report to another app.
     find("Playback diagnostics")
     confirm("Done")
