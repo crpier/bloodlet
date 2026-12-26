@@ -30,26 +30,27 @@ priv struct Snapshot {
     priv volume: u32 = 0
     priv notice: str = ""
     priv server: str = ""
+    priv servers: Vec<ServerRow> = []
+    priv managing: bool = false
+    priv configuring: bool = false
     priv challenge: str = ""
     priv busy: bool = false
     priv startup: u32 = 2
-    priv optional: bool = false
-    priv signedIn: bool = false
     priv temporary: bool = false
     priv demo: bool = false
     priv data: Schedule = Schedule {}
 }
 
 priv enum Input {
-    Help, Hide, Quit,
+    Help, Hide, Quit, Confirm(str), Target(u32, str),
     Select(u32), Transport(u32), Volume(f32), Account(u32),
     Server(ui.FieldChange), User(ui.FieldChange), Password(ui.FieldChange), Reveal(bool), Remember(bool)
 }
-@derive(Copy)
-priv struct Command { priv code: u32, priv value: u32 = 0 }
+priv struct Command { priv code: u32, priv value: u32 = 0, priv origin: str = "" }
 priv struct Model {
     priv state: Snapshot
     priv grace: u64 = 0
+    priv removing: str = ""
     priv help: bool = false
     priv queue: Vec<Command> = []
     priv account: Account = Account {}
@@ -75,6 +76,11 @@ priv fn on(mut m: Model, move action: Input, move commands: ui.Cmds<Input>) -> u
         .Select(i) => m.queue.push(Command { code: 5, value: i })
         .Volume(f) => m.queue.push(Command { code: 14, value: f.to_u32() })
         .Transport(code) => m.queue.push(Command { code })
+        .Confirm(origin) => m.removing = move origin
+        .Target(code, origin) => {
+            m.removing = ""
+            m.queue.push(Command { code: 20, value: code, origin: move origin })
+        }
         .Account(code) => m.queue.push(Command { code: 20, value: code })
     }
     commands
@@ -144,7 +150,7 @@ priv fn draw(m: Model, mut v: ui.View<Input>) {
     let side = v.style(ui.Style { bg: .Some(ink(colors.side)) })
     let selected = v.style(ui.Style { bg: .Some(ink(colors.active)), radius: colors.radius,
         color: .Some(ink(a.foreground)), hover_bg: .Some(ink(colors.highlight)), pad: ui.Insets.xy(14.0, 9.0) })
-    let form = s.shown == 0 || !s.challenge.is_empty()
+    let form = s.managing || s.configuring || s.shown == 0 || !s.challenge.is_empty()
     v.key(.Char { ch: 113 }, ui.Mods { cmd: true }, .Quit)
     v.key(.Char { ch: 119 }, ui.Mods { cmd: true }, .Hide)
     if s.startup != 2 {
@@ -175,18 +181,18 @@ priv fn draw(m: Model, mut v: ui.View<Input>) {
                     station_buttons(mut v, s.stations, s.shown, s.playing, |handle| Input.Select(handle), colors)
                 }
             }
-            if !s.busy && s.challenge.is_empty() {
+            if !s.busy && !s.managing && !s.configuring && s.challenge.is_empty() {
                 if !form { v.button_styled("help", a.tr("Keyboard shortcuts"), selected, .Help) }
-                if s.optional && !s.signedIn { v.button_styled("signin", a.tr("Sign in"), selected, .Account(3)) }
-                if s.shown != 0 && !s.demo {
-                    v.button_styled("leave", a.tr(if s.signedIn { "Sign out" } else { "Disconnect" }), selected, .Account(5))
-                }
+                if s.demo { v.button_styled("leave", a.tr("Disconnect"), selected, .Account(5)) }
+                else { v.button_styled("servers", a.tr("Servers"), selected, .Account(21)) }
             }
         }
-        v.scroll("player", ui.Box { h: .Fill, pad: ui.Insets.all(32.0), gap: 18.0 }) { mut v =>
+        let page = if !s.managing { "player" } else if m.removing.is_empty() { "manager" } else { "removal" }
+        v.scroll(page, ui.Box { h: .Fill, pad: ui.Insets.all(32.0), gap: 18.0 }) { mut v =>
             if !s.notice.is_empty() { caption(mut v, a.tr(s.notice), 15.0, a.red()) }
-            if form { login(mut v, s, m.account) }
-            else if !form && m.help {
+            if s.managing { manager(mut v, s, m.removing, selected) }
+            else if form { login(mut v, s, m.account) }
+            else if m.help {
                 caption(mut v, a.tr("Keyboard shortcuts"), 24.0, a.foreground)
                 for (keys, title) in [("Space", "Tune in or out"), ("↑  ↓", "Preview stations"),
                     ("←  →", "Adjust volume"), ("Ctrl+W", "Minimize"), ("? · F1", "Keyboard shortcuts"), ("Q · Ctrl+Q", "Quit")] {
@@ -197,7 +203,7 @@ priv fn draw(m: Model, mut v: ui.View<Input>) {
                 }
                 v.button_styled("back", a.tr("Back"), selected, .Help)
             }
-            else if !form && s.shown.to_u64() <= s.stations.len() { deck(mut v, m) }
+            else if s.shown.to_u64() <= s.stations.len() { deck(mut v, m) }
         }
     }
 }
@@ -220,7 +226,7 @@ priv fn run_panel(path: str) -> i32 needs { Desktop, Visual, ui.WindowHost } {
         for action in model.queue {
             if action.code == 22 { return 1 }
             if action.code == 21 { hide = true }
-            else if action.code == 20 { submit(mut model.account, action.value) }
+            else if action.code == 20 { submit(mut model.account, action.value, action.origin) }
             else { let _ = Desktop.update(action.code, action.value, mut bytes) }
         }
         model.queue.clear()
@@ -236,13 +242,17 @@ priv fn run_panel(path: str) -> i32 needs { Desktop, Visual, ui.WindowHost } {
         if n < 0 || n.to_u64() > bytes.len() { return -2 }
         if n > 0 {
             let light = model.state.appearance.light
+            let configuring = model.state.configuring
             model.state = try { std.json.decode_bytes<Snapshot>(bytes[0..n.to_u64()])? } catch {
                 std.json.Bad { .. } => return -3,
             }
             model.state.appearance.radius = model.state.rounding
             if light != model.state.appearance.light { let _ = window.set_theme(model.state.appearance.scheme()) }
-            if model.state.shown == 0 || !model.state.challenge.is_empty() { model.help = false }
-            if first { model.account.server.set(model.state.server) }
+            if !model.state.managing { model.removing = "" }
+            if model.state.managing || model.state.configuring || model.state.shown == 0 || !model.state.challenge.is_empty() {
+                model.help = false
+            }
+            if first || (!configuring && model.state.configuring) { model.account.server.set(model.state.server) }
             if model.state.challenge.is_empty() {
                 forget(mut model.account)
                 model.account.user = ui.TextField {}

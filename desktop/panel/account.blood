@@ -55,10 +55,10 @@ priv fn forget(mut a: Account) {
     a.reveal = false
 }
 
-priv fn submit(mut a: Account, code: u32) needs { Desktop } {
+priv fn submit(mut a: Account, code: u32, origin: str) needs { Desktop } {
     if code == 1 { Desktop.account(code, a.server.value, "", 0) }
     else if code == 2 { Desktop.account(code, a.user.value, a.password.value, if a.remember { 1 } else { 0 }) }
-    else { Desktop.account(code, "", "", 0) }
+    else { Desktop.account(code, origin, "", 0) }
     forget(mut a)
 }
 
@@ -110,11 +110,95 @@ priv fn login(mut v: ui.View<Input>, s: Snapshot, a: Account) {
         if !s.busy {
             v.row("actions", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 v.button_styled("submit", theme.tr(if challenge { "Sign in" } else { "Connect" }), button, .Account(code))
-                if challenge {
+                if challenge || s.configuring {
                     v.button_styled("cancel", theme.tr("Back"), secondary, .Account(4))
                     v.key(.Escape, ui.Mods {}, .Account(4))
                 }
             }
         }
     }
+}
+
+@derive(std.Json)
+priv struct ServerRow {
+    priv origin: str
+    priv count: u32
+    priv online: bool
+    priv signed: bool
+}
+
+priv fn manager(mut v: ui.View<Input>, s: Snapshot, removing: str, button: ui.StyleId) {
+    let a = s.appearance
+    if !removing.is_empty() {
+        caption(mut v, a.tr("Remove server?"), 26.0, a.foreground)
+        caption(mut v, removing, 17.0, a.red())
+        if !s.busy {
+            v.row("confirm", ui.Box { gap: 10.0 }) { mut v =>
+                v.button_styled("cancel", a.tr("Cancel"), button, .Confirm(""))
+                v.button_styled("remove", a.tr("Remove"), button, .Target(24, removing.clone()))
+            }
+            v.key(.Escape, ui.Mods {}, .Confirm(""))
+        }
+        return
+    }
+    caption(mut v, a.tr("Servers"), 26.0, a.foreground)
+    if !s.busy {
+        v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
+            v.button_styled("add", a.tr("Add server"), button, .Account(22))
+            v.button_styled("back", a.tr("Back"), button, .Account(26))
+        }
+        v.key(.Escape, ui.Mods {}, .Account(26))
+    }
+    let card = v.style(ui.Style { bg: .Some(ink(a.shade(5))), radius: 14.0 })
+    for server in s.servers {
+        v.col(server.origin, ui.Box { style: card, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v =>
+            caption(mut v, server.origin, 17.0, a.foreground)
+            let status = a.tr(if server.online { "Online" } else { "Offline" })
+            caption(mut v, "$status  ·  ${a.tr("Stations")}: ${server.count}", 14.0,
+                if server.online { a.shade(75) } else { a.red() })
+            if !s.busy {
+                v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                    let label = a.tr(if server.signed { "Edit login" } else { "Sign in" })
+                    v.button_styled("login", label, button, .Target(23, server.origin.clone()))
+                    if !server.online {
+                        v.button_styled("retry", a.tr("Retry"), button, .Target(25, server.origin.clone()))
+                    }
+                    v.button_styled("remove", a.tr("Remove"), button, .Confirm(server.origin.clone()))
+                }
+            }
+        }
+    }
+}
+
+test "server management targets origins and confirms removal without navigating stations" {
+    let m = Model { state: Snapshot { stations: ["First"], shown: 1 } }
+    let scene = ui.Scene.new<Input>(740.0, 530.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let radio = ui.key("radio")
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Activate { id: radio.child("sidebar").child("servers") }, draw, on)
+    assert m.queue.len() == 1 && m.queue[0].value == 21
+    let origin = "https://second.example.org"
+    m.state.servers = [ServerRow { origin: "https://first.example.org", online: true, count: 1, signed: true },
+        ServerRow { origin: origin.clone(), online: false, count: 0, signed: false }]
+    m.state.managing = true
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    let actions = radio.child("manager").child(origin).child("actions")
+    scene.input_with(mut m, .Key { key: .Down }, draw, on)
+    scene.input_with(mut m, .Activate { id: actions.child("retry") }, draw, on)
+    assert m.queue.len() == 2 && m.queue[1].value == 25 && m.queue[1].origin == origin
+    scene.input_with(mut m, .Activate { id: actions.child("remove") }, draw, on)
+    assert m.removing == origin && m.queue.len() == 2
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    let remove = radio.child("removal").child("confirm").child("remove")
+    scene.input_with(mut m, .Activate { id: remove }, draw, on)
+    assert m.queue.len() == 3 && m.queue[2].value == 24 && m.queue[2].origin == origin
+    m.state.managing = false
+    m.state.configuring = true
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Key { key: .Escape }, draw, on)
+    assert m.queue.len() == 4 && m.queue[3].value == 4
 }
