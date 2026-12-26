@@ -34,6 +34,11 @@ Pausing releases the connection. Play rejoins
 at the live position, including when you have been browsing another station.
 **Up next** and **Recently played** each show up to three tracks with album
 art and local start times. A colored vinyl sleeve stands in for missing art.
+For Japanese labels, install **Noto Sans CJK JP** or **Noto Sans JP**.
+The visible player keeps up to 12 recent station previews and 96 compressed
+covers (16 MiB of artwork history) in memory. A preview is reused only while
+the song is current, for at most five minutes, as the live feed reconnects.
+Hiding the window clears the history.
 
 | Key | Action |
 |---|---|

@@ -435,6 +435,41 @@ class Backend(Fixture):
                     self.assertFalse(self.view("restore")["playing"])
                 self.stop(self.p)
 
+    def test_return_to_station_reuses_schedule_and_covers(self):
+        self.start()
+        self.view('connect ' + self.origin)
+        feed = self.public([{'id': 'one'}, {'id': 'two'}])
+        path = '/api/stations/one/art/'
+        event = dict(station='one', tick=48000, start=0, end=48000 * 121,
+                     track=dict(title='星空', artwork=path + 'a'),
+                     upcoming=[dict(start=48000 * 121, track=dict(title='Next', artwork=path + 'b'))])
+        feed.sendall(b'data: ' + json.dumps(event).encode() + b'\n\n')
+        self.images(2)
+        self.view('transport 4 2')
+        other, _, _ = self.accept('/api/stations/two/events')
+        self.events(other)
+        self.schedule(other, 'two', ['c'])
+        self.images(1)
+        # The very first frame must be usable before the new feed replies.
+        v = self.view('transport 4 1')
+        self.assertEqual(v['data']['track']['title'], '星空')
+        for key in 'ab':
+            self.assertEqual(self.ask('cover ' + path + key), '1')
+        fresh, _, _ = self.accept('/api/stations/one/events')
+        self.events(fresh)
+        event.update(tick=96000)
+        fresh.sendall(b'data: ' + json.dumps(event).encode() + b'\n\n')
+        self.wait(lambda v: v['data'].get('tick') == 96000)
+        self.assertFalse(select.select([self.server], [], [], .15)[0])
+        # Never present the previous song after its broadcast interval ends.
+        event.update(tick=120000, end=120001)
+        fresh.sendall(b'data: ' + json.dumps(event).encode() + b'\n\n')
+        self.wait(lambda v: v['data'].get('tick') == 120000)
+        self.view('transport 4 2')
+        self.assertEqual(self.view('transport 4 1')['data'], {})
+        self.view('account 5')
+        self.assertEqual(self.ask('cover ' + path + 'a'), '0')
+
     def test_retire_disconnected_feed(self):
         self.start()
         self.view("connect " + self.origin)

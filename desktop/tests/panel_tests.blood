@@ -76,3 +76,11 @@ test "Basic login edits Unicode without exposing the password in the masked fiel
     forget(mut m.account)
     assert m.account.password.value.is_empty() && m.account.hidden.value.is_empty()
 }
+
+test "Japanese labels use a registered face without replacing Latin or Arabic UI fonts" {
+    for label in ["星空", "Song カバー", "ひらがな", "ｶﾅ"] {
+        assert label_face(label, ui.FACE_USER) == ui.FACE_USER
+        assert label_face(label, ui.FACE_MEDIUM) == ui.FACE_MEDIUM
+    }
+    for label in ["City lights", "موسيقى"] { assert label_face(label, ui.FACE_USER) == ui.FACE_MEDIUM }
+}

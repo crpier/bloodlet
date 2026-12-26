@@ -118,6 +118,7 @@ priv fn rebuild_library(mut d: Desktop, mut e: DesktopEffects) {
     d.first = 0
     d.second = 0
     d.tracks.clear()
+    d.previews.clear()
     d.covers = CoverCache { wanted: [], ready: [], pending: [] }
     e.reset = 1
     e.save = 1

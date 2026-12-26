@@ -8,6 +8,7 @@ priv fn transport(playing: bool) -> str {
 // the same controls directly, with an independent audible-station marker.
 @derive(Copy)
 priv struct StationColors {
+    priv cjk: u8 = ui.FACE_MEDIUM
     priv text: u32 = 0xf6f5f8
     priv side: u32 = 0x1e1d23
     priv hover: u32 = 0x302d36
@@ -15,6 +16,18 @@ priv struct StationColors {
     priv highlight: u32 = 0x48424b
     priv dot: u32 = 0xff695d
     priv radius: f32 = 10.0
+}
+
+// Only opt in where the host has registered a Japanese-capable face.
+priv fn label_face(text: str, cjk: u8) -> u8 {
+    if cjk != ui.FACE_MEDIUM {
+        for c in text.chars() {
+            if (c >= 0x3000 && c <= 0x30ff) || (c >= 0x3400 && c <= 0x9fff) ||
+                (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff01 && c <= 0xffef) ||
+                (c >= 0x20000 && c <= 0x323af) { return cjk }
+        }
+    }
+    ui.FACE_MEDIUM
 }
 
 priv fn station_buttons<Msg>(mut v: ui.View<Msg>, names: Vec<str>, shown: u32, playing: u32, select: |u32| -> Msg,
@@ -27,14 +40,20 @@ priv fn station_buttons<Msg>(mut v: ui.View<Msg>, names: Vec<str>, shown: u32, p
         hover_bg: .Some(ui.Color.from_rgb(colors.hover, 1.0)),
     }
     let other = v.style(style)
-    let selected = v.style(ui.Style {
+    let active = ui.Style {
         bg: .Some(ui.Color.from_rgb(colors.active, 1.0)),
         hover_bg: .Some(ui.Color.from_rgb(colors.highlight, 1.0)), ..style
-    })
+    }
+    let selected = v.style(active)
     let dot = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(colors.dot, 1.0)), radius: 4.0 })
     for i in 0..names.len() {
         let handle = i.to_u32() + 1
         let row = if shown == handle { selected } else { other }
+        let face = label_face(names[i], colors.cjk)
+        if face != ui.FACE_MEDIUM {
+            let base = if shown == handle { active } else { style }
+            row = v.style(ui.Style { font: ui.Font.sized(15.0, face), ..base })
+        }
         v.row("row-$i", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
             if playing == handle {
                 v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })

@@ -20,6 +20,7 @@ priv struct Runtime {
     priv secret: u64 = 0
     priv feeds: Map<u32, u64> = Map.new()
     priv pending: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv cache: ArtworkHistory = ArtworkHistory {}
     priv images: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
     priv timers: Map<u32, u32> = Map.new()
     priv stream: LiveStream = LiveStream {}
@@ -171,6 +172,7 @@ priv fn clear_account(mut a: Runtime) needs { Wire, Dispatch } {
     a.pending.for_each { _, token => cancel_job(token) }
     a.pending = std.BTreeMap.new()
     a.images = std.BTreeMap.new()
+    a.cache = ArtworkHistory {}
 }
 
 priv fn disarm_feed(mut timers: Map<u32, u32>, id: u32) needs { Dispatch } {
@@ -227,7 +229,11 @@ priv fn apply_jobs(mut a: Runtime, e: DesktopEffects, art: CoverChanges, value: 
         a.desktop.busy = true
         arm(mut a, ERASE_TIMER, 20000)
     }
-    if !e.refresh.is_empty() { queue_refresh(mut a, e.refresh) }
+    if !e.refresh.is_empty() {
+        // A user retry supersedes any still-pending startup request.
+        cancel_refresh(mut a, e.refresh)
+        queue_refresh(mut a, e.refresh)
+    }
     pump_refresh(mut a)
     if e.save == 2 { Linux.warn(c"Could not save listener preferences") }
     if e.directory != 0 {
@@ -265,7 +271,12 @@ priv fn apply_jobs(mut a: Runtime, e: DesktopEffects, art: CoverChanges, value: 
     for path in art.cancel {
         if a.pending.remove(path) is .Some(token) { cancel_job(token) }
     }
-    for path in art.remove { let _ = a.images.remove(path) }
+    for path in art.remove {
+        if a.images.remove(path) is .Some(bytes) {
+            if a.desktop.artwork { remember_image(mut a.cache, path, move bytes) }
+        }
+    }
+    if !a.desktop.artwork { a.cache = ArtworkHistory {} }
     for path in art.fetch {
         let .Some(endpoint) = a.endpoints.get_cloned(owner_of(a.desktop, a.desktop.player.shown)) else { continue }
         let token = request(mut a, COVER_JOB, 0, endpoint, path)
@@ -315,6 +326,18 @@ priv fn perform(mut a: Runtime, kind: u32, value: u32 = 0, status: i32 = 0, data
 
 priv fn finish_transition(mut a: Runtime, mut e: DesktopEffects, value: u32, password: str)
     needs { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg } {
+    // Promote before computing the request budget so hits never consume
+    // a download slot or publish an intermediate placeholder frame.
+    if e.reset == 0 && a.desktop.artwork {
+        if a.desktop.tracks.get_view(a.desktop.player.shown) is .Some(row) {
+            for path in row.covers {
+                if take_image(mut a.cache, path) is .Some(bytes) {
+                    a.images.insert(path.clone(), bytes)
+                    a.desktop.covers.ready.push(path.clone())
+                }
+            }
+        }
+    }
     let art = reconcile_artwork(mut a.desktop)
     publish_state(a.desktop, mut e)
     if e.save != 0 {

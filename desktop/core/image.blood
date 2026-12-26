@@ -82,3 +82,42 @@ pub fn decode_cover(src: [u8], mut rgba: [u8]) -> u32 needs { Images } {
 test "png image has the native simplified API size" {
     assert std.mem.size_of<PngImage>() == 104
 }
+
+// Keep compressed covers only. The panel still releases unused GPU textures.
+// Keys are the same origin-scoped paths as the active schedule. A directory
+// change or hiding the window clears the entire history.
+priv struct ArtworkHistory {
+    priv data: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    priv order: Vec<str> = []
+    priv size: u64 = 0
+}
+
+priv fn take_image(mut cache: ArtworkHistory, key: str) -> Option<Vec<u8>> {
+    let .Some(bytes) = cache.data.remove(key) else { return .None }
+    cache.order = cache.order.filter { path => path != key }
+    cache.size -= bytes.len()
+    .Some(bytes)
+}
+
+priv fn remember_image(mut cache: ArtworkHistory, key: str, move bytes: Vec<u8>) {
+    let limit = 16u64 * 1024 * 1024
+    if bytes.is_empty() || bytes.len() > limit { return }
+    let _ = take_image(mut cache, key)
+    while cache.order.len() >= 96 || cache.size + bytes.len() > limit {
+        let oldest = cache.order[0].clone()
+        let _ = take_image(mut cache, oldest)
+    }
+    cache.size += bytes.len()
+    cache.order.push(key.clone())
+    cache.data.insert(key.clone(), bytes)
+}
+
+test "compressed artwork history evicts the least recently used cover and counts replacements once" {
+    let cache = ArtworkHistory {}
+    for i in 0..96 { remember_image(mut cache, "$i", [1u8]) }
+    remember_image(mut cache, "0", [2u8, 3])
+    remember_image(mut cache, "96", [1u8])
+    assert cache.size == 97 && cache.order.len() == 96
+    assert take_image(mut cache, "1").is_none()
+    assert (take_image(mut cache, "0") ?? []) == [2u8, 3] && cache.size == 95
+}

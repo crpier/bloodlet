@@ -88,12 +88,12 @@ pub fn Appearance.shade(a: Appearance, percent: u32) -> u32 {
 priv struct Cover { priv key: str, priv image: ui.ImageId }
 
 priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
-priv fn caption(mut v: ui.View<Input>, text: str, size: f32, rgb: u32) {
-    let style = ui.Style.plain().with_color(ink(rgb)).with_font(ui.Font.sized(size, ui.FACE_MEDIUM))
+priv fn caption(mut v: ui.View<Input>, text: str, size: f32, rgb: u32, cjk: u8 = ui.FACE_MEDIUM) {
+    let style = ui.Style.plain().with_color(ink(rgb)).with_font(ui.Font.sized(size, label_face(text, cjk)))
     v.label_styled(text, v.style(style))
 }
 
-priv fn list(mut v: ui.View<Input>, key: str, title: str, slots: Vec<Slot>, covers: Vec<Cover>, a: Appearance) {
+priv fn list(mut v: ui.View<Input>, key: str, title: str, slots: Vec<Slot>, covers: Vec<Cover>, a: Appearance, cjk: u8 = ui.FACE_MEDIUM) {
     v.col(key, ui.Box { gap: 12.0 }) { mut v =>
         caption(mut v, a.tr(title), 14.0, a.red())
         for i in 0..std.num.min(3u64, slots.len()) {
@@ -101,8 +101,8 @@ priv fn list(mut v: ui.View<Input>, key: str, title: str, slots: Vec<Slot>, cove
             v.row("play-$i", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 sleeve(mut v, covers, record, 42.0)
                 v.col("text", ui.Box { gap: 3.0 }) { mut v =>
-                    caption(mut v, record.title, 15.0, a.foreground)
-                    caption(mut v, record.artist, 13.0, a.shade(75))
+                    caption(mut v, record.title, 15.0, a.foreground, cjk)
+                    caption(mut v, record.artist, 13.0, a.shade(75), cjk)
                 }
                 caption(mut v, slots[i].time, 12.0, a.shade(75))
             }

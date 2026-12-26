@@ -16,6 +16,8 @@ priv struct Desktop {
     priv player: Listener = Listener { stations: 0 }
     priv rows: Vec<Listing> = []
     priv names: str = "[]"
+    priv previews: Vec<u32> = []
+    priv now: u64 = 0
     priv tracks: Map<u32, DesktopTrack> = Map.new()
     priv first: u32 = 0
     priv second: u32 = 0
@@ -38,6 +40,7 @@ priv struct DesktopTrack {
     priv title: str
     priv artist: str
     priv record: str
+    priv expires: u64 = 0
     priv tick: u64 = 0
     priv offset: i64
     priv covers: Vec<str> = []
@@ -129,6 +132,7 @@ priv fn reset_directory(mut d: Desktop, mut e: DesktopEffects) {
     d.rows.clear()
     d.names = "[]"
     d.tracks.clear()
+    d.previews.clear()
     d.covers = CoverCache { wanted: [], ready: [], pending: [] }
     d.signed = false
     d.optional = false
@@ -262,6 +266,11 @@ priv fn secret_reply(mut d: Desktop, mut e: DesktopEffects, op: u32, ok: bool) {
     if !ok { d.notice = tr("Keyring unavailable. Sign in without saving your password.") }
 }
 
+priv fn fresh_preview(d: Desktop, id: u32) -> bool {
+    let .Some(row) = d.tracks.get_view(id) else { return false }
+    row.expires > d.now
+}
+
 priv fn reconcile_feeds(mut d: Desktop, mut e: DesktopEffects) {
     let plan = [0u32; 4]
     let visible = d.player
@@ -271,7 +280,16 @@ priv fn reconcile_feeds(mut d: Desktop, mut e: DesktopEffects) {
     e.drop2 = plan[1]
     for id in [e.drop1, e.drop2] {
         if id == 0 { continue }
-        let _ = d.tracks.remove(id)
+        // Keep only clocked, still-current previews. The socket always
+        // retires; returning schedules a fresh subscription immediately.
+        if fresh_preview(d, id) && !d.asleep {
+            d.previews.push(id)
+            if d.previews.len() > 12 {
+                let oldest = d.previews[0]
+                let _ = d.tracks.remove(oldest)
+                d.previews = d.previews.filter { key => key != oldest }
+            }
+        } else { let _ = d.tracks.remove(id) }
         if d.first == id { d.first = 0 }
         if d.second == id { d.second = 0 }
     }
@@ -279,6 +297,10 @@ priv fn reconcile_feeds(mut d: Desktop, mut e: DesktopEffects) {
     e.add2 = plan[3]
     for id in [e.add1, e.add2] {
         if id == 0 { continue }
+        if d.previews.contains(id) {
+            d.previews = d.previews.filter { key => key != id }
+            if !fresh_preview(d, id) { let _ = d.tracks.remove(id) }
+        }
         if d.first == 0 { d.first = id } else { d.second = id }
     }
 }
@@ -402,9 +424,10 @@ priv fn schedule_event(mut d: Desktop, id: u32, data: [u8], now: u64) -> bool {
             if !path.is_empty() { s.recent[i].track.artwork = "$origin$path" }
         }
     }
+    let expires = if s.tick == 0 { 0u64 } else { now + std.num.min(s.end - s.tick, 48000u64 * 300) }
     let record = std.json.encode(s)
     d.tracks.insert(id, DesktopTrack { record, title: s.track.title, artist: s.track.artist,
-        covers: s.covers, tick: s.tick, offset: s.tick.to_i64() - now.to_i64() })
+        covers: s.covers, expires, tick: s.tick, offset: s.tick.to_i64() - now.to_i64() })
     if targets & 1 != 0 { d.covers.failed.clear() }
     true
 }
@@ -450,6 +473,7 @@ priv fn reconcile_artwork(mut d: Desktop) -> CoverChanges {
 // completions can request another job, but never execute I/O in this call.
 priv fn transition(mut d: Desktop, mut e: DesktopEffects, kind: u32, value: u32, status: i32,
               data: [u8], number: f64, extra: u64, now: u64) {
+    d.now = now
     match kind {
         21 | 22 | 23 | 24 | 25 | 26 => manage_server(mut d, mut e, kind, std.text.from_utf8_slice(data) ?? ""),
         1 | 2 | 3 | 4 | 5 => account_event(mut d, mut e, kind, value, status != 0, std.text.from_utf8_slice(data) ?? ""),
@@ -473,6 +497,10 @@ priv fn transition(mut d: Desktop, mut e: DesktopEffects, kind: u32, value: u32,
         },
         13 => {
             d.artwork = value != 0
+            if !d.artwork {
+                for id in d.previews { let _ = d.tracks.remove(id) }
+                d.previews.clear()
+            }
             return
         },
         14 => {
