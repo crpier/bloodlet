@@ -94,7 +94,7 @@ priv struct Workers {
     priv pending: [u32; 4] = [0u32; 4]
 }
 
-priv const CAPACITY: [u32; 4] = [8, 2, 6, 4]
+priv const CAPACITY: [u32; 4] = [8, 4, 6, 4]
 
 priv fn lane(event: u32) -> u64 {
     match event {
@@ -282,8 +282,11 @@ pub fn job_run(handle: u64, sink: u64, channel: u64, producer: u64) {
                 provide { LocalChannel } { LocalChannel.clear(mut data) }
             },
             _ => {
+                let path = if event == COVER_JOB && w.path.starts_with("${w.endpoint.origin}/api/") {
+                    w.path[w.endpoint.origin.len()..w.path.len()].clone()
+                } else { w.path.clone() }
                 let n = provide { Channel, std.sys.Clock.Live } {
-                    owned_resource(token, w.endpoint.origin, w.path, w.endpoint.auth, mut reply.data)
+                    owned_resource(token, w.endpoint.origin, path, w.endpoint.auth, mut reply.data)
                 }
                 reply.code = if n > 0 { 200 } else { n }
                 reply.path = w.path

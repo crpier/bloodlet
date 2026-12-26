@@ -1,8 +1,10 @@
 namespace bloodlet
 
-// QSettings' INI string subset for the six listener keys. Decode once on
+// QSettings' INI string subset for listener settings. Decode once on
 // startup; keep secrets in the keyring and write a fresh allowlist on save.
 priv struct Preferences {
+    priv servers: Vec<SavedServer> = []
+    priv last_origin: str = ""
     priv server: str = ""
     priv username: str = ""
     priv last: str = ""
@@ -65,6 +67,8 @@ priv fn preferences(source: str) -> Preferences {
         if pos == 0 { continue }
         let value = ini_value(row[pos + 1..row.len()])
         match row[0..pos].trim() {
+            "servers" => p.servers = std.json.decode<Vec<SavedServer>>(value) ?? [],
+            "lastOrigin" => p.last_origin = value.clone(),
             "server" => p.server = value.clone(),
             "username" => p.username = value.clone(),
             "lastStation" => p.last = value.clone(),
@@ -79,6 +83,8 @@ priv fn preferences(source: str) -> Preferences {
 
 priv fn settings_text(p: Preferences) -> str {
     let source = "[General]\nvolume=${p.volume}\nunmuted=${p.unmuted}\nremember=${p.remember}\n"
+    if !p.servers.is_empty() { source.push("servers=${ini_string(std.json.encode(p.servers))}\n") }
+    if !p.last_origin.is_empty() { source.push("lastOrigin=${ini_string(p.last_origin)}\n") }
     if !p.server.is_empty() { source.push("server=${ini_string(p.server)}\n") }
     if !p.username.is_empty() { source.push("username=${ini_string(p.username)}\n") }
     if !p.last.is_empty() { source.push("lastStation=${ini_string(p.last)}\n") }

@@ -85,6 +85,11 @@ void player(bool bus) {
             event(radio, 2, cmd == "remember", 0, value.substr(0, pos), value.substr(pos + 1));
         }
         if (cmd == "account") event(radio, std::stoi(value));
+        if (cmd == "manage") {
+            const auto split = value.find(' ');
+            const auto origin = split == Text::npos ? Text{} : value.substr(split + 1);
+            bl_test_manage(radio, std::stoi(value), bytes(origin), origin.size());
+        }
         if (cmd == "restore") event(radio, 0);
         if (cmd == "sleep") event(radio, 12, !std::stoi(value));
         if (cmd == "online") event(radio, 12, 2);

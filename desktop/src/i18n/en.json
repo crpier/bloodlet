@@ -1,4 +1,7 @@
 {
+  "Server already added.": "Server already added.",
+  "Server unavailable. Retry in Servers.": "Server unavailable. Retry in Servers.",
+  "Could not reconnect. Check the server or sign in again.": "Could not reconnect. Check the server or sign in again.",
   "Access denied. Check your account.": "Access denied. Check your account.",
   "Add server": "Add server",
   "Adjust volume": "Adjust volume",

@@ -122,7 +122,7 @@ pub fn panel_input(fd: i32, mask: u32, owner: u64) -> i32 {
             1 => send_snapshot(mut a),
             2 => send_cover(mut a, packet[16..end]),
             3 if req.value <= 2147483647 => perform(mut a, 10, req.action, req.value.to_i32()),
-            4 if req.action >= 1 && req.action <= 5 => {
+            4 if (req.action >= 1 && req.action <= 5) || (req.action >= 21 && req.action <= 26) => {
                 let password = std.text.from_utf8_slice(packet[end..end + req.password.to_u64()]) ?? ""
                 perform(mut a, req.action, req.value, 0, packet[16..end], password)
                 LocalChannel.clear(mut packet)
@@ -176,6 +176,8 @@ pub fn runtime_close(owner: u64) {
         }
         stop_stream(mut a)
         clear_account(mut a)
+        for token in a.restores.keys_view() { cancel_job(token) }
+        cancel_job(a.erasing)
         cancel_job(a.directory)
         cancel_job(a.secret)
         for id in a.timers.keys_view() { let _ = Dispatch.remove(a.timers.get(id) ?? 0) }

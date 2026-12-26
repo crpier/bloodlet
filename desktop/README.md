@@ -7,15 +7,20 @@ Open **Bloodlet** from the app launcher. Enter your Bloodlet server address
 stations open immediately. If the server requires a login, check the address
 on the sign-in screen and enter your listener credentials. **Show password**
 toggles password visibility. **Back** lets you
-change the server. On a server with both public and restricted stations,
-choose **Sign in** in the sidebar to see the stations your account can access.
-Click a station to start listening.
+change the server. Click a station to start listening.
+
+Choose **Servers → Add server** to connect another server. The sidebar lists
+all stations in server addition order, preserving each directory’s order.
+Matching names include the server address. Use **Servers** to sign in on a
+public server, edit a login, retry an unavailable server or remove one.
+An unavailable directory retains its last station names marked offline.
+A saved single-server login carries over automatically.
 
 With a saved login, opening the app automatically rejoins the last station
 that played, at its current live position and your last nonzero volume.
 If the station is missing or this is your first launch with a saved login,
 Bloodlet plays the first available station. Previewing a station leaves
-your saved choice alone. Sign out to stop automatic playback on launch.
+your saved choice alone. Remove a server to forget its saved login.
 During automatic sign-in, Bloodlet opens directly on the populated player
 or shows **Connecting…** after one second. If station details or artwork
 stall, the controls become available after one more second once signed in.
@@ -117,10 +122,10 @@ and Arabic are included.
    to login1 sleep events and GIO network reachability changes. For technical
    BRP failures it can use continuous MP3, which lacks BRP's precise timing.
    An access denial, listener limit or administrative disconnect stops playback.
-6. `~/.config/bloodlet/listener.ini` holds the server, username, remember
-   flag, last station ID and volume preferences. **Remember in system keyring** stores the
-   password through [libsecret](core/keyring.blood) and Secret Service. Sign out requests
-   removal of the remembered password and clears the station choice.
+6. `~/.config/bloodlet/listener.ini` holds ordered servers, usernames, remember
+   flags, cached station listings, last server and station ID, and volume preferences. **Remember in system keyring** stores the
+   password through [libsecret](core/keyring.blood) and Secret Service. Removing a server requests
+   deletion of its remembered password and clears its station choice.
    Track titles and artists are visible to local MPRIS clients.
 
 ## Blood networking

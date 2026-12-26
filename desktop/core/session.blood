@@ -3,6 +3,13 @@ namespace bloodlet
 // This box belongs to the main context for the entire lifetime of the
 // listener. The window can go away; network and audio workers never borrow it.
 priv struct Desktop {
+    priv origins: Vec<str> = []
+    priv online: Vec<str> = []
+    priv members: Vec<str> = []
+    priv managing: bool = false
+    priv configuring: bool = false
+    priv pending_origin: str = ""
+    priv resume: str = ""
     priv prefs: Preferences
     priv path: str = ""
     priv temporary: bool
@@ -39,6 +46,9 @@ priv struct DesktopTrack {
 // One transition per GLib dispatch. Jobs are cancelled before replacements
 // are installed. A negative delay leaves the current retry timer alone.
 priv struct DesktopEffects {
+    priv erase: SavedServer = SavedServer { origin: "" }
+    priv removed: str = ""
+    priv refresh: str = ""
     pub playback: u32 = 0
     pub restoring: u32 = 0
     pub startup: u32 = 2
@@ -153,11 +163,16 @@ priv fn account_event(mut d: Desktop, mut e: DesktopEffects, kind: u32, value: u
     if d.busy { return }
     match kind {
         1 => {
-            if !d.rows.is_empty() || !d.challenge.is_empty() { return }
+            if (!d.rows.is_empty() && !d.configuring) || !d.challenge.is_empty() { return }
             if field.is_empty() {
                 d.notice = tr("Enter an HTTPS server address without a path.")
                 return
             }
+            if !ok && d.configuring && server_index(d.prefs, field) < d.prefs.servers.len() {
+                d.notice = tr("Server already added.")
+                return
+            }
+            d.pending_origin = field.clone()
             d.restoring = ok
             d.optional = false
             request_directory(mut d, mut e, field, "", ok, false)
@@ -179,16 +194,27 @@ priv fn account_event(mut d: Desktop, mut e: DesktopEffects, kind: u32, value: u
             prompt(mut d, mut e, origin, saved)
         },
         4 => {
+            if d.configuring {
+                manage_server(mut d, mut e, 21, "")
+                return
+            }
             d.challenge = ""
             d.notice = ""
         },
         5 => {
+            if d.prefs.servers.len() > 1 { return }
             let plan = sign_out(0, bit(d.fixture), bit(d.signed), bit(d.storing), bit(d.prefs.remember))
             if plan & 1 != 0 {
                 d.prefs.remember = false
                 d.prefs.last = ""
                 e.save = 1
             }
+            e.removed = d.prefs.server.clone()
+            d.prefs.servers.clear()
+            d.prefs.last_origin = ""
+            d.origins.clear()
+            d.online.clear()
+            d.members.clear()
             reset_directory(mut d, mut e)
             d.busy = plan & 6 != 0
             d.erase_after_store = plan & 4 != 0
@@ -226,6 +252,8 @@ priv fn secret_reply(mut d: Desktop, mut e: DesktopEffects, op: u32, ok: bool) {
         },
         5 | 6 => {
             d.prefs.remember = action == 5
+            let i = server_index(d.prefs, d.prefs.server)
+            if i < d.prefs.servers.len() { d.prefs.servers[i].remember = action == 5 }
             e.save = 1
         },
         7 => d.busy = false,
@@ -236,7 +264,9 @@ priv fn secret_reply(mut d: Desktop, mut e: DesktopEffects, op: u32, ok: bool) {
 
 priv fn reconcile_feeds(mut d: Desktop, mut e: DesktopEffects) {
     let plan = [0u32; 4]
-    subscriptions(d.player, bit(d.asleep || d.fixture), d.first, d.second, mut plan)
+    let visible = d.player
+    if !available_row(d, visible.shown) { visible.shown = 0 }
+    subscriptions(visible, bit(d.asleep || d.fixture), d.first, d.second, mut plan)
     e.drop1 = plan[0]
     e.drop2 = plan[1]
     for id in [e.drop1, e.drop2] {
@@ -273,7 +303,21 @@ priv fn navigate(mut d: Desktop, mut e: DesktopEffects, action: u32, value: u32)
         return
     }
     if d.rows.is_empty() { return }
-    let effects = drive(mut d.player, action, value)
+    let proposed = d.player
+    let effects = drive(mut proposed, action, value)
+    if action == 16 || action == 17 {
+        // A media key must not get stuck at the edge of an offline group.
+        for _ in 0..d.rows.len() {
+            if proposed.playing == 0 || available_row(d, proposed.playing) { break }
+            effects = drive(mut proposed, action, value)
+        }
+        if proposed.playing == d.player.playing { return }
+    }
+    if proposed.playing != 0 && !available_row(d, proposed.playing) {
+        d.notice = tr("Server unavailable. Retry in Servers.")
+        return
+    }
+    d.player = proposed
     if effects & 2 != 0 { d.notice = "" }
     desktop_drive(mut d, mut e, effects)
 }
@@ -288,28 +332,37 @@ priv fn directory_reply(mut d: Desktop, mut e: DesktopEffects, data: [u8], statu
         if !d.busy { d.restoring = false }
         return
     }
-    reset_directory(mut d, mut e)
     e.accept = 1
     let p = directory.plan
     d.signed = !login.username.is_empty()
-    d.prefs.server = login.server.clone()
+    d.optional = false
+    d.challenge = ""
+    d.pending_origin = ""
+    d.configuring = false
+    d.managing = directory.stations.is_empty()
     d.notice = login_notice(response.status)
-    if p.forget { d.prefs.last = "" }
+    let i = server_index(d.prefs, login.server)
+    if i < d.prefs.servers.len() {
+        if owner_of(d, d.player.playing) == login.server {
+            let _ = player_event(mut d.player, 1, 0)
+            e.stop = 1
+        }
+        let old = d.prefs.servers[i]
+        if old.remember && (old.username != login.username || !p.store) { e.erase = old.clone() }
+    }
+    if d.prefs.last_origin.is_empty() { d.prefs.last_origin = d.prefs.server.clone() }
+    d.prefs.server = login.server.clone()
     if p.reset { d.prefs.remember = false }
     if p.identity { d.prefs.username = login.username.clone() }
-    e.save = 1
     if p.store {
         d.storing = true
         e.key = 2
     }
     e.probe = bit(p.probe)
+    if d.restoring { d.resume = login.server.clone() }
     d.restoring = false
-    let names: Vec<str> = []
-    for row in directory.stations { names.push(row.name.clone()) }
-    d.names = std.json.encode(names)
-    d.rows = directory.stations
-    let _ = player_event(mut d.player, 6, d.rows.len().to_u32())
-    navigate(mut d, mut e, p.selection, p.initial)
+    accept_server(mut d, mut e, SavedServer { origin: login.server, username: d.prefs.username.clone(),
+        remember: d.prefs.remember, rows: directory.stations }, d.signed)
 }
 
 priv fn playback_failure(mut d: Desktop, mut e: DesktopEffects, serial: u32, reason: u32, offline: bool, jitter: f64) {
@@ -334,6 +387,21 @@ priv fn schedule_event(mut d: Desktop, id: u32, data: [u8], now: u64) -> bool {
     if targets == 0 || data.len() > 262144 || !document(data) { return false }
     let last = match d.tracks.get_view(id) { .Some(row) => row.tick, .None => 0u64 }
     let .Some(s) = read_schedule(data, d.rows[id.to_u64() - 1].id, last) ?? .None else { return false }
+    // Give the panel and cache distinct texture keys even when servers
+    // publish identical station IDs and relative artwork paths.
+    if d.prefs.servers.len() > 1 {
+        let origin = owner_of(d, id)
+        for path in mut s.covers { path = "$origin$path" }
+        if !s.track.artwork.is_empty() { s.track.artwork = "$origin${s.track.artwork}" }
+        for i in 0..s.upcoming.len() {
+            let path = s.upcoming[i].track.artwork.clone()
+            if !path.is_empty() { s.upcoming[i].track.artwork = "$origin$path" }
+        }
+        for i in 0..s.recent.len() {
+            let path = s.recent[i].track.artwork.clone()
+            if !path.is_empty() { s.recent[i].track.artwork = "$origin$path" }
+        }
+    }
     let record = std.json.encode(s)
     d.tracks.insert(id, DesktopTrack { record, title: s.track.title, artist: s.track.artist,
         covers: s.covers, tick: s.tick, offset: s.tick.to_i64() - now.to_i64() })
@@ -352,6 +420,15 @@ priv fn feed_closed(mut d: Desktop, mut e: DesktopEffects, id: u32, code: i32, t
     if timer { reconcile_feeds(mut d, mut e) }
     e.drop1 = id
     if action < 0 {
+        if code == 401 || code == 403 {
+            let origin = owner_of(d, id)
+            d.online = d.online.filter { x => x != origin }
+            d.members = d.members.filter { x => x != origin }
+            e.removed = origin
+            rebuild_library(mut d, mut e)
+            d.notice = login_notice(4)
+            return
+        }
         if (-action) & 2 != 0 {
             e.stop = 1
             let _ = player_event(mut d.player, 1, 0)
@@ -374,11 +451,15 @@ priv fn reconcile_artwork(mut d: Desktop) -> CoverChanges {
 priv fn transition(mut d: Desktop, mut e: DesktopEffects, kind: u32, value: u32, status: i32,
               data: [u8], number: f64, extra: u64, now: u64) {
     match kind {
+        21 | 22 | 23 | 24 | 25 | 26 => manage_server(mut d, mut e, kind, std.text.from_utf8_slice(data) ?? ""),
         1 | 2 | 3 | 4 | 5 => account_event(mut d, mut e, kind, value, status != 0, std.text.from_utf8_slice(data) ?? ""),
         6 => directory_reply(mut d, mut e, data, status),
         7 => secret_reply(mut d, mut e, value, status != 0),
         8 => if !d.busy && status == 200 { d.optional = optional_login(data) != 0 },
-        10 => if status >= 0 && value <= 17 { navigate(mut d, mut e, value, status.to_u32()) },
+        10 => if status >= 0 && value <= 17 {
+            if value < 12 || value > 15 { d.resume = "" }
+            navigate(mut d, mut e, value, status.to_u32())
+        },
         11 => {
             let level = desktop_volume(d.player, value, number)
             if level < 0 { return }
@@ -397,6 +478,7 @@ priv fn transition(mut d: Desktop, mut e: DesktopEffects, kind: u32, value: u32,
         14 => {
             let id = audio_ready(mut d.player, value)
             if id == 0 { return }
+            d.prefs.last_origin = owner_of(d, id)
             d.prefs.last = d.rows[id.to_u64() - 1].id.clone()
             e.save = 1
             d.notice = ""
@@ -410,6 +492,12 @@ priv fn transition(mut d: Desktop, mut e: DesktopEffects, kind: u32, value: u32,
             return
         },
         20 => {
+            e.removed = d.prefs.server.clone()
+            d.prefs.servers.clear()
+            d.prefs.last_origin = ""
+            d.origins.clear()
+            d.online.clear()
+            d.members.clear()
             reset_directory(mut d, mut e)
             demo(mut d, extra, now)
             navigate(mut d, mut e, 5, 1)

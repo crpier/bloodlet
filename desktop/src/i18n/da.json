@@ -1,4 +1,7 @@
 {
+  "Server already added.": "Serveren er allerede tilføjet.",
+  "Server unavailable. Retry in Servers.": "Serveren er utilgængelig. Prøv igen under Servere.",
+  "Could not reconnect. Check the server or sign in again.": "Kunne ikke genoprette forbindelsen. Tjek serveren, eller log ind igen.",
   "Access denied. Check your account.": "Adgang nægtet. Tjek din konto.",
   "Add server": "Tilføj server",
   "Adjust volume": "Justér lydstyrken",

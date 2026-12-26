@@ -1,4 +1,7 @@
 {
+  "Server already added.": "تمت إضافة الخادم مسبقًا.",
+  "Server unavailable. Retry in Servers.": "الخادم غير متاح. أعد المحاولة في الخوادم.",
+  "Could not reconnect. Check the server or sign in again.": "تعذّر إعادة الاتصال. تحقق من الخادم أو سجّل الدخول مجددًا.",
   "Access denied. Check your account.": "تعذّر الوصول. تحقق من حسابك.",
   "Add server": "إضافة خادم",
   "Adjust volume": "ضبط الصوت",

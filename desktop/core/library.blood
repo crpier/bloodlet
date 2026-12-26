@@ -1,0 +1,270 @@
+namespace bloodlet
+
+// A server record is safe to persist. Authentication headers and pending
+// requests live only in Runtime, never in the settings or panel projection.
+@derive(std.Json)
+priv struct SavedServer {
+    priv origin: str
+    priv username: str = ""
+    priv remember: bool = false
+    priv rows: Vec<Listing> = []
+}
+
+@derive(std.Json)
+priv struct ServerCard {
+    priv origin: str
+    priv count: u64
+    priv signed: bool
+    priv online: bool
+}
+
+priv fn server_cards(d: Desktop) -> str {
+    let cards: Vec<ServerCard> = []
+    for s in d.prefs.servers {
+        cards.push(ServerCard { origin: s.origin.clone(), count: s.rows.len(),
+            signed: d.members.contains(s.origin), online: d.online.contains(s.origin) })
+    }
+    std.json.encode(cards)
+}
+
+priv fn server_index(p: Preferences, origin: str) -> u64 {
+    for i in 0..p.servers.len() { if p.servers[i].origin == origin { return i } }
+    p.servers.len()
+}
+
+priv fn owner_of(d: Desktop, id: u32) -> str {
+    if id == 0 || id.to_u64() > d.origins.len() { return "" }
+    d.origins[id.to_u64() - 1].clone()
+}
+
+priv fn available_row(d: Desktop, id: u32) -> bool {
+    d.fixture || d.online.contains(owner_of(d, id))
+}
+
+priv fn station_key(d: Desktop, id: u32) -> str {
+    if id == 0 { return "" }
+    "${owner_of(d, id)}/${d.rows[id.to_u64() - 1].id}"
+}
+
+priv fn locate(d: Desktop, key: str) -> u32 {
+    for i in 0..d.rows.len() {
+        let id = i.to_u32() + 1
+        if station_key(d, id) == key { return id }
+    }
+    0
+}
+
+// Directory replies may arrive out of order. Resolve every live handle by
+// origin + station before replacing the flat list. Never restart another
+// server's audio because the row numbers changed.
+priv fn rebuild_library(mut d: Desktop, mut e: DesktopEffects) {
+    let playing = station_key(d, d.player.playing)
+    let shown = station_key(d, d.player.shown)
+    let previous = station_key(d, d.player.previous)
+    d.origins.clear()
+    d.rows.clear()
+    let names: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
+    let duplicates = std.BTreeSet.new<str>()
+    for server in d.prefs.servers {
+        for row in server.rows {
+            if !seen.insert(row.name.clone()) { let _ = duplicates.insert(row.name.clone()) }
+            d.rows.push(row.clone())
+            d.origins.push(server.origin.clone())
+        }
+    }
+    for i in 0..d.rows.len() {
+        let name = d.rows[i].name.clone()
+        let origin = d.origins[i]
+        if duplicates.contains(name) { name.push(" · $origin") }
+        if !d.online.contains(origin) { name.push(" · ${tr("Offline")}") }
+        names.push(name)
+    }
+    d.names = std.json.encode(names)
+    d.player.stations = d.rows.len().to_u32()
+    d.player.previous = locate(d, previous)
+    let id = locate(d, playing)
+    if d.player.playing != 0 && (id == 0 || !available_row(d, id)) {
+        let _ = player_event(mut d.player, 1, 0)
+        e.stop = 1
+    } else { d.player.playing = id }
+    let target = locate(d, shown)
+    let autoplay = false
+    if !d.resume.is_empty() && d.online.contains(d.resume) && d.player.playing == 0 {
+        target = locate(d, "${d.resume}/${d.prefs.last}")
+        if target == 0 {
+            for i in 0..d.origins.len() {
+                if d.origins[i] == d.resume {
+                    target = i.to_u32() + 1
+                    break
+                }
+            }
+        }
+        d.resume = ""
+        autoplay = target != 0
+    }
+    if target == 0 || !available_row(d, target) { target = d.player.playing }
+    if target == 0 {
+        for i in 0..d.origins.len() {
+            if d.online.contains(d.origins[i]) {
+                target = i.to_u32() + 1
+                break
+            }
+        }
+    }
+    if target == 0 && !d.rows.is_empty() { target = 1 }
+    d.player.shown = target
+    listener_route(mut d.player, target, 0)
+    d.first = 0
+    d.second = 0
+    d.tracks.clear()
+    d.covers = CoverCache { wanted: [], ready: [], pending: [] }
+    e.reset = 1
+    e.save = 1
+    if autoplay { navigate(mut d, mut e, 8, target) }
+    else { reconcile_feeds(mut d, mut e) }
+}
+
+priv fn accept_server(mut d: Desktop, mut e: DesktopEffects, server: SavedServer, signed: bool) {
+    let i = server_index(d.prefs, server.origin)
+    if !d.online.contains(server.origin) { d.online.push(server.origin.clone()) }
+    d.members = d.members.filter { origin => origin != server.origin }
+    if signed { d.members.push(server.origin.clone()) }
+    if i == d.prefs.servers.len() { d.prefs.servers.push(server.clone()) }
+    else { d.prefs.servers[i] = server.clone() }
+    rebuild_library(mut d, mut e)
+}
+
+priv fn manage_server(mut d: Desktop, mut e: DesktopEffects, action: u32, origin: str) {
+    if d.busy || d.storing { return }
+    let i = server_index(d.prefs, origin)
+    if action >= 23 && action <= 25 && i == d.prefs.servers.len() { return }
+    d.challenge = ""
+    d.notice = ""
+    d.pending_origin = ""
+    d.configuring = action == 22 || action == 23
+    d.managing = action == 21 || action == 24 || action == 25
+    match action {
+        23 => {
+            d.challenge = origin.clone()
+            d.pending_origin = origin.clone()
+        },
+        24 => {
+            let removed = d.prefs.servers[i].clone()
+            d.online = d.online.filter { x => x != origin }
+            d.members = d.members.filter { x => x != origin }
+            d.prefs.servers = d.prefs.servers.filter { x => x.origin != origin }
+            if d.prefs.last_origin == origin {
+                d.prefs.last_origin = ""
+                d.prefs.last = ""
+            }
+            if d.resume == origin { d.resume = "" }
+            d.prefs.server = ""
+            d.prefs.username = ""
+            d.prefs.remember = false
+            if removed.remember { e.erase = removed.clone() }
+            e.removed = origin.clone()
+            d.managing = !d.prefs.servers.is_empty()
+            rebuild_library(mut d, mut e)
+        },
+        25 => e.refresh = origin.clone(),
+        _ => {},
+    }
+}
+
+// Restore several directories concurrently without sharing a candidate,
+// password or challenge with the interactive sign-in form. Probe as a
+// guest before touching the keyring, even for remembered credentials.
+priv struct RestoringServer {
+    priv endpoint: Endpoint
+    priv guest: Vec<Listing> = []
+    priv stage: u32 = 0
+    priv timeout: u32 = 0
+}
+
+priv fn restore_request(mut a: Runtime, pending: RestoringServer, stage: u32) needs { Dispatch, Wire } {
+    let entry = pending.clone()
+    entry.stage = stage
+    let origin = entry.endpoint.origin.clone()
+    let idx = server_index(a.desktop.prefs, origin)
+    if idx >= a.desktop.prefs.servers.len() { return }
+    let user = a.desktop.prefs.servers[idx].username.clone()
+    let token = match stage {
+        1 => request(mut a, SECRET_JOB, 0, entry.endpoint, user),
+        2 => request(mut a, IDENTITY_JOB, 0, entry.endpoint, "/api/me"),
+        _ => request(mut a, DIRECTORY_JOB, 0, entry.endpoint, "/api/stations"),
+    }
+    if stage == 1 {
+        entry.timeout = if a.timers.contains(LOOKUP_ONE) { LOOKUP_TWO } else { LOOKUP_ONE }
+        arm(mut a, entry.timeout, 20000)
+    } else { entry.timeout = 0 }
+    a.loading.insert(origin, token)
+    a.restores.insert(token, entry)
+}
+
+priv fn queue_refresh(mut a: Runtime, origin: str) needs { Dispatch, Wire } {
+    if !a.waiting.contains(origin) && !a.loading.contains(origin) { a.waiting.push(origin.clone()) }
+    pump_refresh(mut a)
+}
+
+priv fn pump_refresh(mut a: Runtime) needs { Dispatch, Wire } {
+    while a.restores.len() < 2 && !a.waiting.is_empty() {
+        let origin = a.waiting[0].clone()
+        a.waiting = a.waiting.filter { x => x != origin }
+        restore_request(mut a, RestoringServer { endpoint: Endpoint { origin } }, 0)
+    }
+}
+
+priv fn cancel_refresh(mut a: Runtime, origin: str) needs { Dispatch, Wire } {
+    a.waiting = a.waiting.filter { x => x != origin }
+    if a.loading.remove(origin) is .Some(token) {
+        if a.restores.remove(token) is .Some(entry) {
+            if entry.timeout != 0 { disarm(mut a, entry.timeout) }
+        }
+        cancel_job(token)
+    }
+}
+
+priv fn restore_complete(mut a: Runtime, move entry: RestoringServer, r: Reply, mut e: DesktopEffects)
+    needs { Dispatch, Wire } {
+    let origin = entry.endpoint.origin.clone()
+    if entry.timeout != 0 { disarm(mut a, entry.timeout) }
+    let _ = a.loading.remove(origin)
+    let idx = server_index(a.desktop.prefs, origin)
+    if idx >= a.desktop.prefs.servers.len() { return }
+    let server = a.desktop.prefs.servers[idx].clone()
+    let saved = server.remember && !server.username.is_empty()
+    let accepted = false
+    if entry.stage == 1 {
+        if r.code == 1 && !r.password.is_empty() {
+            entry.endpoint.auth = authorization(server.username, r.password)
+            if !entry.endpoint.auth.is_empty() { return restore_request(mut a, entry, 3) }
+        }
+    } else if entry.stage == 2 {
+        if saved && r.code == 200 && optional_login(r.data) != 0 { return restore_request(mut a, entry, 1) }
+        server.rows = entry.guest
+        accepted = true
+    } else {
+        let user = if entry.stage == 3 { server.username.clone() } else { "" }
+        let login = DesktopLogin { server: origin.clone(), previousServer: origin.clone(), username: user,
+            previousUser: server.username.clone(), lastStation: "", restoring: true, autoplay: false, remember: false }
+        let response = desktop_result(r.data, login, r.code)
+        if saved && entry.stage == 0 && response.status == 1 { return restore_request(mut a, entry, 1) }
+        if response.directory is .Some(directory) {
+            if entry.stage == 0 && server.remember {
+                entry.guest = directory.stations
+                return restore_request(mut a, entry, 2)
+            }
+            server.rows = directory.stations
+            accepted = true
+        }
+    }
+    if accepted {
+        a.endpoints.insert(origin.clone(), entry.endpoint)
+        accept_server(mut a.desktop, mut e, server, entry.stage == 3)
+    } else {
+        if a.desktop.resume == origin { a.desktop.resume = "" }
+        if a.desktop.managing { a.desktop.notice = tr("Could not reconnect. Check the server or sign in again.") }
+        if !a.desktop.online.contains(origin) { rebuild_library(mut a.desktop, mut e) }
+    }
+}

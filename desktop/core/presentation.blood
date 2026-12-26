@@ -59,12 +59,13 @@ priv fn window_projection(d: Desktop, opening: bool, radius: u32, appearance: st
         .None => "{}",
     }
     let stage = if opening { startup_stage(d) } else { 2u32 }
-    let base = std.json.encode(d.prefs.server)
+    let base = std.json.encode(if d.configuring { d.pending_origin.clone() } else { d.prefs.server.clone() })
     let login = std.json.encode(d.challenge)
     let message = std.json.encode(d.notice)
     let view = "{\"stations\":$stations,\"shown\":${s.shown},\"playing\":${s.playing},\"volume\":${s.volume},"
+    view.push("\"servers\":${server_cards(d)},\"managing\":${d.managing},\"configuring\":${d.configuring},")
     view.push("\"data\":$schedule,\"notice\":$message,\"server\":$base,\"challenge\":$login,")
-    view.push("\"busy\":${d.busy},\"startup\":${stage},\"optional\":${d.optional},")
+    view.push("\"busy\":${d.busy || d.storing || d.restoring},\"startup\":${stage},\"optional\":${d.optional},")
     view.push("\"signedIn\":${d.signed || d.fixture},\"temporary\":${d.temporary},\"demo\":${d.fixture},")
     view.push("\"appearance\":$appearance,\"rounding\":${radius}}")
     view

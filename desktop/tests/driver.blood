@@ -93,3 +93,13 @@ pub fn test_view(owner: u64, path: std.ffi.CStr, mut out: [u8]) -> i32 {
     let .Some(image) = a.images.get_view(path.to_str() ?? "") else { return 0 }
     provide { Images } { if decode_cover(image.view_of(), mut out) != 0 { 1 } else { -1 } }
 }
+
+@export("bl_test_manage")
+pub fn test_manage(owner: u64, action: u32, origin: [u8]) {
+    if action < 21 || action > 26 { return }
+    let a = std.hot.box_take<Runtime>(owner)
+    defer std.hot.box_put<Runtime>(owner, move a)
+    provide { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg } {
+        perform(mut a, action, 0, 0, origin)
+    }
+}
