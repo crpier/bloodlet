@@ -1,0 +1,290 @@
+namespace bloodlet
+
+// The native publisher and the Worker use the same validation before
+// storing a catalog and before switching the active revision, respectively.
+// Ignore display metadata here; the original catalog remains byte-for-byte
+// intact so it can still be restored by content address.
+@derive(std.Json)
+priv struct ImageObject { priv key: str, priv type: str }
+
+@derive(std.Json)
+priv struct Recording {
+    priv id: str
+    priv key: str
+    priv size: u64
+    priv indexKey: str
+    priv frames: u64
+    priv rate: u64
+    priv channels: u64
+    priv duration: u64
+    priv opus: str = ""
+    priv art: Option<ImageObject> = .None
+}
+
+@derive(std.Json)
+priv struct Catalog {
+    priv id: str
+    priv epoch: u64
+    priv rotation: str
+    priv seed: u64
+    priv brp: bool = false
+    priv tracks: Vec<Recording>
+    priv fallback: Option<Recording> = .None
+}
+
+@derive(std.Json)
+priv struct Retained {
+    priv i: u64
+    priv start: u64
+    priv end: u64
+    priv track: Recording
+}
+
+@derive(std.Json)
+priv struct SavedPlan {
+    priv epoch: u64
+    priv prior: Vec<Retained>
+    priv bad: Vec<str>
+    priv changed: u64
+    priv reason: str
+    priv revision: u64 = 1
+    priv storageDown: bool = false
+}
+
+@derive(std.Json)
+priv struct CatalogInput {
+    priv id: str
+    priv catalog: Catalog
+    priv plan: Option<SavedPlan> = .None
+    // Supplied by the coordinator. The native publisher checks its epoch
+    // when it validates the Blood configuration, before reading any files.
+    priv now: u64 = 9007199254740991
+}
+
+@derive(std.Json)
+priv struct ObjectCheck {
+    priv key: str
+    // Zero denotes an artwork object whose size isn't in the catalog.
+    priv size: u64
+}
+
+priv fn object_key(key: str, kind: str) -> bool {
+    if key.len() != kind.len() + 65 || !key.starts_with("$kind/") { return false }
+    for i in kind.len() + 1..key.len() {
+        let b = key.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+// Lookup by external object key; preserve first occurrence order for R2 checks.
+priv struct References {
+    priv sizes: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv checks: Vec<ObjectCheck> = []
+}
+
+priv fn reference(mut refs: References, key: str, kind: str, size: u64) fails { InvalidConfig } {
+    if !object_key(key, kind) { fail InvalidConfig { message: "Invalid $kind object key" } }
+    if refs.sizes.get_cloned(key) is .Some(prior) {
+        if prior != size { fail InvalidConfig { message: "Conflicting object sizes" } }
+        return
+    }
+    refs.sizes.insert(key.clone(), size)
+    refs.checks.push(ObjectCheck { key: key.clone(), size })
+}
+
+priv fn verify_recording(mut refs: References, t: Recording, brp: bool) fails { InvalidConfig } {
+    if t.id.is_empty() { fail InvalidConfig { message: "Missing recording ID" } }
+    if (t.rate != 32000 && t.rate != 44100 && t.rate != 48000) ||
+        (t.channels != 1 && t.channels != 2) || t.frames < 2 || t.frames > 4294967295 ||
+        t.size > 4294967295 || t.size < t.frames * 96 || t.size > t.frames * 1441 ||
+        t.duration != ticks(t.frames * 1152, t.rate) {
+        fail InvalidConfig { message: "Invalid MP3 dimensions" }
+    }
+    reference(mut refs, t.key, "mp3", t.size)?
+    reference(mut refs, t.indexKey, "index", (t.frames + 1) * 4)?
+    if t.art is .Some(image) {
+        if image.type != "image/jpeg" && image.type != "image/png" && image.type != "image/webp" {
+            fail InvalidConfig { message: "Invalid artwork format" }
+        }
+        reference(mut refs, image.key, "art", 0)?
+    }
+    if brp && t.opus.is_empty() { fail InvalidConfig { message: "Missing Opus companion" } }
+    if !t.opus.is_empty() {
+        reference(mut refs, t.opus, "opus", opus_size(t.duration))?
+    }
+}
+
+priv fn check_catalog(input: CatalogInput) -> Vec<ObjectCheck> fails { InvalidConfig } {
+    let c = input.catalog
+    if c.id != input.id || !slug(c.id, 63) || c.epoch > input.now || c.epoch > 9007199254740991 ||
+        c.seed > 9007199254740991 || (c.rotation != "sequential" && c.rotation != "shuffle" && c.rotation != "album") {
+        fail InvalidConfig { message: "Invalid station" }
+    }
+    if c.tracks.is_empty() && c.fallback.is_none() {
+        fail InvalidConfig { message: "Empty rotation without fallback" }
+    }
+    let refs = References {}
+    for t in c.tracks {
+        if t.rate != c.tracks[0].rate || t.channels != c.tracks[0].channels {
+            fail InvalidConfig { message: "Use one sample rate and channel layout per station" }
+        }
+        verify_recording(mut refs, t, c.brp)?
+    }
+    if c.fallback is .Some(t) {
+        if !c.tracks.is_empty() && (t.rate != c.tracks[0].rate || t.channels != c.tracks[0].channels) {
+            fail InvalidConfig { message: "Incompatible fallback format" }
+        }
+        verify_recording(mut refs, t, c.brp)?
+    }
+    if input.plan is .Some(plan) {
+        if plan.epoch > 9007199254740991 || plan.changed > 9007199254740991 ||
+            plan.revision == 0 || plan.revision > 9007199254740991 {
+            fail InvalidConfig { message: "Invalid station snapshot" }
+        }
+        let quarantined = std.BTreeSet.new<str>()
+        for key in plan.bad {
+            if !object_key(key, "mp3") || !quarantined.insert(key.clone()) {
+                fail InvalidConfig { message: "Invalid quarantine entry" }
+            }
+        }
+        // Prior plays are newest first. A cut can shorten a recording.
+        // A retained track from a previous revision may be MP3-only.
+        let cursor = plan.epoch
+        for p in plan.prior {
+            if p.i > 9007199254740991 || p.start >= p.end || p.end > cursor ||
+                p.end - p.start > p.track.duration || (cursor > input.now && p.end != cursor) {
+                fail InvalidConfig { message: "Invalid history" }
+            }
+            verify_recording(mut refs, p.track, false)?
+            cursor = p.start
+        }
+        // A pending edit may start in the future only when the retained
+        // occurrences still cover the entire interval from now to the cut.
+        if cursor > input.now { fail InvalidConfig { message: "Missing committed play" } }
+    }
+    refs.checks
+}
+
+priv fn catalog_checks(bytes: [u8]) -> Vec<ObjectCheck> fails { InvalidConfig } {
+    let input = try { std.json.decode_bytes<CatalogInput>(bytes)? } catch {
+        std.json.Bad { .. } => fail InvalidConfig { message: "Invalid station catalog or snapshot" },
+    }
+    check_catalog(input)?
+}
+
+// Compare the ordered fields of two already validated catalogs. Keep
+// unknown tags in the comparison. Only companion assets can change without
+// a new cut. Never rewrite the catalog used by a snapshot or its digest.
+priv fn rotation_fields(mut text: std.bytes.Bytes, item: std.json.Cursor) fails { std.json.Bad } {
+    let row = item
+    text.push_byte(123)
+    while true {
+        let .Some(field) = row.next_field()? else { break }
+        let key = field.key_str()?
+        if key == "brp" || key == "art" || key == "opus" || key == "waveform" { continue }
+        text.push_str(std.json.encode(key))
+        text.push_byte(58)
+        text.push_bytes(field.value.raw()?)
+        text.push_byte(44)
+    }
+    text.push_byte(125)
+}
+
+priv fn rotation_identity(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let row = item
+    let text = std.bytes.Bytes.new()
+    while true {
+        let .Some(field) = row.next_field()? else { break }
+        let key = field.key_str()?
+        if key == "brp" { continue }
+        text.push_str(std.json.encode(key))
+        text.push_byte(58)
+        if key == "tracks" {
+            let tracks = field.value
+            text.push_byte(91)
+            while true {
+                let .Some(track) = tracks.next_elem()? else { break }
+                rotation_fields(mut text, track)?
+            }
+            text.push_byte(93)
+        } else if key == "fallback" && field.value.raw()? != b"null" {
+            rotation_fields(mut text, field.value)?
+        } else {
+            text.push_bytes(field.value.raw()?)
+        }
+        text.push_byte(44)
+    }
+    text.to_str() ?? ""
+}
+
+@derive(std.Json)
+priv struct CatalogPlan {
+    priv objects: Vec<ObjectCheck>
+    priv mirrors: Vec<str> = []
+    priv same: bool = false
+}
+
+priv fn catalog_plan(bytes: [u8]) -> CatalogPlan fails { std.json.Bad, InvalidConfig } {
+    let input = std.json.decode_bytes<CatalogInput>(bytes)?
+    let plan = CatalogPlan { objects: check_catalog(input)? }
+    if input.catalog.fallback is .Some(t) { plan.mirrors = [t.key.clone(), t.indexKey.clone()] }
+    let root = std.json.Cursor.new(bytes)
+    if root.opt_field("previous")? is .Some(old) {
+        plan.same = rotation_identity(old)? == rotation_identity(root.field("catalog")?)?
+    } else {
+        plan.same = root.bool_or("unchanged", false)?
+    }
+    plan
+}
+
+@export("bl_catalog")
+pub fn catalog_json(bytes: [u8], mut out: [u8]) -> i32 {
+    let plan = try { catalog_plan(bytes)? } catch {
+        std.json.Bad { .. } => return write_projection("\"Invalid station catalog or snapshot\"", mut out),
+        InvalidConfig { message } => return write_projection(std.json.encode(message), mut out),
+    }
+    write_projection(std.json.encode(plan), mut out)
+}
+
+test "only companion changes preserve the active program, including fallback artwork" {
+    let old = r#"{"seed":4,"tracks":[{"id":"a","year":1990},{"id":"b"}],"fallback":{"id":"a"}}"#
+    let next = r#"{"seed":4,"tracks":[{"art":{},"id":"a","year":1990,"opus":"x"},{"id":"b","waveform":"w"}],"fallback":{"id":"a","art":{}},"brp":true}"#
+    let key = rotation_identity(std.json.Cursor.new(old))?
+    assert key == rotation_identity(std.json.Cursor.new(next))?
+    assert key != rotation_identity(std.json.Cursor.new(next.replace("1990", "1991")))?
+    assert key != rotation_identity(std.json.Cursor.new(next.replace("4", "5")))?
+}
+
+test "catalog checks deduplicate objects, include fallback and require aligned BRP pairs" {
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let t = Recording {
+        id: "one", key: "mp3/$hash", size: 768, frames: 2, indexKey: "index/$hash",
+        rate: 48000, channels: 2, duration: 2304, opus: "opus/$hash",
+    }
+    let c = Catalog { id: "one", rotation: "album", seed: 1, epoch: 10000, brp: true, tracks: [t.clone(), t.clone()] }
+    let input = CatalogInput { id: "one", catalog: c.clone() }
+    let checks = catalog_checks(std.json.encode(input))?
+    assert checks.len() == 3 && checks[1].size == 12 && checks[2].size == 1200
+    input.catalog.tracks[0].size = 767
+    assert try {
+        check_catalog(input)?
+        false
+    } catch { InvalidConfig { .. } => true }
+    t.opus = ""
+    input.catalog = c.clone()
+    input.catalog.fallback = .Some(t.clone())
+    assert try {
+        check_catalog(input)?
+        false
+    } catch { InvalidConfig { .. } => true }
+    input.catalog = c
+    let prior = Retained { i: 0, start: 9000, end: 10000, track: t }
+    input.plan = .Some(SavedPlan { epoch: 10000, prior: [prior.clone()], bad: [], changed: 1, reason: "" })
+    assert check_catalog(input)?.len() == 3
+    input.plan = .Some(SavedPlan { epoch: 10000, prior: [prior.clone(), prior], bad: [], changed: 1, reason: "" })
+    assert try {
+        check_catalog(input)?
+        false
+    } catch { InvalidConfig { .. } => true }
+}

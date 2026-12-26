@@ -5,27 +5,34 @@ namespace bloodlet
 // in seconds. All timeline arithmetic uses the shared 48 kHz timebase.
 @repr(C)
 pub struct Receiver {
-    offset: f64 = 0.0
-    at: f64 = 0.0
-    when: f64 = 0.0
-    from: f64 = 0.0
-    length: f64 = 0.0
-    rtts: [f64; 8] = [0.0f64; 8]
-    offsets: [f64; 8] = [0.0f64; 8]
-    probes: u64 = 0
-    revision: u64 = 0
-    until: u64 = 0
-    next: u64 = 0
-    anchor: f64 = 0.0
-    queued: f64 = 0.0
-    late: u32 = 0
-    warm: u32 = 0
-    requested: u32 = 0
-    decoded_start: u64 = 0
-    start: u64 = 0
-    end: u64 = 0
-    origin: u64 = 0
-    stop: u64 = 0
+    pub offset: f64 = 0.0
+    pub at: f64 = 0.0
+    pub when: f64 = 0.0
+    pub from: f64 = 0.0
+    pub length: f64 = 0.0
+    pub rtts: [f64; 8] = [0.0f64; 8]
+    pub offsets: [f64; 8] = [0.0f64; 8]
+    pub probes: u64 = 0
+    pub revision: u64 = 0
+    pub until: u64 = 0
+    pub next: u64 = 0
+    pub anchor: f64 = 0.0
+    pub queued: f64 = 0.0
+    pub late: u32 = 0
+    pub warm: u32 = 0
+    pub requested: u32 = 0
+    pub decoded_start: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub origin: u64 = 0
+    pub stop: u64 = 0
+    pub session: [u8; 128] = [0u8; 128]
+    pub session_len: u64 = 0
+    pub first: u64 = 0
+    // A probe may be sent at tick zero. Store its tick plus one.
+    pub outstanding: u64 = 0
+    pub reading: u32 = 0
+    pub block_samples: u32 = 0
 }
 
 @export("bl_receiver_size")
@@ -35,7 +42,9 @@ pub fn receiver_size() -> u32 { std.mem.size_of<Receiver>().to_u32() }
 pub fn receiver_init(mut r: Receiver) { r = Receiver {} }
 
 @export("bl_discard")
-pub fn discard_queue(mut r: Receiver) {
+pub fn discard_queue(mut r: Receiver) { clear_queue(mut r) }
+
+priv fn clear_queue(mut r: Receiver) {
     r.next = 0
     r.anchor = 0.0
     r.queued = 0.0
@@ -43,7 +52,13 @@ pub fn discard_queue(mut r: Receiver) {
 }
 
 @export("bl_sync")
-pub fn begin_sync(mut r: Receiver) { r.probes = 0 }
+pub fn begin_sync(mut r: Receiver) {
+    r.probes = 0
+    r.session_len = 0
+    r.outstanding = 0
+    r.reading = 0
+    r.block_samples = 0
+}
 
 // Select the most recent minimum round trip from the last eight samples.
 // The server clock is millisecond-resolution, so tolerate two ms of rounding.
@@ -51,6 +66,11 @@ pub fn begin_sync(mut r: Receiver) { r.probes = 0 }
 @export("bl_probe")
 pub fn probe(mut r: Receiver, sent: f64, arrived: f64, replied: f64, received: f64,
              revision: u64, until: u64) -> u32 {
+    update_clock(mut r, sent, arrived, replied, received, revision, until)
+}
+
+priv fn update_clock(mut r: Receiver, sent: f64, arrived: f64, replied: f64, received: f64,
+                revision: u64, until: u64) -> u32 {
     let elapsed = received - sent
     let rtt = elapsed - (replied - arrived)
     if elapsed < 0.0 || elapsed > 48000.0 || rtt < -96.0 || replied < arrived ||
@@ -65,7 +85,7 @@ pub fn probe(mut r: Receiver, sent: f64, arrived: f64, replied: f64, received: f
         if r.rtts[j] < r.rtts[best] { best = j }
     }
     r.offset = r.offsets[best]
-    if r.revision != revision { discard_queue(mut r) }
+    if r.revision != revision { clear_queue(mut r) }
     r.revision = revision
     r.until = until
     if r.probes < 3 { 250 } else { 10000 }
@@ -74,6 +94,10 @@ pub fn probe(mut r: Receiver, sent: f64, arrived: f64, replied: f64, received: f
 // Positive = request this many packets, zero = queue full, negative = expired.
 @export("bl_request")
 pub fn plan_request(mut r: Receiver, now: u64) -> i32 {
+    plan_packets(mut r, now)
+}
+
+priv fn plan_packets(mut r: Receiver, now: u64) -> i32 {
     if r.next > now && r.next - now > 96000 { return 0 }
     r.warm = if r.next == 0 || r.next < now { 1 } else { 0 }
     let at = if r.warm == 1 { now } else { r.next }
@@ -90,6 +114,10 @@ pub fn warm_request(r: Receiver) -> u32 { r.warm }
 // another protocol. 0 = transient, 1 = denied, 2 = fallback.
 @export("bl_failure")
 pub fn brp_failure(join: u32, status: u32) -> u32 {
+    classify_failure(join, status)
+}
+
+priv fn classify_failure(join: u32, status: u32) -> u32 {
     if status == 401 || status == 403 || status == 429 || status == 4003 { return 1 }
     if (join != 0 && status == 404) || (join == 0 && status == 502) { return 2 }
     0
@@ -101,16 +129,22 @@ pub fn brp_failure(join: u32, status: u32) -> u32 {
 @export("bl_cue")
 pub fn accept_cue(mut r: Receiver, revision: u64, start: u64, samples: u64,
                   skip: u64, first: u64, count: u64, bytes: u64, length: u64) -> u32 {
+    validate_cue(mut r, revision, start, samples, skip, first, count, bytes, length)
+}
+
+priv fn validate_cue(mut r: Receiver, revision: u64, start: u64, samples: u64,
+                skip: u64, first: u64, count: u64, bytes: u64, length: u64) -> u32 {
     let at = r.at.to_u64()
     if revision != r.revision || start > at || start < skip || skip >= 960 ||
         samples <= at - start || samples > 9007199254740991 ||
         bytes != 400 || count == 0 || count > r.requested.to_u64() || length != bytes * count ||
-        first != opus_first(at - start, skip, r.warm.to_u64()) ||
+        first != packet_index(at - start, skip, r.warm.to_u64()) ||
         first + count > (samples + skip + 959) / 960 { return 0 }
     // A GET may fail after headers arrive. Only a completed decode commits
     // the occurrence, so retrying its first block still resets the decoder.
     let reset = r.warm != 0 || r.decoded_start != start
     r.start = start
+    r.first = first
     r.end = start + samples
     r.origin = start - skip + first * 960
     r.stop = std.num.min(r.end, r.origin + count * 960)
@@ -121,6 +155,10 @@ pub fn accept_cue(mut r: Receiver, revision: u64, start: u64, samples: u64,
 // pre-roll, encoder padding, grant expiry and already scheduled output.
 @export("bl_schedule")
 pub fn schedule_block(mut r: Receiver, now: f64, device: f64, latency: f64) -> u32 {
+    place_block(mut r, now, device, latency)
+}
+
+priv fn place_block(mut r: Receiver, now: f64, device: f64, latency: f64) -> u32 {
     let estimate = now + std.f64.floor(latency * 48000.0 + 0.5)
     let measured = estimate - device * 48000.0
     if r.warm == 1 || r.anchor == 0.0 || std.f64.abs(r.anchor - measured) > 2400.0 {
@@ -150,6 +188,10 @@ pub fn schedule_block(mut r: Receiver, now: f64, device: f64, latency: f64) -> u
 // listener slot on first join; jitter retries for an interrupted BRP stream.
 @export("bl_retry")
 pub fn retry_delay(native: u32, started: u32, attempt: u32, random: f64) -> f64 {
+    retry_backoff(native, started, attempt, random)
+}
+
+priv fn retry_backoff(native: u32, started: u32, attempt: u32, random: f64) -> f64 {
     if native != 0 {
         if attempt >= 5 { return -1.0 }
         return std.num.min(4000u32, 300u32 << attempt).to_f64()
@@ -164,7 +206,7 @@ test "clock probes reject outliers and expire old samples on reconnect" {
     assert probe(mut r, 0.0, 1005.0, 1005.0, 10.0, 1, 200000) == 250
     assert probe(mut r, 0.0, 1010.0, 1010.0, 100.0, 1, 200000) == 250
     assert r.offset == 1000.0
-    for _i in 0u64..7u64 {
+    for _i in 0..7u64 {
         assert probe(mut r, 0.0, 1010.0, 1010.0, 100.0, 1, 200000) == 10000
     }
     assert r.offset == 960.0
@@ -206,7 +248,7 @@ test "a late block skips stale audio and the next request catches up live" {
 
 test "a truncated first block still resets the decoder when retried" {
     let r = Receiver { until: 500000, revision: 1, next: 200000, decoded_start: 100000 }
-    for _i in 0u64..2u64 {
+    for _i in 0..2u64 {
         assert plan_request(mut r, 190000) == 150 && r.warm == 0
         assert accept_cue(mut r, 1, 200000, 180000, 312, 0, 150, 400, 60000) == 2
     }

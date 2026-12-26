@@ -1,0 +1,120 @@
+namespace bloodlet
+
+// One zero-initialized direct buffer per drawer. Only the main thread
+// touches it. Android reads the four leading fields to apply the result.
+@derive(Copy)
+@repr(C)
+pub struct Swipe {
+    pub offset: f32 = 0.0
+    pub alpha: f32 = 0.0
+    pub target: f32 = 0.0
+    pub duration: u32 = 0
+    pub start: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub time: i64 = 0
+    pub expanded: u32 = 0
+    pub phase: u32 = 0
+}
+
+priv fn place_panel(mut s: Swipe, width: f64, offset: f64) {
+    let position = std.num.clamp(offset, 0.0, width)
+    s.offset = position.to_f32()
+    s.alpha = (position / width).to_f32()
+}
+
+priv fn animate_panel(mut s: Swipe, width: f64, open: u32) -> u32 {
+    s.phase = 0
+    s.expanded = open
+    // Intercept underlying controls even before the first animation frame.
+    if open != 0 && s.offset == 0.0 { place_panel(mut s, width, 1.0) }
+    let end = if open != 0 { width } else { 0.0 }
+    s.target = end.to_f32()
+    s.duration = (90.0 + 150.0 * std.f64.abs(end - s.offset.to_f64()) / width).to_u32()
+    2
+}
+
+// MotionEvent actions 0..6 plus explicit open, back and animator frame.
+// 0 pass to the child, 1 move and take ownership, 2 settle, 3 paint.
+@export("bl_swipe")
+pub fn swipe(mut s: Swipe, action: i32, width: i32, slop: i32, density: f32,
+             x: f32, y: f32, time: i64) -> u32 {
+    if width <= 0 || slop < 0 || density <= 0.0 || time < 0 { return 0 }
+    let size = width.to_f64()
+    let dx = x.to_f64() - s.x
+    match action {
+        0 => {
+            s.start = s.offset.to_f64()
+            s.x = x.to_f64()
+            s.y = y.to_f64()
+            s.time = time
+            s.phase = 1
+        },
+        5 if s.phase == 1 => s.phase = 0,
+        2 if s.phase != 0 => {
+            if s.phase == 1 {
+                let intent = drag(dx, y.to_f64() - s.y, slop.to_f64(), s.expanded)
+                if intent < 0 { s.phase = 0 }
+                if intent != 1 { return 0 }
+                s.phase = 2
+            }
+            place_panel(mut s, size, s.start + dx)
+            return 1
+        },
+        1 if s.phase != 0 => {
+            // Android may batch or skip the last MOVE while a surface is
+            // busy. Use the release position for both distance and speed.
+            if s.phase == 1 && drag(dx, y.to_f64() - s.y, slop.to_f64(), s.expanded) != 1 {
+                s.phase = 0
+                return 0
+            }
+            place_panel(mut s, size, s.start + dx)
+            let open = settle(dx, (time - s.time).to_f64(), slop.to_f64(), density.to_f64(),
+                              s.alpha.to_f64(), s.expanded)
+            return animate_panel(mut s, size, open)
+        },
+        3 if s.phase == 2 => {
+            let open = s.expanded
+            return animate_panel(mut s, size, open)
+        },
+        10 => return animate_panel(mut s, size, 1),
+        11 if s.offset > 0.0 || s.expanded != 0 => return animate_panel(mut s, size, 0),
+        12 => {
+            place_panel(mut s, size, x.to_f64())
+            return 3
+        },
+        _ => {},
+    }
+    0
+}
+
+test "slow drags settle from the release even when Android skips motion events" {
+    let s = Swipe {}
+    assert swipe(mut s, 0, 320, 8, 2.0, 20.0, 200.0, 0) == 0
+    assert swipe(mut s, 2, 320, 8, 2.0, 40.0, 200.0, 100) == 1
+    assert swipe(mut s, 1, 320, 8, 2.0, 245.0, 200.0, 800) == 2
+    assert s.target == 320.0 && s.offset == 225.0
+    assert swipe(mut s, 12, 320, 8, 2.0, 320.0, 0.0, 0) == 3
+    assert swipe(mut s, 0, 320, 8, 2.0, 255.0, 200.0, 900) == 0
+    assert swipe(mut s, 1, 320, 8, 2.0, 30.0, 200.0, 1700) == 2
+    assert s.target == 0.0 && s.offset == 95.0
+    assert swipe(mut s, 12, 320, 8, 2.0, 0.0, 0.0, 0) == 3
+    assert swipe(mut s, 0, 320, 8, 2.0, 20.0, 200.0, 1800) == 0
+    assert swipe(mut s, 1, 320, 8, 2.0, 23.0, 200.0, 1810) == 0
+    assert s.phase == 0 && s.offset == 0.0
+}
+
+test "a vertical gesture stays with the list; cancellation restores the pre-drag side" {
+    let s = Swipe {}
+    assert swipe(mut s, 0, 320, 8, 2.0, 0.0, 0.0, 0) == 0
+    assert swipe(mut s, 2, 320, 8, 2.0, 4.0, 32.0, 8) == 0
+    assert swipe(mut s, 2, 320, 8, 2.0, 240.0, 32.0, 20) == 0
+    assert swipe(mut s, 11, 320, 8, 2.0, 0.0, 0.0, 0) == 0
+    assert swipe(mut s, 0, 320, 8, 2.0, 4.0, 0.0, 32) == 0
+    assert swipe(mut s, 2, 320, 8, 2.0, 164.0, 0.0, 80) == 1
+    assert s.offset == 160.0 && s.alpha == 0.5
+    assert swipe(mut s, 3, 320, 8, 2.0, 164.0, 0.0, 96) == 2
+    assert s.target == 0.0 && s.duration == 165
+    assert swipe(mut s, 10, 320, 8, 2.0, 0.0, 0.0, 0) == 2
+    assert s.target == 320.0
+}

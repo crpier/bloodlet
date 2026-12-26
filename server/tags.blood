@@ -1,0 +1,100 @@
+namespace bloodlet
+
+// FFprobe decodes ID3 text. Interpret only the fields supported by Bloodlet.
+// Attached pictures are copied losslessly from the chosen stream.
+priv struct FileTags {
+    priv tags: TagInput
+    priv streams: Vec<u64> = []
+    priv album: str = ""
+    priv album_artist: str = ""
+    priv year: u64 = 0
+    priv genre: str = ""
+    priv number: u64 = 0
+    priv disc: u64 = 0
+}
+
+priv fn tag_number(value: str) -> u64 {
+    let text = value.trim()
+    let end = 0u64
+    while end < text.len() && text.byte(end) >= 48 && text.byte(end) <= 57 { end += 1 }
+    if end == 0 || end > 9 { return 0 }
+    std.num.parse_u64(text[0..end]) ?? 0
+}
+
+priv fn read_tags(input: [u8]) -> FileTags fails { std.json.Bad } {
+    let root = std.json.Cursor.new(input)
+    let result = FileTags { tags: TagInput {} }
+    let streams = root.field("streams")?
+    while true {
+        let .Some(stream) = streams.next_elem()? else { break }
+        let mime = match stream.str_or("codec_name", "")? {
+            "mjpeg" => "image/jpeg",
+            "png" => "image/png",
+            "webp" => "image/webp",
+            _ => continue,
+        }
+        result.streams.push(stream.field("index")?.as_u64()?)
+        result.tags.pictures.push(mime)
+    }
+    let .Some(fields) = root.field("format")?.opt_field("tags")? else { return result }
+    while true {
+        let .Some(field) = fields.next_field()? else { break }
+        let value = field.value.as_str()?
+        match std.text.ascii_lower_str(field.key_str()?) {
+            "title" => result.tags.title = value,
+            "artist" => result.tags.artist = value,
+            "album" => result.album = value,
+            "album_artist" => result.album_artist = value,
+            "genre" => result.genre = value,
+            "date" | "year" => result.year = tag_number(value),
+            "track" => result.number = tag_number(value),
+            "disc" => result.disc = tag_number(value),
+            _ => {},
+        }
+    }
+    result
+}
+
+priv fn inspect_file(path: str) -> FileTags needs { std.sys.Process } fails { InvalidConfig, std.sys.IoError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.env = .Some([])
+    cmd.args = ["-v", "error", "-protocol_whitelist", "file", "-f", "mp3", "-i", path.clone(),
+        "-show_entries", "stream=index,codec_name:format_tags=title,artist,album,album_artist,date,year,genre,track,disc",
+        "-of", "json"]
+    let output = std.sys.run_bytes(cmd, 1048576)?
+    let ok = std.sys.Exit.Code { code: 0 }
+    if !output.truncated && output.status == ok {
+        try { return read_tags(output.stdout)? } catch {
+            std.json.Bad { .. } => fail InvalidConfig { message: "$path: invalid FFprobe output" },
+        }
+    }
+    fail InvalidConfig { message: "$path: could not read MP3 tags" }
+}
+
+priv fn attached_image(path: str, stream: u64) -> Vec<u8>
+    needs { std.sys.Process } fails { InvalidConfig, std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.env = .Some([])
+    cmd.args = ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-f", "mp3", "-i", path.clone(),
+                "-map", "0:$stream", "-frames:v", "1", "-c:v", "copy", "-f", "image2pipe", "pipe:1"]
+    let image = convert(cmd, 67108864)?
+    if image.is_empty() { fail InvalidConfig { message: "$path: empty embedded picture" } }
+    image
+}
+
+priv fn append_tags(mut text: std.bytes.Bytes, tags: FileTags) {
+    if !tags.album.is_empty() { text.push_str(",\"album\":${std.json.encode(tags.album)}") }
+    if tags.year > 0 { text.push_str(",\"year\":${tags.year}") }
+    if !tags.genre.is_empty() { text.push_str(",\"genre\":[${std.json.encode(tags.genre)}]") }
+    if !tags.album_artist.is_empty() { text.push_str(",\"albumArtist\":${std.json.encode(tags.album_artist)}") }
+    if tags.number > 0 { text.push_str(",\"number\":${tags.number}") }
+    if tags.disc > 0 { text.push_str(",\"disc\":${tags.disc}") }
+}
+
+test "sparse Unicode tags, fractional disc numbers and attached picture stream selection" {
+    let tags = read_tags(r#"{"format":{"tags":{"title":"空","album_artist":"Zoë","track":"03/12","disc":"2/2","date":"1997-08-03"}},"streams":[{"index":0,"codec_name":"mp3"},{"index":1,"codec_name":"gif"},{"index":2,"codec_name":"png"}]}"#)?
+    assert tags.tags.title == "空" && tags.album_artist == "Zoë"
+    assert tags.number == 3 && tags.disc == 2 && tags.year == 1997
+    assert tags.streams == [2u64] && tags.tags.pictures == ["image/png"]
+    assert tag_number("unknown") == 0 && tag_number("01/10") == 1
+}

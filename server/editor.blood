@@ -1,0 +1,225 @@
+namespace bloodlet
+
+// Each rendered button has a short-lived handle. Replacing the list
+// invalidates all prior handles; the browser never chooses a target URL.
+priv struct Editor {
+    priv session: ConsoleState = ConsoleState {}
+    priv buttons: Map<u32, ConsoleButton> = Map.new()
+    priv serial: u32 = 0
+    priv original: str = ""
+    priv form: Option<LoginForm> = .None
+    priv notice: str = ""
+    priv output: str = ""
+}
+
+priv struct ConsoleButton {
+    priv url: str
+    priv method: str
+    priv edit: Option<LoginForm> = .None
+    priv account: str = ""
+    priv pending: bool = false
+}
+
+@derive(std.Json)
+priv struct EditorRequest {
+    priv serial: u32
+    priv event: u32
+    priv url: str
+    priv method: str
+    priv credentials: bool = false
+}
+
+@derive(std.Json)
+priv struct EditorUpdate {
+    priv dom: Dom = Dom {}
+    priv request: Option<EditorRequest> = .None
+    priv fields: i32 = 0
+    priv returnToLogin: bool = false
+    priv refresh: u32 = 0
+}
+
+@overflow(wrap)
+priv fn register_button(mut e: Editor, mut row: DomRow, title: str, move action: ConsoleButton) {
+    e.serial += 1
+    if e.serial == 0 { e.serial = 1 }
+    e.buttons.insert(e.serial, move action)
+    row.buttons.push(DomButton { handle: e.serial, text: title.clone() })
+}
+
+priv fn console_list(mut e: Editor, id: str, rows: Vec<ConsoleRow>) -> DomList {
+    let list = DomList { id: id.clone() }
+    for model in rows {
+        let row = DomRow { title: model.title.clone(), detail: model.details.clone(), changed: model.changed }
+        if !model.action.is_empty() {
+            register_button(mut e, mut row, model.action, ConsoleButton { method: model.method.clone(), url: model.url.clone() })
+        }
+        if model.edit is .Some(edit) {
+            register_button(mut e, mut row, edit.button, ConsoleButton {
+                method: "POST", url: edit.url.clone(), edit: .Some(edit.clone()), account: model.title.clone(),
+            })
+        }
+        list.rows.push(row)
+    }
+    list
+}
+
+priv fn request_dashboard(mut e: Editor, mut out: EditorUpdate, automatic: bool, busy: u32) {
+    let id = console_transition(mut e.session, if automatic { 1 } else { 2 }, busy)
+    if id == 0 { return }
+    out.request = .Some(EditorRequest { event: 3, serial: id, url: "/api/admin/dashboard", method: "GET" })
+}
+
+priv fn show_dashboard(mut e: Editor, mut out: EditorUpdate, serial: u32, bytes: [u8]) {
+    if console_transition(mut e.session, 3, serial) == 0 { return }
+    let data = std.json.decode_bytes<Dashboard>(bytes) ?? {
+        out.dom.text.insert("notice", "Could not refresh station data.")
+        return
+    }
+    let view = console_view(data)
+    e.buttons = Map.new()
+    out.dom.lists.push(console_list(mut e, "health", view.stations))
+    out.dom.lists.push(console_list(mut e, "sessions", view.sessions))
+    out.dom.lists.push(console_list(mut e, "users", view.users))
+    out.dom.hidden.insert("accounts", !data.manage)
+    out.dom.text.insert("totals", view.totals)
+    out.dom.text.insert("notice", std.mem.take(mut e.notice))
+}
+
+priv fn click_console(mut e: Editor, mut out: EditorUpdate, handle: u32) {
+    if e.session.editing != 0 { return }
+    let i = e.buttons.index_of(handle) ?? return
+    let buttons = e.buttons.values_view_mut()
+    if buttons[i].pending { return }
+    if buttons[i].edit is .Some(edit) {
+        if console_transition(mut e.session, 4, 0) == 0 { return }
+        e.form = .Some(edit.clone())
+        e.original = buttons[i].account.clone()
+        out.dom.text.insert("edit-title", edit.title.clone())
+        out.dom.text.insert("edit-error", "")
+        out.dom.text.insert("edit-hint", edit.hint.clone())
+        out.dom.values.insert("edit-name", e.original.clone())
+        out.dom.dialog = "show"
+    } else {
+        buttons[i].pending = true
+        out.dom.disabled.insert("action-$handle", true)
+        out.request = .Some(EditorRequest { event: 8, serial: handle, url: buttons[i].url.clone(), method: buttons[i].method.clone() })
+    }
+}
+
+priv fn cancel_editor(mut e: Editor, mut out: EditorUpdate) {
+    if console_transition(mut e.session, 5, 0) == 0 { return }
+    e.form = .None
+    e.original = ""
+    out.dom.dialog = "close"
+}
+
+// Passwords never enter the view model. The host supplies byte count
+// and equality only, and posts the actual form fields on a save effect.
+priv fn submit_editor(mut e: Editor, mut out: EditorUpdate, bytes: [u8]) {
+    if e.session.saving != 0 { return }
+    let .Some(edit) = e.form else { return }
+    let form = std.json.decode_bytes<Submission>(bytes) ?? {
+        out.dom.text.insert("edit-error", "Could not check login.")
+        return
+    }
+    form.original = e.original.clone()
+    let action = submit_login(form)
+    if action == "close" {
+        cancel_editor(mut e, mut out)
+        return
+    }
+    if action != "save" {
+        out.dom.text.insert("edit-error", action)
+        return
+    }
+    if console_transition(mut e.session, 6, 0) == 0 { return }
+    out.fields = 1
+    out.request = .Some(EditorRequest { event: 7, serial: 0, url: edit.url.clone(), method: "POST", credentials: true })
+}
+
+priv fn editor_saved(mut e: Editor, mut out: EditorUpdate, result: u32, bytes: [u8]) {
+    if e.session.saving == 0 { return }
+    let .Some(edit) = e.form else { return }
+    let action = console_transition(mut e.session, 7, result)
+    out.fields = -1
+    if action == 0 {
+        out.dom.text.insert("edit-error", std.text.from_utf8_slice(bytes) ?? "Could not save login.")
+        return
+    }
+    out.dom.dialog = "close"
+    out.returnToLogin = action == 2
+    e.notice = edit.saved.clone()
+    e.original = ""
+    e.form = .None
+    if !out.returnToLogin { request_dashboard(mut e, mut out, false, 0) }
+}
+
+priv fn editor_event(mut e: Editor, event: u32, id: u32, status: u32, bytes: [u8]) -> EditorUpdate {
+    let out = EditorUpdate {}
+    match event {
+        0 => {
+            out.dom.title = "On air · Bloodlet"
+            for name in ["console", "logout", "browse"] { out.dom.hidden.insert(name.clone(), false) }
+            out.refresh = 5000
+            request_dashboard(mut e, mut out, false, 0)
+        },
+        1 | 2 => request_dashboard(mut e, mut out, event == 1, status),
+        3 => show_dashboard(mut e, mut out, id, bytes),
+        4 => click_console(mut e, mut out, id),
+        5 => cancel_editor(mut e, mut out),
+        6 => submit_editor(mut e, mut out, bytes),
+        7 => editor_saved(mut e, mut out, status, bytes),
+        8 => {
+            if status != 0 {
+                request_dashboard(mut e, mut out, false, 0)
+            } else {
+                let i = e.buttons.index_of(id) ?? return out
+                let buttons = e.buttons.values_view_mut()
+                buttons[i].pending = false
+                out.dom.disabled.insert("action-$id", false)
+                out.dom.text.insert("notice", "Action failed. Refresh to check access.")
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+@export("bl_editor")
+pub fn new_editor() -> u64 { std.hot.box_new<Editor>(Editor {}) }
+
+@export("bl_editor_step")
+pub fn editor_step(handle: u64, event: u32, id: u32, status: u32, bytes: [u8]) -> u32 {
+    let .Some(e) = std.hot.try_box_take<Editor>(handle) else { return 0 }
+    defer std.hot.box_put<Editor>(handle, move e)
+    if bytes.len() > 4194304 { return 0 }
+    let out = editor_event(mut e, event, id, status, bytes)
+    e.output = std.json.encode(out)
+    e.output.len().to_u32()
+}
+
+@export("bl_editor_take")
+pub fn editor_take(handle: u64, mut out: [u8]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Editor>(handle) else { return 0 }
+    let size = write_projection(e.output, mut out)
+    e.output = ""
+    std.hot.box_put<Editor>(handle, move e)
+    size
+}
+
+test "only current dashboard actions can edit and a pending credential edit blocks cancellation" {
+    let e = Editor {}
+    let data = r#"{"name":"ops","manage":true,"disconnect":true,"totals":{"active":0},"stations":[],"sessions":[],"users":[{"name":"ops","login":"Alex","groups":[],"disabled":false}]}"#
+    let _ = editor_event(mut e, 0, 0, 0, "")
+    let first = editor_event(mut e, 3, 1, 1, data)
+    let handle = first.dom.lists[2].rows[0].buttons[0].handle
+    let _ = editor_event(mut e, 2, 0, 0, "")
+    let second = editor_event(mut e, 3, 2, 1, data)
+    assert editor_event(mut e, 4, handle, 0, "").dom.dialog.is_empty()
+    let open = editor_event(mut e, 4, second.dom.lists[2].rows[0].buttons[0].handle, 0, "")
+    assert open.dom.dialog == "show" && open.dom.values.get("edit-name")? == "Alex"
+    let save = editor_event(mut e, 6, 0, 0, r#"{"login":"Alex","passwordBytes":16,"matches":true}"#)
+    assert save.fields == 1 && save.request.is_some()
+    assert editor_event(mut e, 5, 0, 0, "").dom.dialog.is_empty()
+    assert editor_event(mut e, 7, 0, 2, "").returnToLogin
+}

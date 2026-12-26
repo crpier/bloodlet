@@ -1,0 +1,112 @@
+namespace bloodlet
+
+@export("Java_org_bloodlet_radio_Core_screen")
+pub fn java_screen(raw: u64, instance: u64, launch: u8) -> u64 {
+    let _ = (raw, instance)
+    std.hot.box_new<Screen>(Screen { resume: launch != 0 })
+}
+
+@export("Java_org_bloodlet_radio_Core_activity")
+pub fn java_activity(raw: u64, instance: u64, activity: u64, handle: u64, event: u32, serial: u32, value: u32,
+                     guest: u8, optional: u8, temporary: u8, bytes: u64, connection: u64, user: u64, password: u64) {
+    let _ = instance
+    if event == 13 {
+        let _ = std.hot.try_box_drop<Screen>(handle)
+        return
+    }
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let p = peer(env, activity) ?? return
+        let flags = guest.to_u32() << 1 | optional.to_u32() << 2 | temporary.to_u32() << 3
+        let .Some(s) = std.hot.try_box_take<Screen>(handle) else { return }
+        let effects = account_event(p, mut s, event, serial, value, flags, bytes) ?? ScreenEffects {}
+        let server = s.origin.clone()
+        std.hot.box_put<Screen>(handle, move s)
+        screen_effects(p, effects, connection, user, password, value != 0, server) ?? ()
+    } }
+}
+
+@export("Java_org_bloodlet_radio_Core_create")
+pub fn java_create(raw: u64, instance: u64, ticket: u64, service: u64, origin: u64,
+                  ciphertext: u64, guest: u8, forget: u8) -> u64 {
+    let _ = instance
+    let .Some(rows) = std.hot.try_box_into_inner<Vec<Listing>>(ticket) else { return 0 }
+    if rows.is_empty() { return 0 }
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let p = peer(jni.JniEnv.from_raw(raw), service) ?? return 0
+        save_account(p, origin, ciphertext, guest != 0, forget != 0) ?? return 0
+    } }
+    std.hot.box_new<Mobile>(mobile_session(move rows))
+}
+
+@export("Java_org_bloodlet_radio_Core_discard")
+pub fn java_discard(raw: u64, instance: u64, ticket: u64) {
+    let _ = (raw, instance)
+    let _ = std.hot.try_box_drop<Vec<Listing>>(ticket)
+}
+
+@export("Java_org_bloodlet_radio_Core_destroy")
+pub fn java_destroy(raw: u64, instance: u64, service: u64, handle: u64, held: u8) {
+    let _ = instance
+    let _ = std.hot.try_box_drop<Mobile>(handle)
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let p = peer(jni.JniEnv.from_raw(raw), service) ?? return
+        reset_devices(p, held != 0) ?? ()
+    } }
+}
+
+priv fn drawer_effects(p: Peer, e: DrawerEffects, image: u64)
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    for index in e.cancel { peer_send(p, "cancel", "(I)V", [arg(index)])? }
+    if !e.store.is_empty() && image != 0 {
+        peer_send(p, "store", "([BLandroid/graphics/Bitmap;)V", [peer_bytes(p, e.store)?, jni.JValue.from_obj(jni.JObject.from_raw(image))])?
+    }
+    for key in e.evict { peer_send(p, "evict", "([B)V", [peer_bytes(p, key)?])? }
+    for job in e.jobs {
+        peer_send(p, "start", "(IZ[B)V", [arg(job.index), jni.JValue.from_bool(job.kind == "load"), peer_bytes(p, job.path)?])?
+    }
+    for key in e.visible { peer_send(p, "include", "([B)V", [peer_bytes(p, key)?])? }
+    let panel = if e.panel.is_empty() { jni.JValue.null() } else { peer_bytes(p, e.panel)? }
+    peer_send(p, "finish", "(IIJ[B)V", [arg(e.ready), arg(e.count), jni.JValue.from_i64(e.wait), panel])?
+}
+
+@export("Java_org_bloodlet_radio_Core_drawer")
+pub fn java_drawer(raw: u64, instance: u64, panel: u64, handle: u64, generation: u64, now: i64, first: u32,
+                   active: u8, completed: i32, size: u32, image: u64, bytes: u64) {
+    let _ = instance
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let data = if bytes == 0 { Vec.new<u8>() } else { take_bytes(env, bytes, 65536) ?? return }
+        let .Some(m) = std.hot.try_box_take<Mobile>(handle) else { return }
+        if completed < -1 {
+            drawer_suspend(mut m, generation, completed == -3)
+            std.hot.box_put<Mobile>(handle, move m)
+            return
+        }
+        let result = drawer_step(mut m, generation, now, first, active != 0, completed, size, data)
+        std.hot.box_put<Mobile>(handle, move m)
+        let .Some(e) = result else { return }
+        let p = peer(env, panel) ?? return
+        drawer_effects(p, e, image) ?? ()
+    } }
+}
+
+@export("Java_org_bloodlet_radio_Core_step")
+pub fn java_step(raw: u64, instance: u64, service: u64, handle: u64, event: u32, value: i32, status: u32, held: u8,
+                 now: i64, jitter: f64, bytes: u64) -> i32 {
+    let _ = instance
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let data = if bytes == 0 { Vec.new<u8>() } else { take_bytes(env, bytes, 262144) ?? return 0 }
+        let .Some(m) = std.hot.try_box_take<Mobile>(handle) else { return 0 }
+        let result = mobile_step(mut m, event, value, status, held.to_u32(), now, jitter, data)
+        let .Some(e) = result else {
+            std.hot.box_put<Mobile>(handle, move m)
+            return 0
+        }
+        let jobs = delivery_plan(m, e)
+        std.hot.box_put<Mobile>(handle, move m)
+        let p = peer(env, service) ?? return 0
+        mobile_effects(p, event, e, jobs) ?? 0
+    } }
+}

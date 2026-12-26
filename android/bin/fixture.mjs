@@ -39,7 +39,8 @@ const config={stations,users:[{name:"listener",secret:"PASS",limit:1},{name:"adm
   grants:[{user:"listener",role:"listen",server:true},{user:"admin",role:"ops",server:true}]};
 const admin=randomBytes(16).toString("hex");
 const pass=randomBytes(5).toString("hex");
-const server=await start({port:19071,config,privateOnly:!guest,secrets:{PASS:pass,ADMIN:admin}});
+const port=process.argv.includes("--ephemeral")?0:19071;
+const server=await start({port,config,privateOnly:!guest,secrets:{PASS:pass,ADMIN:admin}});
 const headers={Authorization:"Basic "+Buffer.from(`admin:${admin}`).toString("base64"),"X-Bloodlet":"admin"};
 console.log(JSON.stringify({origin:server.origin,user:"listener",pass}));
 const input=createInterface({input:process.stdin});

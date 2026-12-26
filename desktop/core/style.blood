@@ -1,0 +1,107 @@
+namespace bloodlet
+
+priv const STYLE_RELOAD: u32 = 10
+priv const STYLE_RETRY: u32 = 11
+priv const STYLE_TIMEOUT: u32 = 12
+
+// Keep one in-flight compositor query. A burst of configuration events
+// during the query schedules just one more read of the latest value.
+priv fn refresh_radius(mut a: Runtime) needs { Linux, Dispatch } {
+    if a.style.query != 0 {
+        a.style.again = true
+        return
+    }
+    a.style.query = Linux.query()
+    if a.style.query == 0 { return }
+    arm(mut a, STYLE_TIMEOUT, 500)
+    Linux.communicate(a.style.query, 0, 0, a.workers.callbacks.radius, a.owner)
+}
+
+priv fn listen_style(mut a: Runtime, initial: bool) needs { Linux, Wire, Dispatch } {
+    if a.style.socket.is_empty() { return }
+    // Sample at startup and again after the event watch is installed.
+    if initial { refresh_radius(mut a) }
+    let fd = [-1i32; 1]
+    a.style.connection = theme_open(a.style.socket, mut fd)
+    if a.style.connection == 0 {
+        let delay = a.style.backoff
+        arm(mut a, STYLE_RETRY, delay)
+        a.style.backoff = std.num.min(delay * 2, 60000u32)
+        return
+    }
+    a.style.backoff = 1000
+    a.style.events = ThemeEvents {}
+    a.style.source = Linux.watch(fd[0], 25, a.workers.callbacks.config, a.owner)
+    refresh_radius(mut a)
+}
+
+priv fn style_timer(mut a: Runtime, kind: u32)
+    needs { Linux, Wire, Dispatch, Environment, DBus, std.mem.Arena, LocalChannel, std.sys.Fs } {
+    match kind {
+        STYLE_RELOAD => {
+            if reload_style(mut a.style, a.workers.callbacks.file, a.owner) { changed_panel(mut a) }
+        },
+        STYLE_RETRY => listen_style(mut a, false),
+        STYLE_TIMEOUT if a.style.query != 0 => Linux.terminate(a.style.query),
+        _ => (),
+    }
+}
+
+@export("bl_style_start")
+pub fn style_start(owner: u64, preview: u32) {
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else { return }
+    provide { Linux, Wire, Dispatch, Environment, DBus, std.mem.Arena, LocalChannel, std.sys.Host } {
+        a.style = style_paths(preview != 0)
+        style_timer(mut a, STYLE_RELOAD)
+        listen_style(mut a, true)
+    }
+    std.hot.box_put<Runtime>(owner, move a)
+}
+
+@export("bl_style_changed")
+pub fn style_changed(owner: u64) {
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else { return }
+    provide { Dispatch } { arm(mut a, STYLE_RELOAD, 80) }
+    std.hot.box_put<Runtime>(owner, move a)
+}
+
+@export("bl_style_input")
+pub fn style_input(owner: u64) -> i32 {
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else { return 0 }
+    defer std.hot.box_put<Runtime>(owner, move a)
+    if a.style.connection == 0 { return 0 }
+    let code = theme_read(a.style.connection, mut a.style.events)
+    provide { Linux, Dispatch, Wire } {
+        if code < 0 {
+            a.style.source = 0
+            Wire.unref(a.style.connection)
+            a.style.connection = 0
+            arm(mut a, STYLE_RETRY, 1000)
+            return 0
+        }
+        if code > 0 { refresh_radius(mut a) }
+    }
+    1
+}
+
+@export("bl_style_radius")
+pub fn style_radius(owner: u64, query: u64, data: Option<std.ffi.CStr>, ok: u32) {
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else { return }
+    defer std.hot.box_put<Runtime>(owner, move a)
+    if query != a.style.query || query == 0 { return }
+    let text = match data { .Some(value) => value.to_str() ?? "", .None => "" }
+    let radius = rounding(text, ok, a.panel.radius.to_i32()).to_u32()
+    provide { Linux, Dispatch, Wire, LocalChannel } {
+        disarm(mut a, STYLE_TIMEOUT)
+        Wire.unref(query)
+        a.style.query = 0
+        if a.style.again {
+            a.style.again = false
+            refresh_radius(mut a)
+        }
+        if radius != a.panel.radius {
+            a.panel.radius = radius
+            changed_panel(mut a)
+        }
+    }
+}

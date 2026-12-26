@@ -1,0 +1,254 @@
+namespace directory
+
+priv extern service Phone {
+    fn register(vm: u64) -> i32 = "bl_panel_register"
+    fn action(generation: i32, code: i32, value: i32, field: [u8], password: [u8]) = "bl_panel_action"
+}
+
+@derive(Copy)
+priv enum Input { Transport(u32), Press(i32, i32), Reveal, Remember(bool) }
+
+@derive(std.Json)
+priv struct StationRow {
+    priv name: str
+    priv track: Record = Record {}
+}
+
+@derive(std.Json)
+priv struct Display {
+    priv generation: i32
+    priv playing: bool
+    priv notice: str = ""
+    priv data: Schedule = Schedule {}
+    priv now: u64 = 0
+    priv page: str = "player"
+    priv station: str = ""
+    priv origin: str = ""
+    priv guest: bool = false
+    priv optional: bool = false
+    priv rows: Vec<StationRow> = []
+    priv first: u32 = 0
+    priv total: u32 = 0
+    priv selected: u32 = 0
+    priv audible: u32 = 0
+}
+
+priv struct Player {
+    priv state: Display = Display { generation: 0, playing: false }
+    priv covers: Vec<Cover> = []
+    priv motion: Motion = Motion {}
+    priv timeline: Timeline = Timeline {}
+    priv tapped: bool = false
+    priv form: Form = Form {}
+    priv action: i32 = 0
+    priv value: i32 = 0
+    priv first: u32 = 0
+}
+
+priv struct Activity {
+    priv surface: ui.android.Surface<Input>
+    priv player: Player = Player {}
+    priv accessible: bool = false
+    priv reader: Vec<u8> = []
+    priv editing: bool = false
+}
+
+priv fn apply_input(mut m: Player, action: Input) {
+    match action {
+        .Transport(generation) => m.tapped = generation != 0 && generation == m.state.generation.to_u32()
+        .Press(code, value) => {
+            if m.form.busy { return }
+            m.action = code
+            m.value = value
+        }
+        .Reveal => {
+            m.form.password.keyboard = if m.form.password.keyboard is .Password { .Text } else { .Password }
+            m.form.password.revision += 1
+        }
+        .Remember(value) => m.form.remember = value
+    }
+}
+
+priv fn on(mut m: Player, move action: Input, move commands: ui.Cmds<Input>) -> ui.Cmds<Input> {
+    apply_input(mut m, action)
+    commands
+}
+
+impl ui.App<Input> for Player {
+    fn draw(m: Player, mut v: ui.View<Input>) { screen(m, mut v) }
+    fn on(mut m: Player, msg: Input, mut _commands: ui.Cmds<Input>) { apply_input(mut m, msg) }
+}
+
+priv fn draw(m: Player, mut v: ui.View<Input>) { screen(m, mut v) }
+
+priv fn screen(m: Player, mut v: ui.View<Input>) {
+    let a = Appearance { background: 0x111115, foreground: 0xf7f5f3 }
+    let base = v.style(ui.Style { bg: .Some(ink(a.background)) })
+    let width = std.num.clamp(v.width() - 40.0, 4.0f32, 500.0)
+    let margin = std.num.max(0.0f32, (v.width() - width) / 2.0)
+    if m.state.page == "stations" {
+        stations(m, mut v, a)
+        return
+    }
+    if m.state.page != "player" {
+        account(m, mut v, a)
+        return
+    }
+    let size = std.num.min(width, std.num.clamp((v.height() - 112.0) * 0.43, 108.0f32, 360.0))
+    let data = m.state.data
+    let root = v.open_col("radio", ui.Box { style: base, h: .Fill })
+    defer v.end(move root)
+    header(mut v, m.state.station, margin, a)
+    v.scroll("player", ui.Box { style: base, h: .Fill, pad: ui.Insets.xy(margin, 16.0) }) { mut v =>
+        v.col("body", ui.Box { max_w: width, gap: 14.0, align: .Center }) { mut v =>
+            sleeve(mut v, m.covers, data.track, size)
+            v.row("now", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.col("track", ui.Box { gap: 5.0 }) { mut v =>
+                    caption(mut v, data.track.title, 24.0, a.foreground)
+                    caption(mut v, data.track.artist, 16.0, a.shade(75))
+                    if !data.track.album.is_empty() { caption(mut v, data.track.album, 13.0, a.shade(75)) }
+                }
+                drop(mut v, m.motion, a, m.state.generation.to_u32())
+            }
+            if !m.state.notice.is_empty() { caption(mut v, m.state.notice, 15.0, a.red()) }
+            wave(mut v, width, m.timeline.bars, m.timeline.count, a)
+            v.row("times", ui.Box {}) { mut v =>
+                caption(mut v, m.timeline.elapsed, 13.0, a.shade(75))
+                v.rect("gap", ui.Box { w: .Fill })
+                caption(mut v, m.timeline.duration, 13.0, a.shade(75))
+            }
+            if !data.upcoming.is_empty() { list(mut v, "next", "Up next", data.upcoming, m.covers, a) }
+            if !data.recent.is_empty() { list(mut v, "recent", "Recently played", data.recent, m.covers, a) }
+        }
+    }
+}
+
+priv fn update(mut m: Player, handle: u64, code: i32, bytes: [u8]) needs { ui.WindowHost, Visual } {
+    if code == 1 {
+        let next = try { std.json.decode_bytes<Display>(bytes)? } catch { std.json.Bad { .. } => return }
+        local_times(mut next.data.upcoming)
+        local_times(mut next.data.recent)
+        let kept: Vec<Cover> = []
+        for cover in m.covers {
+            if next.data.covers.contains(cover.key) { kept.push(Cover { key: cover.key.clone(), image: cover.image }) }
+            else { let _ = ui.WindowHost.release_image(handle, cover.image.raw.to_u64()) }
+        }
+        m.covers = move kept
+        let now = next.now
+        if next.page != m.state.page {
+            let n = next.origin.len()
+            m.form.address.set(next.origin.clone(), n, n)
+        }
+        m.form.busy = false
+        m.state = move next
+        m.timeline.refresh(m.state.data, now)
+    } else if code == 2 && bytes.len() == 8 {
+        let now = 0u64
+        for byte in bytes { now = (now << 8) | byte.to_u64() }
+        m.timeline.refresh(m.state.data, now)
+    } else if code == 3 {
+        let small = m.state.page == "stations"
+        let side = if small { 144u64 } else { 384u64 }
+        if bytes.len() <= side * side * 4 || m.covers.len() >= (if small { 12u64 } else { 7u64 }) { return }
+        let n = bytes.len() - side * side * 4
+        let key = std.text.from_utf8_slice(bytes[0..n]) ?? ""
+        if !m.state.data.covers.contains(key) { return }
+        for cover in m.covers { if cover.key == key { return } }
+        let raw = ui.WindowHost.image(handle, 0, bytes[n..bytes.len()], side, side)
+        if raw != 0 { m.covers.push(Cover { key, image: ui.ImageId { raw: raw.to_u32() } }) }
+    }
+}
+
+priv fn dispatch(mut app: Activity, handle: u64, ev: ui.engine.HostEvent, reduced: bool, bytes: [u8]) -> u32
+    needs { ui.WindowHost, Visual, Phone } {
+    if ev.kind == ui.android.EV_EXTERNAL {
+        // Acknowledge even a rejected payload so it cannot block a newer
+        // schedule. The generation belongs to the sender, not the JSON.
+        update(mut app.player, handle, ev.a & 3, bytes)
+        Phone.action(ev.a >> 2, -1, 0, [], [])
+        app.surface.inner.window.invalidate()
+    } else if ev.kind == ui.android.EV_EDIT || ev.kind == ui.android.EV_SUBMIT {
+        edit(mut app.player, ev, bytes)
+        app.surface.inner.window.invalidate()
+    } else if ev.kind == ui.android.EV_ACCESS {
+        app.accessible = app.surface.reader_enabled(ev)
+        app.reader.clear()
+    } else if ev.kind == ui.android.EV_ACCESS_ACTION {
+        let _ = app.surface.scroll_page(ev)
+    } else {
+        ui.android.route_with(mut app.surface.inner.window, mut app.player, ev, draw, on)
+    }
+    if app.player.tapped {
+        app.player.tapped = false
+        Phone.action(app.player.state.generation, 0, 0, [], [])
+    }
+    if app.player.action != 0 {
+        send_action(mut app.player)
+        app.surface.inner.window.invalidate()
+    }
+    if ev.kind == ui.engine.EV_TICK {
+        let active = app.player.state.playing
+        if app.player.motion.running { app.surface.inner.window.invalidate() }
+        advance(mut app.player.motion, active, ev.t_ns, reduced)
+        app.surface.step(app.player, handle)
+        let focused = app.surface.inner.window.focused()
+        app.editing = app.surface.overlay(focused)
+        app.surface.show(handle)
+        if app.player.state.page == "stations" {
+            let y = app.surface.inner.window.scroll_of(ui.key("drawer").child("rows"))
+            let first = (std.num.max(0.0f32, y) / 90.0).to_u32()
+            if first != app.player.first {
+                app.player.first = first
+                Phone.action(app.player.state.generation, 9, first.to_i32(), [], [])
+            }
+        }
+        if app.accessible { app.reader = app.surface.project_reader([]) }
+    }
+    let flags = app.surface.requests(if app.editing { 1 } else { 0 }, false)
+    if app.player.state.page == "account" || app.player.state.page == "login" {
+        flags = flags | ui.android.REQ_BACK
+    }
+    if app.player.motion.running { flags | ui.android.REQ_WANTS_FRAME } else { flags }
+}
+
+@export("JNI_OnLoad")
+pub fn load(vm: u64, reserved: u64) -> i32 needs { Phone } {
+    let _ = reserved
+    Phone.register(vm)
+}
+
+// One render-thread-owned generational handle per attached BloodView.
+// The service owns playback and reconnects each newly created view.
+@export("blood_android_open")
+pub fn open(snapshot: [u8]) -> u64 {
+    let _ = snapshot
+    std.hot.box_new<Activity>(Activity { surface: ui.android.Surface.new<Input>(256, .Dark) })
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<Activity>(handle) }
+
+@export("blood_android_snapshot")
+pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let _ = handle
+    let _ = out
+    0
+}
+
+@export("blood_android_reader")
+pub fn reader(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(app) = std.hot.try_box_take<Activity>(handle) else { return 0 }
+    let n = app.reader.len()
+    if n <= out.len() { for i in 0..n { out[i] = app.reader[i] } }
+    std.hot.box_put<Activity>(handle, move app)
+    n
+}
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, t_ns: u64, reduced: bool, bytes: [u8]) -> u32 {
+    let .Some(app) = std.hot.try_box_take<Activity>(handle) else { return 0 }
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns }
+    let flags = provide { ui.WindowHost, Visual, Phone } { dispatch(mut app, handle, ev, reduced, bytes) }
+    std.hot.box_put<Activity>(handle, move app)
+    flags
+}

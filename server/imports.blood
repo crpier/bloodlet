@@ -1,0 +1,201 @@
+namespace bloodlet
+
+// One job per resolved source, even if a file appears in multiple playlists
+// or serves as a fallback. Resolve the whole library before starting uploads
+// so the first encounter knows whether any station needs an Opus companion.
+@derive(std.Json)
+priv struct LibraryInput {
+    priv stations: Vec<Station>
+    priv prepared: Vec<str>
+    priv generated: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ImportJob {
+    priv path: str
+    priv brp: bool
+}
+
+@derive(std.Json)
+priv struct LocalImage {
+    priv path: str
+    priv format: str
+}
+
+@derive(std.Json)
+priv struct ImportStation {
+    priv id: str
+    priv epoch: u64
+    priv rotation: str
+    priv seed: u64
+    priv brp: bool
+    priv tracks: Vec<u64>
+    priv fallback: Option<u64>
+    priv artwork: Option<LocalImage>
+}
+
+@derive(std.Json)
+priv struct LibraryPlan {
+    priv jobs: Vec<ImportJob> = []
+    priv stations: Vec<ImportStation> = []
+}
+
+priv fn image_file(path: str) -> LocalImage fails { InvalidConfig } {
+    let name = std.text.ascii_lower_str(path)
+    let format = if name.ends_with(".jpg") || name.ends_with(".jpeg") { "image/jpeg" }
+                 else if name.ends_with(".png") { "image/png" }
+                 else if name.ends_with(".webp") { "image/webp" }
+                 else { fail InvalidConfig { message: "$path: unsupported artwork format" } }
+    LocalImage { path: path.clone(), format }
+}
+
+priv fn import_job(mut jobs: Vec<ImportJob>, mut seen: std.BTreeMap<str, u64>, generated: std.BTreeSet<str>,
+              path: str, station: Station) -> u64 fails { InvalidConfig } {
+    if station.demo && !generated.contains(path) {
+        fail InvalidConfig { message: "Demo sources must be generated recordings" }
+    }
+    let brp = station.brp || station.demo
+    if seen.get_cloned(path) is .Some(i) {
+        if brp { jobs[i].brp = true }
+        return i
+    }
+    let index = jobs.len()
+    seen.insert(path.clone(), index)
+    jobs.push(ImportJob { path: path.clone(), brp })
+    index
+}
+
+priv fn import_library(bytes: [u8]) -> LibraryPlan needs { std.sys.Fs } fails { InvalidConfig, std.sys.IoError } {
+    let input = try { std.json.decode_bytes<LibraryInput>(bytes)? } catch {
+        std.json.Bad { .. } => fail InvalidConfig { message: "Invalid library" },
+    }
+    plan_library(input)?
+}
+
+priv fn plan_library(input: LibraryInput) -> LibraryPlan needs { std.sys.Fs } fails { InvalidConfig, std.sys.IoError } {
+    let generated = std.BTreeSet.new<str>()
+    for path in input.generated { generated.insert(path.clone()) }
+    let seen = std.BTreeMap.new<str, u64>()
+    let plan = LibraryPlan {}
+    for station in input.stations {
+        if station.epoch_ms > 9007199254740991 / 48 { fail InvalidConfig { message: "Invalid epoch" } }
+        let tracks: Vec<u64> = []
+        let prepared = input.prepared.contains(station.id)
+        if !prepared {
+            let sources = Sources {
+                files: station.files.clone(), directory: station.directory.clone(), playlist: station.playlist.clone(),
+            }
+            for path in resolve_sources(sources)? {
+                tracks.push(import_job(mut plan.jobs, mut seen, generated, path, station)?)
+            }
+        }
+        let fallback: Option<u64> = if station.fallback.is_empty() { .None } else {
+            let path = std.sys.Fs.resolve(station.fallback)?
+            .Some(import_job(mut plan.jobs, mut seen, generated, path, station)?)
+        }
+        if !prepared && tracks.is_empty() && fallback.is_none() {
+            fail InvalidConfig { message: "${station.id}: empty rotation without fallback" }
+        }
+        let artwork: Option<LocalImage> = if station.artwork.is_empty() { .None } else {
+            .Some(image_file(station.artwork)?)
+        }
+        plan.stations.push(ImportStation {
+            id: station.id.clone(), epoch: station.epoch_ms * 48, rotation: station.rotation.clone(),
+            seed: station.seed, brp: station.demo || station.brp, tracks, fallback, artwork,
+        })
+    }
+    plan
+}
+
+// The tag reader owns embedded picture buffers. Select by index and send
+// only MIME types across the process boundary. Adjacent covers are tried
+// in this order; the station-wide artwork is the final fallback.
+@derive(std.Json)
+priv struct TagInput {
+    priv title: str = ""
+    priv artist: str = ""
+    priv pictures: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct LabelPlan {
+    priv title: str
+    priv artist: str
+    priv embedded: Option<u64>
+    priv adjacent: Vec<LocalImage>
+}
+
+priv fn label_plan(path: str, tags: TagInput) -> LabelPlan fails { InvalidConfig } {
+    let start = 0u64
+    let dot = path.len()
+    for i in 0..path.len() {
+        if path.byte(i) == 47 {
+            start = i + 1
+            dot = path.len()
+        } else if path.byte(i) == 46 && i > start {
+            dot = i
+        }
+    }
+    let title = if tags.title.is_empty() { path[start..dot].clone() } else { tags.title.clone() }
+    if tags.artist.len() + title.len() + " — ".len() > 1024 {
+        fail InvalidConfig { message: "$path: title too long" }
+    }
+    let result = LabelPlan { title, artist: tags.artist.clone(), embedded: .None, adjacent: [] }
+    for i in 0..tags.pictures.len() {
+        let mime = tags.pictures[i]
+        if mime == "image/jpeg" || mime == "image/png" || mime == "image/webp" {
+            result.embedded = .Some(i)
+            return result
+        }
+    }
+    let base = path[0..start]
+    for name in ["cover.jpg", "folder.jpg", "cover.png", "folder.png", "cover.webp"] {
+        result.adjacent.push(image_file("$base$name")?)
+    }
+    result
+}
+
+@derive(std.Json)
+priv struct ImportFile {
+    priv audio: IndexedFile
+    priv label: LabelPlan
+    priv opusBytes: u64
+}
+
+priv fn import_file(path: str, data: [u8], input: [u8]) -> ImportFile fails { InvalidConfig, BadMp3 } {
+    let tags = try { std.json.decode_bytes<TagInput>(input)? } catch {
+        std.json.Bad { .. } => fail InvalidConfig { message: "Invalid tags" },
+    }
+    let audio = pack_index(index_mp3(data)?)?
+    let label = label_plan(path, tags)?
+    let opusBytes = opus_size(audio.duration)
+    ImportFile { audio, label, opusBytes }
+}
+
+test "one import job serves repeated MP3 and BRP entries without reordering" {
+    let jobs: Vec<ImportJob> = []
+    let seen = std.BTreeMap.new<str, u64>()
+    let generated = std.BTreeSet.new<str>()
+    let station = Station { id: "one", name: "One", epoch_ms: 0 }
+    assert import_job(mut jobs, mut seen, generated, "a", station)? == 0
+    assert import_job(mut jobs, mut seen, generated, "b", station)? == 1
+    station.brp = true
+    assert import_job(mut jobs, mut seen, generated, "a", station)? == 0
+    assert jobs.len() == 2 && jobs[0].brp && !jobs[1].brp
+    station.demo = true
+    assert try {
+        import_job(mut jobs, mut seen, generated, "b", station)?
+        false
+    } catch { InvalidConfig { .. } => true }
+}
+
+test "import labels preserve Unicode, embedded artwork precedence and filename fallback" {
+    let tags = TagInput { artist: "Zoë", pictures: ["image/gif", "image/png", "image/jpeg"] }
+    let embedded = label_plan("a.b/No. 1.mp3", tags)?
+    assert embedded.title == "No. 1" && embedded.artist == "Zoë"
+    assert (embedded.embedded ?? 9) == 1 && embedded.adjacent.is_empty()
+    tags.pictures.clear()
+    let local = label_plan("/dir/曲.mp3", tags)?
+    assert local.title == "曲" && local.adjacent[0].path == "/dir/cover.jpg"
+    assert local.adjacent[4].format == "image/webp" && image_file("ART.JPEG")?.format == "image/jpeg"
+}

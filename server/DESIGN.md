@@ -10,6 +10,138 @@ Start with the [protocol experiments](../brp/lab/README.md),
 and [post-v1 priorities](#post-v1-priorities). The decisions below describe
 the plan. Proposals and open questions remain separate.
 
+## Blood migration
+
+The development tree keeps the v0.1.0 HTTP routes, recorded BRP/1 profile
+and content-addressed catalogs. The [build guide](README.md#where-the-code-runs)
+maps each module to its host.
+
+1. **Keep one timeline.** [`compile_station`](program.blood) selects healthy
+   sources and compiles durations, album groups and retained plays into
+   a numeric program. `schedule_window` looks up current, upcoming and previous plays
+   with one cached cycle per station. At a playlist edit the coordinator
+   samples the active streams after its last storage read. Blood retains
+   every occurrence already promised to a listener, plus the history window.
+   End ticks are exclusive, so a commitment ending at a track boundary
+   leaves the next track free to change.
+2. **Separate policy from credentials.** [`directory_access`](policy.blood) derives server
+   permissions, permitted mounts and ordered directory entries together.
+   The [site](serving.blood) caches one result per known identity plus one for
+   guests. Replacing the policy or roster clears that cache. Unlisted public
+   stations allow direct listening without appearing
+   in the directory. The host checks credentials and disabled accounts on
+   requests, and cancels affected connections on changes. The Wasm modules
+   receive account IDs, aliases, group membership and password lengths.
+   Passwords, salts, hashes and upgrade tokens stay outside Wasm. A browser admin
+   session remains independent of listener authentication.
+3. **Limit what crosses each boundary.** Listener feeds explicitly list
+   public fields. Directory diagnostics stay in the admin API. JSON projections
+   return a byte count, a negative required capacity, or zero for rejected
+   input. Recreate Wasm memory views after calls that may allocate. Timing
+   and frame plans use fixed numeric buffers to avoid serializing catalogs
+   per read. MP3 blocks cross Wasm for ICY insertion only at title intervals.
+4. **Build each target separately.** The browser package excludes the
+   Worker entry points and station configuration. Native packages stage
+   shared files because Blood rejects symlinks inside packages. The hosts
+   retain platform APIs for device output, media controls, credentials and
+   compatibility networking. The native BRP clients share Blood transport
+   and libopus bindings.
+   Protocol decisions can then be tested with the same inputs on every target.
+5. **Bind callbacks to one connection attempt.** `engine.blood` advances a
+   serial when a listener joins, stops or loses a stream. A late decoder
+   callback cannot mark a replacement stream ready. Preview navigation
+   preserves the serial. `bl_drive` tells each host whether to release
+   audio, open a connection or switch stations. `bl_subscriptions` compares
+   the displayed and audible handles with the two current subscriptions.
+   Hosts retire obsolete feeds and cached schedules before opening new ones.
+   A preview that becomes audible keeps its existing subscription.
+   The shared `arrival` function filters the directory and resolves the
+   saved station ID in the same pass. Android calls `arrival` after its
+   optional login check and transfers the filtered directory to the main
+   looper with a single-use handle. On Linux the [session](../desktop/core/session.blood)
+   applies `desktop_result` and the [runtime](../desktop/core/runtime.blood)
+   persists preferences. The optional login probe runs asynchronously.
+   The platform retains the actual credential store.
+   Android advertises only BRP. Only a dual-protocol client can receive a
+   fallback decision, and an access denial takes precedence over retries.
+   `bl_interrupt` combines transport failures before deciding whether to
+   retry. `bl_pending` checks a timer's serial and rejects callbacks after
+   output starts. `bl_playback` distinguishes startup, audible playback and
+   rejoining so a preview can change without altering the media session.
+6. **Keep publication compatible.** The offline native process receives
+   the configured account inputs over stdin, uses `std.crypto.argon2id`
+   with 19,456 KiB, two passes and one lane, and returns only account
+   records with verifiers. Preserve the existing UTF-8 password and ASCII
+   hex salt representation. The Worker keeps its independent verifier and
+   existing throttle. Catalog assembly preserves sparse tags and applies
+   per-station artwork and protocol choices to shared recordings. The
+   coordinator deduplicates object checks and fallback copies before activation.
+   `bl_catalog` compares the ordered recording fields and fallback while
+   ignoring companion artwork, Opus and waveform changes. This comparison
+   leaves the stored catalog and its content address intact.
+7. **Preserve the first paint.** The server renders the directory before
+   Wasm loads. Cover tinting, a directory refresh or the first station
+   selection can start a single shared browser Wasm download. The first
+   click still starts audio in the gesture handler. For generated sleeves,
+   Canvas reuses the geometry buffer for grain in strips; real covers only
+   send a 16 × 16 thumbnail to Blood for hue selection. `bl_web_drive` keeps
+   a stream started by the click even if a later capability probe succeeds.
+   `browser.blood` derives local links, cover choices and row identities
+   from the same validated listings and schedules as the native players.
+   [Document state](document.blood) owns feed generations, media labels,
+   volume and DOM updates. The [directory](grid.blood) uses one timer,
+   per-card deadlines and up to three simultaneous refreshes. The host drains
+   each update once so a larger Wasm output buffer cannot replay an action.
+   [WebRadio](radio.blood) binds a decoder and clock to one listener serial,
+   reserves one block through asynchronous decoding and combines failures
+   before choosing a retry or fallback. Revocation discards queued samples.
+   Only the audible BRP station uses receiver time for its waveform.
+   Each console refresh reads `/admin/api/admin/dashboard` once. `ledger_report`
+   derives totals, per-station counts and session rows from one snapshot
+   with one timestamp. Only managers receive account rows. `bl_dashboard`
+   prepares the DOM lists; `bl_console` keeps the older flat layout for
+   open tabs. Opening the login editor invalidates the refresh serial so
+   a pending response cannot replace the form.
+8. **Admit and account synchronously.** Each Durable Object instantiates the
+   compiled Wasm module with its own memory. Its [ledger](ledger.blood)
+   owns the active slots and [channels](channel.blood) until eviction.
+   `site_admission` gets limits from the committed site, station and roster.
+   Only an MP3 stream or BRP control socket needs a count of existing slots.
+   A ticket request supplies expiry times. A music read borrows its owning
+   slot and marks it busy before the Worker yields to storage I/O.
+   `bl_delivery` updates one listener and the station's ten traffic
+   buckets in a fixed buffer. Closing twice or delivering after close has no
+   effect. With analytics disabled the listener still retains its byte count
+   and playback commitment. Only cumulative station counters persist across
+   eviction. New channel handles remain separate from the live directory
+   until SQLite commits the snapshot. On success or failure, the coordinator
+   drops all handles outside the committed set before rechecking connections.
+9. **Bound artwork work.** Both native players use [sync_artwork](../native/cache.blood) to schedule
+   three downloads at a time across the current track, upcoming tracks
+   and history, in that order. Failed covers wait for a new schedule.
+   The Android sidebar has a separate cache. Its planner receives row
+   indices and timestamps and tells the host which bitmaps to drop, which
+   requests to cancel and when to wake. Pixels stay on the device.
+10. **Check ownership after storage reads.** Each MP3 stream has one
+    [Continuous](pump.blood) allocation. Blood plans reads, pacing, title
+    insertion and repairs. The Worker owns R2 readers and response streams.
+    MP3 retries a failed range
+    once after 80 ms. A second failure isolates the recording or marks
+    storage unavailable. If the station changed during the read, the
+    listener seeks on the new timeline and leaves its health untouched.
+    Blood resolves recovery checks to catalog indices when a station is
+    constructed. BRP rechecks cancellation and byte counts before the host
+    reports delivery. The [storage regressions](tests/recovery.test.mjs)
+    exercise cancellation and replacement during a pending read.
+11. **Index external keys without hashing them.** Blood 0.0.23's `SecureMap`
+    requires a random source. The browser and Worker Wasm modules have no
+    random service, so shared parsers use `std.BTreeMap` and `std.BTreeSet`
+    for station IDs, catalog keys, account names and other external keys.
+    Lookup stays logarithmic. Separate vectors preserve station display order
+    and the order in which the publisher first encountered each object.
+    Ordinary maps still serve fixed UI fields, local settings, numeric handles
+    and JSON projections over already admitted sessions.
+
 ## Accepted
 
 | Date | Decision | Reason |
@@ -562,13 +694,27 @@ fn after_hours() -> Station {
    validation fails, keep serving the previous configuration. Apply rotation
    edits at track boundaries and access revocations immediately.
 
-Treat Blood source as trusted operator code. Use a package with `caps: []`
-for station definitions and a separate writer to emit data. Keep credentials
-outside the generated file. This approach requires the Blood toolchain
-where configuration is built; the Worker reads the published data.
+Treat Blood source as trusted operator code. The native publisher compiles
+the station definitions and reads named password variables at runtime.
+Only salted verifiers enter the private release. The Worker reads published
+data. The browser build explicitly selects client modules.
 
-Open question: should Bloodlet also offer a local command that builds and
-reloads trusted configuration in one step?
+The operator uses ffprobe for ID3 decoding and FFmpeg for picture extraction,
+PCM and Opus. Blood chooses the streams, calculates sample counts, measures
+waveforms, assembles catalogs and hashes the exact bytes it uploads. The
+operator uses Blood's single-hop `http.ClientFetch` for HEAD, GET, PUT and
+POST. Origin validation precedes authorization; `http://localhost` maps
+to literal IPv4 loopback. HTTPS uses system trust roots. Transfers have a
+15-second connection deadline, a five-minute total deadline and an 8 MiB
+response limit (128 MiB for backup). The operator checks HTTP status and
+object size. R2 verifies the digest on upload. A local
+Miniflare run exercises the same HTTP interface as a remote publication.
+
+Before any writes, the restore command verifies the raw catalog and release
+slices inside the backup. The coordinator checks the release graph, retained
+plays, referenced media and account edits before switching SQLite state.
+The [operation plan](activation.blood) distinguishes a complete restore from
+a rollback, which retains current login edits and counters.
 
 ### Other station proposals
 
@@ -589,7 +735,7 @@ behind server-side access checks.
 ### Version 1
 
 1. **Listener interface:** build the station directory and player in Blood
-   using [`ui.web`](https://github.com/anomalyco/blood/tree/v0.0.20/pkg/ui/web)
+   using [`ui.web`](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/ui/web)
    compiled to WebAssembly. Let the browser play the stream directly with
    an audio element. Bridge playback events, HTTP requests, SSE and media
    controls through JavaScript. Keep the audio element alive across redraws.
@@ -609,14 +755,16 @@ overrides. The web client never needs to rewrite or execute Blood source.
 
 ### Browser implementation
 
-The Worker and browser load separate instances of the same compiled Blood
-module. Each browser document owns a listener and fixed drawing buffers.
+The Worker and browser load separate Blood modules. Each browser document
+owns a listener and fixed drawing buffers.
 Each BRP connection owns a receiver, released when playback stops. The
 JavaScript host reads the exported fields through fresh typed array views
 so memory growth cannot leave a detached view in use.
 
-1. `listener.blood` handles station selection, history navigation, media
-   actions and volume. Station handles index the authorized list from one;
+1. `engine.blood` dispatches navigation, media actions and volume changes
+   through the same `Listener` as Linux and Android. Changing playback
+   retires the connection serial before the host closes audio. Preview and
+   volume events keep it valid. Station handles index the authorized list from one;
    zero means no station. `web/player.js` reconciles the displayed and audible
    handles with the DOM, metadata subscriptions and active stream. The host
    also reads and validates stored volume before the first gesture, since
@@ -624,12 +772,15 @@ so memory growth cannot leave a detached view in use.
 2. `receiver.blood` selects clock samples, plans bounded reads, validates
    cues, chooses decoder resets and calculates the Web Audio start time,
    offset and duration once per block. It also distinguishes access denial
-   from technical failure and computes retry delays. `web/brp.js` owns HTTP,
+   from technical failure and computes retry delays. `browser.blood` checks
+   each WebCodecs frame against the BRP profile and returns its planar
+   buffer offset. Only a complete block advances the receiver. `web/brp.js` owns HTTP,
    sockets, cancellation and device calls. Decoded samples stay in browser
    audio buffers. The older `bl_playable` export remains available to open
    directory tabs that fetch Wasm on their first selection.
 3. `visuals.blood` produces the waveform bars and playhead, liquid level,
-   drop outline and splash coordinates. The host supplies frame timestamps,
+   drop outline and splash coordinates. `bl_web_drop` converts the geometry
+   into SVG attribute changes. The host supplies frame timestamps,
    canvas dimensions and motion preferences and applies Canvas and SVG
    updates. CSS animates the meter bars.
 
@@ -671,6 +822,48 @@ switch protected stations with the keyboard while retaining the same native
 audio element. Mobile background audio, lock-screen controls, accessibility
 and deployed performance still need real-device checks.
 
+### Shared native receiver
+
+The [Blood transport](../brp/network.blood) opens the control WebSocket
+with `http.WsClient` and downloads audio through the [shared HTTP reader](../brp/exchange.blood).
+The listener extends the publisher's origin validation to IPv6 literals. Cleartext connections
+are restricted to loopback. A request sends Basic credentials and the
+session header only to that origin. The WebSocket handshake has no
+redirect step. Music responses must have exactly one cue and at most
+60,000 bytes of audio.
+
+The socket runs independently from audio reads so a close code can
+retire the stream during a slow download. Its thread probes against
+the device clock and forwards validated clock updates to the receiver
+thread. A refresh preserves the outstanding read and scheduled samples.
+Each native host limits BRP workers to four with no job backlog. Retiring
+the connection interrupts the control socket and outstanding music read.
+An Android DNS lookup may return later. Its results cannot be applied to
+the next attempt.
+A station switch allows 250 ms for the previous listener slot to close.
+
+The three players reserve each music read through the last decoded
+packet. [Blood calls libopus](../brp/opus.blood) for the native clients;
+the browser supplies WebCodecs output. Incomplete blocks cannot advance
+the queue. PipeWire and AudioTrack use the same [delivery logic](../brp/ring.blood)
+with an absolute device clock or a frame counter and measured epoch.
+
+[Listener HTTP](../brp/listener_http.blood) restricts paths, bounds responses
+and encodes UTF-8 Basic credentials. Blood handles HTTP/1.1 framing, including
+chunked responses, for discovery, optional login, schedules, covers, BRP
+audio and continuous MP3. The SSE parser joins `data` fields up to 256 KiB
+and dispatches complete events. Linux limits queued chunks to four per
+subscription. Android keeps the latest pending schedule per station.
+
+The `Wire` service supplies cancellable byte streams. Each operation opens
+one connection. [Linux](../desktop/core/socket.blood) uses GIO with a
+`GCancellable`. [Android](../android/core/socket.blood) calls
+[SocketIO](../android/src/main/java/org/bloodlet/radio/SocketIO.kt) through JNI
+and closes the underlying socket on cancellation. Both implementations
+use platform DNS, IPv4 and IPv6, system trust and TLS hostname checks.
+This keeps certificate policy on the device and lets the same protocol code
+work with TLS 1.2 and 1.3. Neither client bundles a trust store.
+
 ### Native Linux listener (2026-12-24)
 
 The separate desktop project compiles the same Blood
@@ -679,11 +872,19 @@ Its desktop Blood module schedules a fixed six-second PCM ring and clears
 consumed samples. The receiver requests up to three seconds when two or
 fewer remain. No audio cache or history is written to disk.
 
-The Linux adapter uses a Qt Quick window, Qt Network, libsoup WebSockets,
-libopus, libmpg123, PipeWire and D-Bus. Blood 0.0.22's native Linux UI
-dependency fails to compile with GNU inline assembly disabled. Keep the
-platform layer separate so another UI or operating system can use the
-same engine. The client follows the existing station API, authenticates
+Blood calls GIO, GDBus, libsecret, libopus, mpg123 and PipeWire through FFI.
+[Bus registration](../desktop/core/bus.blood) handles single-instance
+activation, MPRIS, tray registration and login1 sleep events. The C++ host
+supplies typed callbacks, variadic adapters and PipeWire structures.
+[Blood jobs](../desktop/core/jobs.blood) use separate bounded GLib pools
+for resources, credentials, subscriptions and BRP. Finite replies grow as
+bytes arrive up to the request limit, so a thumbnail does not reserve the
+maximum cover size.
+Blood [calls the image decoders](../desktop/core/image.blood) and handles the listener INI format, theme
+and language selection and compiled translation catalogs. GIO watches
+the selected files and directories. The `bloodlet` launcher opens the
+Blood/Vulkan window.
+The client follows the existing station API, authenticates
 the WebSocket upgrade directly, and uses Secret Service for optional
 password storage. Discovery starts with an anonymous `/api/stations` request
 even for a remembered account. A Basic challenge allows sign-in for that
@@ -691,6 +892,54 @@ origin. Public directories open immediately; `login: true` from `/api/me`
 enables optional sign-in for additional stations. Explicit denial, revocation and connection limits end
 playback. Technical BRP failures can fall back to MP3. Media controls
 always address the audible station during previews.
+
+The [listener](../desktop/panel/main.cpp) runs the GLib main context,
+owns the audio session and registers the tray and media controls. Timers
+and queued completions run on its main thread. Destroying a request
+cancels its worker and invalidates pending deliveries. The listener starts
+the same executable as a separate [Blood window](../desktop/panel/window.blood)
+process. Hiding the window retires this process because closing a Vulkan
+surface alone left substantial driver memory resident. The listener keeps
+both station selections and their metadata feeds while hidden, cancels
+artwork requests and discards cached images. Showing the window recreates
+the renderer from current state without reconnecting audio.
+
+The [private channel](../desktop/core/channel.blood) uses an inherited Unix
+socket pair for actions, notifications and clock replies. [Blood](../desktop/core/presentation.blood)
+encodes the bounded JSON snapshot on changes. A single 2 MiB anonymous
+mapping carries one snapshot or compressed cover at a time. Only the
+listener can write it. The renderer decodes images locally. Passwords
+travel only in the sign-in message and stay out of the snapshot.
+
+The [native player widgets](../native/player.blood) draw the same measured
+waveform, animated transport, cover art and schedule on Linux and Android.
+Clock updates carry just the current station tick. The shared timeline
+updates progress and labels without reloading the directory, artwork or
+translations. Each OS converts station ticks to local time for the schedule.
+On Android the [BloodView host](../android/panel/mobile.blood) creates one
+render-thread handle per attached view. Station changes invalidate
+pending taps. The feed keeps one pending schedule per station. The
+[upload queue](../android/core/upload.blood) allows one schedule, texture
+or clock event in flight per view. After the renderer consumes it, Blood
+checks the latest schedule before selecting another texture. Each event
+carries a generation so a detached view cannot acknowledge another view's
+update. A tap returns to the main thread;
+the service owns the connection throughout. Recreating the Activity never
+restores a playback clock or audio from a UI snapshot. The low two bits
+of each event distinguish model, clock and texture uploads. The Android
+[screens](../android/panel/screens.blood) use Blood's editor revisions
+to reject old IME submissions. Login values travel only on submission;
+the model sent by the Activity contains no password. A second BloodView
+renders the swipe drawer with a moving window of twelve station rows.
+
+Blood's native compiler disables GNU inline assembly in external C sources, while its
+Linux UI uses assembly to emit ELF library references. Its static archives
+also cannot carry the UI package's linker options. [CMake stages](../native/stage.cmake)
+the verified packages in the build tree, removes the Linux link stanza
+and upstream test batches from the staged manifests, compiles the original
+host C files with Clang and links wgpu and system libraries explicitly.
+The fetched packages remain intact. A separate runtime prefix keeps the
+UI and audio archives independent.
 
 Both listeners show album artwork and local start times for the next three
 tracks and up to three recent plays. The desktop reuses authenticated cover

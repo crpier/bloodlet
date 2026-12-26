@@ -1,0 +1,355 @@
+namespace bloodlet
+
+// Drag classification uses the device's touch slop, in pixels. Once a
+// vertical scroll wins the drawer must not intercept the rest of the drag.
+// -1 hands the gesture to the list, 0 waits, 1 starts dragging the drawer.
+priv fn drag(dx: f64, dy: f64, slop: f64, expanded: u32) -> i32 {
+    let vertical = std.f64.abs(dy)
+    let distance = std.f64.abs(dx)
+    let toward = if expanded == 0 { dx > 0.0 } else { dx < 0.0 }
+    if toward && distance > slop && distance > vertical * 1.4 { return 1 }
+    if vertical > slop { -1 } else { 0 }
+}
+
+priv fn settle(dx: f64, elapsed: f64, slop: f64, density: f64, fraction: f64, expanded: u32) -> u32 {
+    let distance = std.f64.abs(dx)
+    let duration = if elapsed > 1.0 { elapsed } else { 1.0 }
+    if distance > 3.0 * slop && distance / duration > 0.45 * density {
+        return if dx > 0.0 { 1 } else { 0 }
+    }
+    let threshold = if expanded != 0 { 0.65 } else { 0.35 }
+    if fraction > threshold { 1 } else { 0 }
+}
+
+// Limit decode size before allocating a Bitmap. Android's decoder expects
+// powers of two. The small final square crop is performed by Bitmap.
+priv fn image_sample(width: i32, height: i32, thumbnail: u32) -> i32 {
+    if width < 1 || height < 1 || width > 4096 || height > 4096 { return 0 }
+    let limit = if thumbnail != 0 { 288i32 } else { 1024i32 }
+    let side = std.num.max(width, height)
+    let sample = 1i32
+    while side / sample > limit { sample *= 2 }
+    sample
+}
+
+// The station feed runs on a different clock from the UI. Convert only
+// the remaining interval to local time and recheck long shows hourly.
+priv fn snapshot_delay(remaining: i64) -> i64 {
+    if remaining <= 0 { return 10 * 48000 }
+    if remaining >= 3600 * 48000 { return 3600 * 48000 }
+    std.num.clamp(remaining + 4800, 48000i64, 3600 * 48000)
+}
+
+// Called for idle rows only. A negative value selects a single request:
+// -1 metadata, -2 current image, -3 upcoming image. Positive values are
+// absolute local wake ticks. The host sleeps until the earliest deadline.
+priv fn thumbnail(now: i64, expires: i64, retry: i64, current: u32, ready: u32,
+                 distinct_next: u32, attempted: u32) -> i64 {
+    if expires <= now { return -1 }
+    if current != 0 && ready == 0 && retry <= now { return -2 }
+    let wake = if retry > now { std.num.min(expires, retry) } else { expires }
+    if distinct_next != 0 && attempted == 0 {
+        let lead = expires - 5 * 48000
+        if lead <= now { return -3 }
+        wake = std.num.min(wake, lead)
+    }
+    wake
+}
+
+// The service owns the bitmap and socket maps. All metadata retained for
+// a drawer row lives here, including when a prefetched image becomes current.
+@derive(std.Json)
+priv struct Tile {
+    priv title: str = ""
+    priv artist: str = ""
+    priv artwork: str = ""
+}
+
+// A snapshot can fill the entire network buffer with a single label. Bound
+// the copy that gets serialized on each UI update, keeping UTF-8 intact.
+priv fn tile_label(text: str) -> str {
+    if text.len() <= 512 { return text.clone() }
+    let end = 509u64
+    while text.byte(end) & 192 == 128 { end -= 1 }
+    "${text[0..end]}…"
+}
+
+priv fn tile_art(path: str) -> str {
+    if path.len() > 1024 { "" } else { path.clone() }
+}
+
+priv fn tile(track: Tile) -> Tile {
+    Tile { title: tile_label(track.title), artist: tile_label(track.artist), artwork: tile_art(track.artwork) }
+}
+
+@derive(std.Json)
+priv struct SnapshotRow {
+    priv index: u32
+    priv track: Tile = Tile {}
+    priv next: str = ""
+    priv expires: i64 = 0
+    priv retry: i64 = 0
+    priv attempted: bool = false
+}
+
+@derive(std.Json)
+priv struct DrawerEvent {
+    priv index: u32
+    priv kind: str
+    priv path: str = ""
+    priv track: Tile = Tile {}
+    priv next: str = ""
+    priv remaining: i64 = 0
+    priv bytes: u32 = 0
+}
+
+@derive(std.Json)
+priv struct Drawer {
+    priv first: u32
+    priv count: u32
+    priv shown: u32
+    priv now: i64
+    priv cache: Vec<SnapshotRow>
+    priv pending: Vec<u32>
+    priv images: Vec<str>
+    priv live: Option<Tile> = .None
+    priv event: Option<DrawerEvent> = .None
+}
+
+@derive(std.Json)
+priv struct DrawerJob {
+    priv index: u32
+    priv kind: str
+    priv path: str = ""
+}
+
+@derive(std.Json)
+priv struct DrawerView {
+    priv first: u32
+    priv wait: i64
+    priv cache: Vec<SnapshotRow> = []
+    priv cancel: Vec<u32>
+    priv jobs: Vec<DrawerJob> = []
+    priv keep: Vec<str> = []
+    priv tracks: Vec<Tile> = []
+    priv store: str = ""
+}
+
+// Zero-based positions in this service's immutable directory.
+@derive(Copy, std.Json)
+priv struct SidebarRow {
+    priv index: u32
+    priv pending: bool
+    priv expires: i64 = 0
+    priv retry: i64 = 0
+    priv current: bool = false
+    priv ready: bool = false
+    priv next: bool = false
+    priv attempted: bool = false
+}
+
+@derive(std.Json)
+priv struct Sidebar {
+    priv first: u32
+    priv count: u32
+    priv shown: u32
+    priv now: i64
+    priv rows: Vec<SidebarRow>
+}
+
+@derive(std.Json)
+priv struct SidebarPlan {
+    priv first: u32
+    priv end: u32
+    priv discard: Vec<u32> = []
+    priv cancel: Vec<u32> = []
+    priv load: Vec<u32> = []
+    priv current: Vec<u32> = []
+    priv next: Vec<u32> = []
+    priv wait: i64 = 0
+}
+
+priv fn sidebar_plan(input: Sidebar) -> SidebarPlan {
+    let count = std.num.min(input.count, 12u32)
+    let first = std.num.min(input.first, input.count - count)
+    let plan = SidebarPlan { first, end: first + count }
+    let rows = Map.new<u32, SidebarRow>()
+    for row in input.rows {
+        let outside = row.index < first || row.index >= plan.end
+        if outside { plan.discard.push(row.index) }
+        if row.pending && (outside || row.index + 1 == input.shown) { plan.cancel.push(row.index) }
+        if !outside { rows.insert(row.index, row) }
+    }
+    for i in first..plan.end {
+        if i + 1 == input.shown { continue }
+        let .Some(row) = rows.get_view(i) else {
+            plan.load.push(i)
+            continue
+        }
+        if row.pending { continue }
+        let action = thumbnail(input.now, row.expires, row.retry, if row.current { 1 } else { 0 },
+            if row.ready { 1 } else { 0 }, if row.next { 1 } else { 0 }, if row.attempted { 1 } else { 0 })
+        match action {
+            -1 => plan.load.push(i),
+            -2 => plan.current.push(i),
+            -3 => plan.next.push(i),
+            _ => {
+                let wait = (action - input.now + 47) / 48
+                if plan.wait == 0 || wait < plan.wait { plan.wait = wait }
+            },
+        }
+    }
+    plan
+}
+
+// Two thumbnails per row, twelve rows, two MiB total. Negative means
+// reject and retry after 30 seconds; upcoming pictures get one attempt.
+priv fn thumbnail_bytes(size: u32) -> i32 {
+    if size == 0 || size > 2097152 / 24 { -30000 } else { 0 }
+}
+
+priv fn drawer_view(d: Drawer) -> DrawerView {
+    let rows = Map.new<u32, SnapshotRow>()
+    for row in d.cache { rows.insert(row.index, row.clone()) }
+    let store = ""
+    if d.event is .Some(e) {
+        if e.kind == "load" {
+            rows.insert(e.index, SnapshotRow {
+                index: e.index, track: tile(e.track), next: tile_art(e.next),
+                expires: d.now + snapshot_delay(e.remaining),
+            })
+        } else if rows.get_cloned(e.index) is .Some(row) {
+            let delay = thumbnail_bytes(e.bytes)
+            if e.kind == "next" && e.path == row.next {
+                row.attempted = true
+                if delay == 0 { store = row.next.clone() }
+            } else if e.kind == "current" && e.path == row.track.artwork {
+                row.retry = if delay < 0 { d.now - delay.to_i64() * 48 } else { 0 }
+                if delay == 0 { store = row.track.artwork.clone() }
+            }
+            rows.insert(e.index, row)
+        }
+    }
+    let input = Sidebar { first: d.first, count: d.count, shown: d.shown, now: d.now, rows: [] }
+    for index in d.pending {
+        if !rows.contains(index) { input.rows.push(SidebarRow { index, pending: true }) }
+    }
+    for index in rows.keys_view() {
+        let .Some(row) = rows.get_view(index) else { continue }
+        let path = row.track.artwork
+        input.rows.push(SidebarRow {
+            index, pending: d.pending.contains(index), expires: row.expires, retry: row.retry,
+            current: !path.is_empty(), ready: path == store || d.images.contains(path),
+            next: !row.next.is_empty() && path != row.next && !d.images.contains(row.next) && row.next != store,
+            attempted: row.attempted,
+        })
+    }
+    let plan = sidebar_plan(input)
+    let view = DrawerView { first: plan.first, wait: plan.wait, cancel: plan.cancel, store }
+    // Keep the worker queue empty when scrolling. Completions recalculate
+    // priorities using the latest window before handing out either slot.
+    let busy = d.pending.len() - view.cancel.len()
+    for i in plan.current {
+        if busy + view.jobs.len() >= 2 { break }
+        let .Some(row) = rows.get_view(i) else { continue }
+        view.jobs.push(DrawerJob { index: i, kind: "current", path: row.track.artwork.clone() })
+    }
+    for i in plan.load {
+        if busy + view.jobs.len() >= 2 { break }
+        view.jobs.push(DrawerJob { index: i, kind: "load" })
+    }
+    for i in plan.next {
+        if busy + view.jobs.len() >= 2 { break }
+        let .Some(row) = rows.get_view(i) else { continue }
+        view.jobs.push(DrawerJob { index: i, kind: "next", path: row.next.clone() })
+    }
+    for i in plan.first..plan.end {
+        let track = Tile {}
+        if rows.remove(i) is .Some(row) {
+            track = row.track.clone()
+            if !row.track.artwork.is_empty() { view.keep.push(row.track.artwork.clone()) }
+            if !row.next.is_empty() { view.keep.push(row.next.clone()) }
+            view.cache.push(row)
+        }
+        if i + 1 == d.shown {
+            if d.live is .Some(live) { track = tile(live) }
+        }
+        view.tracks.push(track)
+    }
+    view
+}
+
+@export("bl_sidebar")
+pub fn sidebar_json(bytes: [u8], mut out: [u8]) -> i32 {
+    let d = try { std.json.decode_bytes<Drawer>(bytes)? } catch { std.json.Bad { .. } => return 0 }
+    if d.cache.len() > 12 || d.pending.len() > 12 || d.count > 2147483647 ||
+        d.now < 0 || d.now > 9007199254740991 { return 0 }
+    write_projection(std.json.encode(drawer_view(d)), mut out)
+}
+
+test "drawer promotes prefetched art at a track boundary and renders live metadata over the cache" {
+    let d = Drawer { first: 0, count: 2, shown: 2, now: 100, pending: [], images: ["b"],
+        live: .Some(Tile { title: "Playing" }), cache: [SnapshotRow { index: 0, next: "b" }],
+        event: .Some(DrawerEvent { index: 0, kind: "load", remaining: 48000, track: Tile { artwork: "b" } }) }
+    let next = drawer_view(d)
+    assert next.jobs.is_empty() && next.keep == ["b"] && next.wait == 1100
+    assert next.tracks[1].title == "Playing"
+    d.cache = next.cache
+    d.images = []
+    d.event = .Some(DrawerEvent { index: 0, kind: "current", path: "b", bytes: 90000 })
+    let failed = drawer_view(d)
+    assert failed.store.is_empty() && failed.jobs.is_empty() && failed.cache[0].retry > d.now
+}
+
+test "a scroll retires the old jobs and ignores a late bitmap from a previous track" {
+    let d = Drawer { first: 12, count: 24, shown: 13, now: 100, pending: [0, 1], images: [],
+        cache: [SnapshotRow { index: 14, track: Tile { artwork: "new" }, expires: 200 }],
+        event: .Some(DrawerEvent { index: 14, kind: "current", path: "old", bytes: 82944 }) }
+    let view = drawer_view(d)
+    assert view.store.is_empty() && view.cancel.len() == 2 && view.jobs.len() == 2
+    assert view.jobs[0].path == "new" && view.jobs[1].index == 13
+    d.pending = [14, 13]
+    assert drawer_view(d).jobs.is_empty()
+    let title = ""
+    for _i in 0..180 { title.push("波") }
+    assert tile_label(title).len() == 510 && tile_label(title).ends_with("…")
+}
+
+test "scrolling cancels obsolete thumbnail requests and gives the player priority" {
+    let input = Sidebar { first: 20, count: 15, shown: 5, now: 100, rows: [
+        SidebarRow { index: 0, pending: true },
+        SidebarRow { index: 4, pending: true },
+        SidebarRow { index: 5, pending: false, expires: 200, current: true },
+        SidebarRow { index: 6, pending: false, expires: 200, next: true },
+        SidebarRow { index: 7, pending: false, expires: 149 },
+    ] }
+    let plan = sidebar_plan(input)
+    assert plan.first == 3 && plan.end == 15 && plan.discard == [0u32]
+    assert plan.cancel == [0u32, 4] && plan.current == [5u32] && plan.next == [6u32]
+    assert plan.wait == 2 && plan.load.len() == 8
+    assert thumbnail_bytes(144 * 144 * 4) == 0 && thumbnail_bytes(87382) == -30000
+}
+test "vertical scroll, drag direction, fling and partial drawer release" {
+    assert drag(20.0, 18.0, 10.0, 0) == -1
+    assert drag(50.0, 5.0, 10.0, 0) == 1
+    assert drag(50.0, 5.0, 10.0, 1) == 0
+    assert drag(-50.0, 5.0, 10.0, 1) == 1
+    assert settle(40.0, 20.0, 10.0, 2.0, 0.1, 0) == 1
+    assert settle(-40.0, 20.0, 10.0, 2.0, 0.9, 1) == 0
+    assert settle(10.0, 0.0, 10.0, 2.0, 0.3, 0) == 0
+    assert settle(40.0, 500.0, 10.0, 2.0, 0.5, 0) == 1
+    assert settle(-40.0, 500.0, 10.0, 2.0, 0.5, 1) == 0
+}
+
+test "prefetch honors expiry, retry and the one-attempt limit" {
+    assert thumbnail(100, 100, 0, 1, 0, 1, 0) == -1
+    assert thumbnail(100, 300000, 0, 1, 0, 1, 0) == -2
+    assert thumbnail(100, 300000, 1000, 1, 0, 1, 0) == 1000
+    assert thumbnail(100, 300000, 0, 1, 1, 1, 0) == 60000
+    assert thumbnail(60000, 300000, 0, 1, 1, 1, 0) == -3
+    assert thumbnail(60000, 300000, 0, 1, 1, 1, 1) == 300000
+    assert thumbnail(60000, 300000, 0, 1, 1, 0, 0) == 300000
+    assert snapshot_delay(-1) == 480000 && snapshot_delay(1) == 48000
+    assert image_sample(4096, 1024, 1) == 16 && image_sample(4096, 1024, 0) == 4
+    assert image_sample(4097, 100, 1) == 0 && image_sample(-1, -1, 0) == 0
+}

@@ -1,0 +1,209 @@
+namespace bloodlet
+
+// The token stays in the operator process. Codec children receive an
+// empty environment. ClientFetch is single-hop and verifies HTTPS peers.
+priv struct Operator {
+    priv origin: str
+    priv token: str
+    priv dir: str
+}
+
+priv fn operator_config(dir: str, offline: bool) -> Operator needs { std.sys.Env } fails { InvalidConfig } {
+    if offline { return Operator { origin: "", token: "", dir: dir.clone() } }
+    let origin = std.os.env("BLOODLET_ORIGIN") ?? ""
+    if !operator_origin(origin) { fail InvalidConfig { message: "Expected an HTTPS origin or the local runner" } }
+    let token = std.os.env("BLOODLET_PUBLISH_TOKEN") ?? ""
+    if token.len() < 32 || token.trim() != token {
+        fail InvalidConfig { message: "Set BLOODLET_PUBLISH_TOKEN (at least 32 characters)" }
+    }
+    for ch in token.chars() {
+        if ch < 32 || ch > 126 { fail InvalidConfig { message: "Invalid operator token" } }
+    }
+    // Keep plaintext loopback literal, independent of host name resolution.
+    let server = origin.replace("http://localhost", "http://127.0.0.1")
+    Operator { origin: server, token, dir: dir.clone() }
+}
+
+priv fn random_hex() -> str needs { std.sys.Random } fails { InvalidConfig } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch {
+        _ => fail InvalidConfig { message: "System randomness unavailable" },
+    }
+    std.text.to_hex(bytes)
+}
+
+priv fn private_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    try { std.sys.Fs.write_all(fd, bytes)? } catch {
+        std.sys.IoError { kind, path: file } => {
+            std.sys.Fs.close(move fd)?
+            fail std.sys.IoError { kind, path: file }
+        },
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn object_name(kind: str, data: [u8]) -> str {
+    "$kind/${std.enc.hex_str(std.crypto.sha256(data))}"
+}
+
+// HEAD returns a decimal byte length or an empty string on 404. Other
+// methods return a complete JSON document. Never treat a redirect, timeout,
+// malformed response or checksum failure as permission to overwrite.
+priv fn exchange(op: Operator, method: str, path: str, data: [u8]) -> str
+    needs { http.Client } fails { InvalidConfig } {
+    let url = "${op.origin}/internal/$path"
+    let request = match method {
+        "HEAD" => http.ClientRequest.head(url),
+        "GET" => http.ClientRequest.get(url),
+        "PUT" => http.ClientRequest.put(url).with_bytes_body(std.slice.to_vec(data)),
+        "POST" => http.ClientRequest.post(url).with_bytes_body(std.slice.to_vec(data)),
+        _ => fail InvalidConfig { message: "Invalid operator method" },
+    }
+    let limit = if path == "backup" { 134217728u64 } else { 8388608u64 }
+    let signed = try { request.with_bearer(op.token)? } catch {
+        _ => fail InvalidConfig { message: "Invalid operator token" },
+    }
+    let req = signed.with_timeout(http.ClientTimeout { connect_ms: 15000, headers_ms: 300000, total_ms: 300000 })
+        .with_max_response_bytes(limit)
+    let response = try { http.Client.execute(req)? } catch {
+        error => fail InvalidConfig { message: "$method $path: ${error.describe()}" },
+    }
+    let status = response.status
+    if method == "HEAD" {
+        if status == 404 { return "" }
+        let size = response.header("x-size") ?? ""
+        if status == 200 && !size.is_empty() { return size }
+        fail InvalidConfig { message: "$method $path: $status" }
+    }
+    let text = response.text() ?? ""
+    if status < 200 || status >= 300 {
+        let message = std.json.Cursor.new(text).str_or("error", "") ?? ""
+        fail InvalidConfig { message: "$method $path: $status $message" }
+    }
+    if !document(text) { fail InvalidConfig { message: "Invalid response for $path" } }
+    text
+}
+
+priv fn store_object(op: Operator, kind: str, data: [u8]) -> str
+    needs { http.Client } fails { InvalidConfig } {
+    let key = object_name(kind, data)
+    if op.origin.is_empty() { return key }
+    let head = exchange(op, "HEAD", "objects/$key", "")?
+    let size = if head.is_empty() {
+        let reply = exchange(op, "PUT", "objects/$key", data)?
+        std.json.Cursor.new(reply).u64_or("size", 18446744073709551615) ?? 18446744073709551615u64
+    } else { std.num.parse_u64(head) ?? 18446744073709551615u64 }
+    if size != data.len() { fail InvalidConfig { message: "Incomplete publication of $key" } }
+    key
+}
+
+// Verify the entire snapshot before saving a backup or uploading any
+// objects. Hash raw slices so the original release's JSON stays intact.
+priv fn verify_snapshot(input: [u8]) fails { std.json.Bad, InvalidConfig } {
+    let root = std.json.Cursor.new(input)
+    if !document(input) || root.u64_or("version", 0)? != 1 {
+        fail InvalidConfig { message: "Unsupported backup" }
+    }
+    let release = root.field("release")?
+    if object_name("release", release.raw()?) != root.field("revision")?.as_str()? {
+        fail InvalidConfig { message: "Revision mismatch" }
+    }
+    let stations = release.field("stations")?
+    let count = 0u64
+    let channels = root.field("channels")?
+    while true {
+        let .Some(station) = stations.next_elem()? else { break }
+        let .Some(channel) = channels.next_elem()? else { fail InvalidConfig { message: "Missing channel" } }
+        let catalog = channel.field("catalog")?.raw()?
+        if object_name("catalog", catalog) != station.field("key")?.as_str()? {
+            fail InvalidConfig { message: "Catalog mismatch" }
+        }
+        let _plan = channel.field("plan")?
+        count += 1
+    }
+    if count == 0 { fail InvalidConfig { message: "Empty backup" } }
+    if channels.next_elem()?.is_some() { fail InvalidConfig { message: "Unexpected channel" } }
+}
+
+priv fn restore_objects(op: Operator, input: [u8])
+    needs { http.Client } fails { std.json.Bad, InvalidConfig } {
+    verify_snapshot(input)?
+    let root = std.json.Cursor.new(input)
+    let channels = root.field("channels")?
+    while true {
+        let .Some(channel) = channels.next_elem()? else { break }
+        let _key = store_object(op, "catalog", channel.field("catalog")?.raw()?)?
+    }
+    let _release = store_object(op, "release", root.field("release")?.raw()?)?
+}
+
+priv fn run_operator(op: Operator, args: Vec<str>) -> str
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock }
+    fails { std.sys.IoError, std.json.Bad, InvalidConfig, BadMp3 } {
+    let command = args[0]
+    let file = command == "backup" || command == "restore"
+    if args.len() != (if file { 2u64 } else { 1u64 }) {
+        fail InvalidConfig { message: "Expected validate, publish, status, rollback, backup FILE or restore FILE" }
+    }
+    match command {
+        "status" => exchange(op, "GET", "status", "")?,
+        "rollback" => exchange(op, "POST", "rollback", "{}")?,
+        "backup" => {
+            let snapshot = exchange(op, "GET", "backup", "")?
+            verify_snapshot(snapshot)?
+            private_write(args[1], snapshot)?
+            "{\"saved\":${std.json.encode(args[1])}}"
+        },
+        "restore" => {
+            let snapshot = std.sys.Fs.read(args[1])?
+            restore_objects(op, snapshot)?
+            exchange(op, "POST", "restore", snapshot)?
+        },
+        "--local" => {
+            if !local_origin(op.origin) { fail InvalidConfig { message: "Local runner requires loopback" } }
+            let request = std.json.decode_bytes<ImportRequest>(publisher_input()?)?
+            publish_radio(op, request)?
+        },
+        _ => {
+            let config = radio()
+            for i in 0..config.stations.len() {
+                if !config.stations[i].demo { continue }
+                if command != "validate" { fail InvalidConfig { message: "Remove demo stations before publishing" } }
+                // Validate existing local demo files just like real sources.
+                config.stations[i].demo = false
+                config.stations[i].brp = true
+            }
+            publish_radio(op, ImportRequest { config, peaks: Map.new(), prepared: Map.new() })?
+        },
+    }
+}
+
+priv fn operator_cli(args: Vec<str>) -> str
+    needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock }
+    fails { std.sys.IoError, InvalidConfig, BadMp3 } {
+    let dir = ".local/operator-${random_hex()?}"
+    let op = operator_config(dir, args[0] == "validate")?
+    std.sys.Fs.make_dir_all(".local")?
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let result = try { run_operator(op, args)? } catch {
+        std.json.Bad { .. } => {
+            std.sys.Fs.remove_tree(dir)?
+            fail InvalidConfig { message: "Invalid operator data" }
+        },
+        error => {
+            std.sys.Fs.remove_tree(dir)?
+            fail error
+        },
+    }
+    std.sys.Fs.remove_tree(dir)?
+    "$result\n"
+}
+
+test "operator accepts bare origins only and computes immutable object names" {
+    assert operator_origin("https://radio.example.org:8443") && operator_origin("http://127.0.0.1:8787")
+    for origin in ["http://radio.example.org", "http://localhost:80@other", "http://127.0.0.1.other",
+                   "https://a/b", "https://a?", "https://a:0", "https://a:70000", "https://a#b", "https://"] {
+        assert !operator_origin(origin)
+    }
+    assert object_name("art", "abc") == "art/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

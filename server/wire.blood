@@ -1,0 +1,269 @@
+namespace bloodlet
+
+// The recorded BRP profile uses decimal JS-safe ticks, including on native
+// hosts. Reject trailing documents before taking any action on a message.
+priv fn document(bytes: [u8]) -> bool {
+    let c = std.json.Cursor.new(bytes)
+    try { c.skip_value()? } catch { std.json.Bad { .. } => return false }
+    c.at_end()
+}
+
+priv fn token_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+}
+
+priv fn state_message(mut r: Receiver, bytes: [u8], pending: u64, local: u64) -> i32 fails { std.json.Bad } {
+    let msg = std.json.Cursor.new(bytes)
+    // The unsolicited hello carries a null echo. A stale response must
+    // never satisfy the outstanding probe or extend its deadline.
+    if msg.str_or("echo", "")? != "$pending" { return 0 }
+    if msg.field("type")?.as_str()? != "state" { return -1 }
+    msg.field("cut")?.as_null()?
+    let id = msg.field("session")?.as_str()?
+    let rev = msg.field("rev")?.as_u64()?
+    let until = msg.field("until")?.as_u64()?
+    let arrived = msg.field("received")?.as_u64()?
+    let sent = msg.field("sent")?.as_u64()?
+    if id.is_empty() || id.len() > 128 || rev > 9007199254740991 ||
+        until > 9007199254740991 || arrived == 0 || arrived > sent || sent >= until { return -1 }
+    if r.session_len != 0 && (r.revision != rev || r.session_len != id.len()) { return -1 }
+    for i in 0..id.len() {
+        if !token_char(id.byte(i)) || (r.session_len != 0 && r.session[i] != id.byte(i)) { return -1 }
+    }
+    let delay = update_clock(mut r, pending.to_f64(), arrived.to_f64(), sent.to_f64(), local.to_f64(), rev, until)
+    if delay == 0 { return -1 }
+    if r.session_len == 0 {
+        for i in 0..id.len() { r.session[i] = id.byte(i) }
+        r.session_len = id.len()
+    }
+    delay.to_i32()
+}
+
+// -1 reconnect, 0 ignore, positive milliseconds until the next probe.
+@export("bl_state")
+pub fn receive_state(mut r: Receiver, bytes: [u8], pending: u64, local: u64) -> i32 {
+    if bytes.len() > 16384 || !document(bytes) { return -1 }
+    try { state_message(mut r, bytes, pending, local)? } catch { std.json.Bad { .. } => -1 }
+}
+
+// 0 browser, 1 desktop, 2 phone. Preserve the hosts' connection budgets.
+// The first probe starts after the socket upgrade. An unsolicited hello
+// or duplicate response must leave the existing timer alone.
+@export("bl_timeout")
+pub fn timeout_ms(platform: u32, phase: u32) -> u32 {
+    timeout_budget(platform, phase)
+}
+
+priv fn timeout_budget(platform: u32, phase: u32) -> u32 {
+    match phase {
+        0 => match platform { 0 => 3000, 1 => 6000, _ => 7000 },
+        1 => if platform == 0 { 1250 } else { 1800 },
+        2 => if platform == 0 { 3000 } else { 3500 },
+        3 => 5000, // browser ticket
+        4 => 1500, // asynchronous WebCodecs decode
+        // Allow the server to release the cancelled session before
+        // claiming a single listener slot for another station.
+        5 => 250,
+        _ => 0,
+    }
+}
+
+@export("bl_ping")
+pub fn send_ping(mut r: Receiver, tick: u64, platform: u32) -> u32 {
+    if r.outstanding != 0 || tick > 9007199254740991 { return 0 }
+    r.outstanding = tick + 1
+    timeout_ms(platform, 1)
+}
+
+@export("bl_pong")
+pub fn receive_reply(mut r: Receiver, bytes: [u8], tick: u64) -> i32 {
+    if r.outstanding == 0 { return 0 }
+    if tick > 9007199254740991 || tick + 1 < r.outstanding { return -1 }
+    let delay = receive_state(mut r, bytes, r.outstanding - 1, tick)
+    if delay > 0 { r.outstanding = 0 }
+    delay
+}
+
+@export("bl_session")
+pub fn session_id(r: Receiver, mut out: [u8]) -> u32 {
+    copy_session(r, mut out)
+}
+
+priv fn copy_session(r: Receiver, mut out: [u8]) -> u32 {
+    if out.len() < r.session_len { return 0 }
+    for i in 0..r.session_len { out[i] = r.session[i] }
+    r.session_len.to_u32()
+}
+
+// Project one HTTP read as [at, revision, count, warm]. A full queue
+// sleeps until its low water mark instead of periodically polling.
+@export("bl_read_plan")
+pub fn read_plan(mut r: Receiver, local: u64, mut out: [u64]) -> i32 {
+    prepare_read(mut r, local, mut out)
+}
+
+priv fn prepare_read(mut r: Receiver, local: u64, mut out: [u64]) -> i32 {
+    if out.len() < 4 || r.probes == 0 { return -1 }
+    let tick = local.to_f64() + r.offset
+    if tick < 0.0 || tick >= r.until.to_f64() { return -1 }
+    let now = tick.to_u64()
+    let count = plan_packets(mut r, now)
+    if count < 0 { return -1 }
+    if count == 0 { return read_delay(r, now).to_i32() }
+    out[0] = r.at.to_u64()
+    out[1] = r.revision
+    out[2] = count.to_u64()
+    out[3] = r.warm.to_u64()
+    0
+}
+
+// One pending read at a time. Leave the low-level numeric plan available
+// to library users. All three applications send this same ASCII query.
+@export("bl_music")
+pub fn request_query(mut r: Receiver, local: u64, mut out: [u8]) -> i32 {
+    prepare_query(mut r, local, mut out)
+}
+
+priv fn prepare_query(mut r: Receiver, local: u64, mut out: [u8]) -> i32 {
+    if r.reading != 0 || r.block_samples != 0 || local > 9007199254740991 || out.len() < 64 { return -1 }
+    let p = [0u64; 4]
+    let delay = prepare_read(mut r, local, mut p)
+    if delay != 0 { return delay }
+    let query = "at=${p[0]}&rev=${p[1]}&count=${p[2]}&warm=${p[3]}"
+    if query.len() >= out.len() { return -1 }
+    for i in 0..query.len() { out[i] = query.byte(i) }
+    out[query.len()] = 0
+    r.reading = 1
+    0
+}
+
+@export("bl_wait")
+pub fn wait_ms(r: Receiver, now: u64) -> u32 {
+    read_delay(r, now)
+}
+
+priv fn read_delay(r: Receiver, now: u64) -> u32 {
+    if r.next <= now || r.next - now <= 96000 { return 0 }
+    std.num.min(3000u64, (r.next - now - 96000 + 47) / 48).to_u32()
+}
+
+priv fn cue_message(mut r: Receiver, bytes: [u8], length: u64) -> u32 fails { std.json.Bad } {
+    let msg = std.json.Cursor.new(bytes)
+    let rev = msg.field("rev")?.as_u64()?
+    let start = msg.field("start")?.as_u64()?
+    let samples = msg.field("samples")?.as_u64()?
+    let skip = msg.field("skip")?.as_u64()?
+    let first = msg.field("first")?.as_u64()?
+    let count = msg.field("count")?.as_u64()?
+    let size = msg.field("bytes")?.as_u64()?
+    if rev > 9007199254740991 || start > 9007199254740991 || first > 9007199254740991 { return 0 }
+    validate_cue(mut r, rev, start, samples, skip, first, count, size, length)
+}
+
+@export("bl_cue_header")
+pub fn cue_header(mut r: Receiver, bytes: [u8], length: u64) -> u32 {
+    parse_cue(mut r, bytes, length)
+}
+
+priv fn parse_cue(mut r: Receiver, bytes: [u8], length: u64) -> u32 {
+    if bytes.len() > 16384 || length > 60000 || !document(bytes) { return 0 }
+    let action = try { cue_message(mut r, bytes, length)? } catch { std.json.Bad { .. } => 0 }
+    if action != 0 { r.reading = 0 }
+    action
+}
+
+// Applications keep the read reserved through asynchronous decoding. The
+// lower-level cue and schedule exports stay independent for BRP library users.
+@export("bl_begin_block")
+pub fn begin_block(mut r: Receiver, cue: [u8], length: u64) -> u32 {
+    reserve_block(mut r, cue, length)
+}
+
+priv fn reserve_block(mut r: Receiver, cue: [u8], length: u64) -> u32 {
+    if r.reading != 1 || r.block_samples != 0 { return 0 }
+    let action = parse_cue(mut r, cue, length)
+    if action != 0 { r.block_samples = (length / 400 * 1920).to_u32() }
+    action
+}
+
+@export("bl_finish_block")
+pub fn finish_block(mut r: Receiver, samples: u32, now: f64, device: f64, latency: f64) -> i32 {
+    complete_block(mut r, samples, now, device, latency)
+}
+
+priv fn complete_block(mut r: Receiver, samples: u32, now: f64, device: f64, latency: f64) -> i32 {
+    if samples == 0 || samples != r.block_samples { return -1 }
+    r.block_samples = 0
+    place_block(mut r, now, device, latency).to_i32()
+}
+
+test "a music read owns its decoder until one complete block or a fresh join" {
+    let r = Receiver { probes: 1, revision: 1, until: 500000 }
+    let query = [0u8; 64]
+    let cue = r#"{"rev":1,"start":100000,"samples":180000,"skip":312,"first":0,"count":58,"bytes":400}"#
+    assert begin_block(mut r, cue, 23200) == 0
+    assert request_query(mut r, 100000, mut query) == 0
+    assert begin_block(mut r, cue, 23200) == 2
+    assert begin_block(mut r, cue, 23200) == 0
+    assert request_query(mut r, 100001, mut query) == -1
+    assert finish_block(mut r, 1920, 100001.0, 0.0, 0.0) == -1 && r.next == 0
+    assert finish_block(mut r, 58 * 1920, 100001.0, 0.0, 0.0) == 1
+    assert finish_block(mut r, 58 * 1920, 100001.0, 0.0, 0.0) == -1
+    assert request_query(mut r, 200000, mut query) == 0
+    begin_sync(mut r)
+    assert begin_block(mut r, cue, 23200) == 0 && r.block_samples == 0
+}
+
+test "a receiver serializes probes and reads, ignores stale replies and resets on rejoin" {
+    let r = Receiver {}
+    let msg = r#"{"type":"state","echo":"0","rev":1,"cut":null,"received":1000,"sent":1000,"until":200000,"session":"abc-1"}"#
+    let query = [0u8; 64]
+    assert request_query(mut r, 0, mut query) == -1
+    assert send_ping(mut r, 0, 0) == 1250 && send_ping(mut r, 1, 0) == 0
+    assert receive_reply(mut r, r#"{"echo":null}"#, 5) == 0
+    assert receive_reply(mut r, msg, 10) == 250 && receive_reply(mut r, msg, 11) == 0
+    assert request_query(mut r, 10, mut query) == 0
+    let expected = "at=1005&rev=1&count=58&warm=1"
+    assert std.text.from_utf8_slice(query[0..expected.len()])? == expected && query[expected.len()] == 0
+    assert request_query(mut r, 11, mut query) == -1
+    assert send_ping(mut r, 20, 2) == 1800 && receive_reply(mut r, msg, 21) == 0
+    begin_sync(mut r)
+    assert r.reading == 0 && send_ping(mut r, 100, 1) == 1800
+    assert receive_reply(mut r, msg.replace("\"0\"", "\"100\""), 49000) == -1
+}
+
+@export("bl_first_packet")
+pub fn first_packet(r: Receiver) -> u64 { r.first }
+
+@export("bl_revision")
+pub fn revision(r: Receiver) -> u64 { r.revision }
+
+test "control messages bind the clock to one session until reconnect" {
+    let r = Receiver {}
+    let hello = r#"{"echo":null}"#
+    let msg = r#"{"type":"state","echo":"100","rev":1,"cut":null,"received":1000,"sent":1000,"until":200000,"session":"abc-1"}"#
+    assert receive_state(mut r, hello, 100, 110) == 0
+    assert receive_state(mut r, msg, 99, 110) == 0
+    assert receive_state(mut r, msg, 100, 110) == 250
+    let other = msg.replace("abc-1", "abc-2")
+    assert receive_state(mut r, other, 100, 110) == -1
+    assert receive_state(mut r, msg.replace("null", "0"), 100, 110) == -1
+    assert receive_state(mut r, msg.replace("abc-1", "a b"), 100, 110) == -1
+    assert receive_state(mut r, msg.replace("200000", "9007199254740992"), 100, 110) == -1
+    assert r.probes == 1
+    begin_sync(mut r)
+    assert receive_state(mut r, other, 100, 110) == 250
+}
+
+test "wire cues require one complete message and an exact payload" {
+    let r = Receiver { probes: 1, revision: 1, until: 500000 }
+    let out = [0u64; 4]
+    assert read_plan(mut r, 109600, mut out) == 0
+    let header = r#"{"rev":1,"start":100000,"samples":180000,"skip":312,"first":2,"count":58,"bytes":400,"title":"Music"}"#
+    assert cue_header(mut r, header, 23199) == 0
+    assert cue_header(mut r, "$header {}", 23200) == 0
+    assert cue_header(mut r, header.replace("58", "58.5"), 23200) == 0
+    assert cue_header(mut r, header, 23200) == 2 && first_packet(r) == 2
+    r.next = 250000
+    assert read_plan(mut r, 106000, mut out) == 1000
+}

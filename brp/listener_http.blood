@@ -1,0 +1,89 @@
+namespace bloodlet
+
+// Basic uses the UTF-8 bytes entered by the listener on both platforms.
+@export("bl_basic")
+pub fn basic_header(user: [u8], password: [u8], mut out: [u8]) -> i32 {
+    make_basic(user, password, mut out)
+}
+
+priv fn make_basic(user: [u8], password: [u8], mut out: [u8]) -> i32 {
+    if user.is_empty() || password.is_empty() || user.len() + password.len() > 6137 { return 0 }
+    let name = std.text.from_utf8_slice(user) ?? ""
+    let secret = std.text.from_utf8_slice(password) ?? ""
+    if name.trim().is_empty() || name.contains(":") || secret.is_empty() { return 0 }
+    let value = std.enc.base64_str("$name:$secret", .Standard)
+    write_projection("Basic $value", mut out)
+}
+
+// A comma inside another scheme's quoted realm is not a new challenge.
+@export("bl_challenge")
+pub fn basic_challenge(header: [u8]) -> u32 { has_basic(header) }
+
+priv fn has_basic(header: [u8]) -> u32 {
+    let quoted = false
+    let escaped = false
+    let start = true
+    for i in 0..header.len() {
+        let b = header[i]
+        if escaped {
+            escaped = false
+            continue
+        }
+        if quoted && b == 92 {
+            escaped = true
+            continue
+        }
+        if b == 34 {
+            quoted = !quoted
+            start = false
+            continue
+        }
+        if quoted { continue }
+        if b == 44 {
+            start = true
+            continue
+        }
+        if !start || b == 32 || b == 9 { continue }
+        start = false
+        if i + 5 > header.len() { continue }
+        let matched = true
+        for j in 0..5 {
+            if (header[i+j] | 32) != "basic".byte(j) { matched = false }
+        }
+        if matched && (i+5 == header.len() || header[i+5] == 32 || header[i+5] == 9) { return 1 }
+    }
+    0
+}
+
+// Both native players use the same path allowlist and byte ceilings.
+@export("bl_resource_limit")
+pub fn resource_limit(bytes: [u8]) -> u32 { path_limit(bytes) }
+
+priv fn path_limit(bytes: [u8]) -> u32 {
+    if bytes.len() > 4096 { return 0 }
+    let path = std.text.from_utf8_slice(bytes) ?? ""
+    if path == "/api/stations" { return 524288 }
+    if path == "/api/me" { return 16384 }
+    if !path.starts_with("/api/stations/") { return 0 }
+    for i in 14u64..path.len() {
+        if path.byte(i) != 47 { continue }
+        let id = path[14..i]
+        if !slug(id, 128) { return 0 }
+        if path[i..path.len()] == "/now?schedule=1" { return 65536 }
+        if artwork_path(id, path) { return 2097152 }
+        return 0
+    }
+    0
+}
+
+test "native listener requests are bounded and challenges respect quoted realms" {
+    let out = [0u8; 64]
+    assert basic_header("u", "p", mut out) == 10
+    assert basic_header("a:b", "p", mut out) == 0
+    assert basic_challenge("Bearer realm=\"a, Basic x\"") == 0
+    assert basic_challenge("Bearer realm=\"a,b\", bAsIc realm=\"x\"") == 1
+    assert resource_limit("/api/stations/song/art/one") == 2097152
+    assert resource_limit("/api/stations/song/now?schedule=1") == 65536
+    assert resource_limit("/api/stations/song/art/../me") == 0
+    assert resource_limit("//host/api/stations") == 0
+}

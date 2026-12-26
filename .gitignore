@@ -1,6 +1,7 @@
 # Per-machine settings, generated code and private state
 .local/
 .blood/
+blood-publish-*/
 .wrangler/
 node_modules/
 __pycache__/

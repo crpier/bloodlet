@@ -1,0 +1,26 @@
+namespace bloodlet
+
+// Keep budget instrumentation off both device threads. Exercise the same
+// helpers as the ABI entry points, with buffers owned by the caller.
+@budget(max_heap_allocs: 0)
+priv fn audio_cycle(mut q: Delivery, mut ring: [f32], pcm: [f32], mut out: [f32], now: u64) -> u64 {
+    let at = output_tick(q.cursor, now)
+    let _reset = realign_pcm(mut ring, q.cursor, at)
+    if queue_pcm(mut q, mut ring, at, at, pcm) == 0 { return 0 }
+    render_pcm(mut ring, at, 0.5, mut out)
+    advance_delivery(mut q, at, out.len() / 2)
+}
+
+test "audio queue, clock correction, render and delivery allocate no heap storage" {
+    let q = Delivery {}
+    let ring = [0.0f32; 4096]
+    let pcm = [1.0f32; 960]
+    let out = [0.0f32; 960]
+    // First write straddles the ring boundary. Then jitter, a skipped
+    // interval and a complete reset exercise both clock correction paths.
+    for now in [2000u64, 2485, 4200, 50000] {
+        assert audio_cycle(mut q, mut ring, pcm, mut out, now) == 480
+        assert out[0] == 0.5 && out[959] == 0.5 && q.count == 0
+    }
+    assert q.cursor == 50480
+}

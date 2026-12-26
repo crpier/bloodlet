@@ -1,16 +1,3 @@
 <resources>
-    <string name="connecting">Connecting…</string>
-    <string name="bad_login">Check your username and password.</string>
-    <string name="server_error">Couldn’t open this Bloodlet server.</string>
-    <string name="no_stations">No BRP stations are available.</string>
     <string name="stations">Stations</string>
-    <string name="station_picker">Stations: %1$s</string>
-    <string name="close_stations">Close stations</string>
-    <string name="playing">Playing</string>
-    <string name="cover">Cover: %1$s</string>
-    <string name="show_password">Show</string>
-    <string name="hide_password">Hide</string>
-    <string name="remember">Stay signed in</string>
-    <string name="expired">Please sign in again.</string>
-    <string name="save_failed">Signed in for now. Android couldn’t save your login.</string>
 </resources>

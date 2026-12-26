@@ -7,7 +7,6 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
-import kotlin.math.abs
 
 // Drag from anywhere on the player, including the cover. The system keeps
 // its edge gestures, and vertical movement stays with the two scroll views.
@@ -20,13 +19,7 @@ internal class StationDrawer(
 ) : FrameLayout(player.context) {
     private val scrim = View(context)
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
-    private var startX = 0f
-    private var startY = 0f
-    private var startTime = 0L
-    private var startOffset = 0f
-    private var offset = 0f
-    private var horizontal = false
-    private var expanded = false
+    private val gesture = Core.gesture()
     private var animation: ValueAnimator? = null
     private var unregister: (() -> Unit)? = null
 
@@ -39,13 +32,13 @@ internal class StationDrawer(
         panel.isClickable = true
         panel.accessibilityPaneTitle = context.getString(R.string.stations)
         addView(panel, panelWidth, -1)
-        position(0f)
+        position()
     }
 
-    private fun position(pixels: Float) {
-        offset = pixels.coerceIn(0f, panelWidth.toFloat())
+    private fun position() {
+        val offset = gesture.getFloat(0)
         panel.translationX = offset - panelWidth
-        scrim.alpha = offset / panelWidth
+        scrim.alpha = gesture.getFloat(4)
         val showing = offset > 0
         val state = if (showing) VISIBLE else INVISIBLE
         if (panel.visibility == state && scrim.visibility == state) return
@@ -68,63 +61,29 @@ internal class StationDrawer(
         unregister = null
     }
 
-    fun open() = settle(true)
-    fun close(): Boolean {
-        if (offset == 0f && !expanded) return false
-        settle(false)
+    fun open() { move(10) }
+    fun close() = move(11)
+
+    private fun move(action: Int, x: Float = 0f, y: Float = 0f, time: Long = 0): Boolean {
+        val effect = Core.swipe(gesture, action, panelWidth, slop, resources.displayMetrics.density, x, y, time)
+        if (effect == 0) return false
+        if (effect != 3) animation?.cancel()
+        position()
+        if (effect == 2) animation = ValueAnimator.ofFloat(gesture.getFloat(0), gesture.getFloat(8)).apply {
+            duration = gesture.getInt(12).toLong()
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { move(12, it.animatedValue as Float) }
+            start()
+        }
         return true
     }
 
-    private fun settle(open: Boolean) {
-        expanded = open
-        animation?.cancel()
-        // Block taps on the underlying controls before the first animation frame.
-        if (open && offset == 0f) position(1f)
-        val target = if (open) panelWidth.toFloat() else 0f
-        animation = ValueAnimator.ofFloat(offset, target).apply {
-            duration = (90 + 150 * abs(target - offset) / panelWidth).toLong()
-            interpolator = DecelerateInterpolator(1.6f)
-            addUpdateListener { position(it.animatedValue as Float) }
-            start()
-        }
-    }
-
-    override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                startX = event.x
-                startY = event.y
-                startTime = event.eventTime
-                startOffset = offset
-                horizontal = true
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> horizontal = false
-            MotionEvent.ACTION_MOVE -> if (horizontal) {
-                val dx = event.x - startX
-                val dy = abs(event.y - startY)
-                if (abs(dx) > slop && abs(dx) > dy * 1.4f && (if (expanded) dx < 0 else dx > 0)) {
-                    animation?.cancel()
-                    position(startOffset + dx)
-                    return true
-                }
-                if (dy > slop) horizontal = false
-            }
-        }
-        return false
-    }
+    override fun onInterceptTouchEvent(event: MotionEvent) =
+        move(event.actionMasked, event.x, event.y, event.eventTime)
 
     @android.annotation.SuppressLint("ClickableViewAccessibility") // Only handles drags; buttons handle taps.
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val dx = event.x - startX
-        when (event.actionMasked) {
-            MotionEvent.ACTION_MOVE -> position(startOffset + dx)
-            MotionEvent.ACTION_UP -> {
-                val elapsed = (event.eventTime - startTime).coerceAtLeast(1)
-                val fling = abs(dx) > 3 * slop && abs(dx) / elapsed > .45f * resources.displayMetrics.density
-                settle(if (fling) dx > 0 else offset > panelWidth * (if (expanded) .65f else .35f))
-            }
-            MotionEvent.ACTION_CANCEL -> settle(expanded)
-        }
+        move(event.actionMasked, event.x, event.y, event.eventTime)
         return true
     }
 

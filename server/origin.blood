@@ -1,0 +1,32 @@
+namespace bloodlet
+
+priv fn local_origin(origin: str) -> bool {
+    for base in ["http://localhost", "http://127.0.0.1"] {
+        if origin == base || origin.starts_with("$base:") { return true }
+    }
+    false
+}
+
+priv fn operator_origin(origin: str) -> bool {
+    if !origin.starts_with("https://") && !local_origin(origin) { return false }
+    let start = if origin.starts_with("https://") { 8u64 } else { 7u64 }
+    if origin.len() <= start || origin.len() > 270 { return false }
+    let label = 0u64
+    for i in start..origin.len() {
+        let b = origin.byte(i)
+        if b == 46 || b == 58 {
+            if label == 0 || origin.byte(i - 1) == 45 { return false }
+            if b == 58 {
+                let port = origin[i + 1..origin.len()]
+                let n = std.num.parse_u64(port) ?? 0
+                return n > 0 && n <= 65535 && port == "$n"
+            }
+            label = 0
+            continue
+        }
+        if !token_char(b) || (b == 45 && label == 0) { return false }
+        label += 1
+        if label > 63 { return false }
+    }
+    label > 0 && !origin.ends_with("-")
+}

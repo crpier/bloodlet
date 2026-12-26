@@ -1,5 +1,5 @@
 import {execFileSync} from "node:child_process";
-import {existsSync, mkdirSync,readFileSync,copyFileSync} from "node:fs";
+import {existsSync, mkdirSync,mkdtempSync,readFileSync,copyFileSync,rmSync} from "node:fs";
 import {homedir} from "node:os";
 import {build} from "esbuild";
 
@@ -13,28 +13,27 @@ if (!env.BLOOD_WASM_LD && !env.PATH.split(":").some(dir => existsSync(`${dir}/wa
   env.BLOOD_WASM_LD = `${rust("--print", "sysroot")}/lib/rustlib/${host}/bin/gcc-ld/wasm-ld`;
 }
 // Blood builds share a compiler store; run them one at a time.
+for (const cwd of [".","interface"])
+  execFileSync(blood, ["pkg","fetch"], {stdio:"inherit",env,cwd});
 execFileSync(blood, ["build", "--release", "-o", ".local/publisher"], {stdio: "inherit", env});
 execFileSync(blood, ["build", "bloodlet", "--release", "--target", "wasm32-unknown-unknown",
   "--emit", "cdylib", "-o", ".local/station.wasm"], {stdio: "inherit", env});
 execFileSync(blood, ["build", "directory", "--release", "--target", "wasm32-unknown-unknown",
   "--emit", "cdylib", "-o", "../.local/directory.bin"], {stdio:"inherit",env,cwd:"interface"});
-copyFileSync(".local/station.wasm",".local/player.bin");
+// Only link browser modules into the downloadable Wasm. Keep operator
+// configuration and Worker code out of the browser package by construction.
+const web=mkdtempSync(".local/web-");
+try {
+  copyFileSync("../brp/package.blood.in",`${web}/package.blood`);
+  for (const part of ["clock","listener","listener_abi","client","engine","receiver","wire","metadata","visuals","player","print","identity","console","editor","browser","document","dom","grid","radio"])
+    copyFileSync(`${part}.blood`,`${web}/${part}.blood`);
+  execFileSync(blood,["build","bloodlet","--release","--opt","s","--target","wasm32-unknown-unknown",
+    "--emit","cdylib","-o","../player.bin"],{stdio:"inherit",env,cwd:web});
+} finally {rmSync(web,{recursive:true,force:true});}
 copyFileSync("node_modules/@fontsource-variable/manrope/files/manrope-latin-wght-normal.woff2",".local/font.bin");
-// The Blood layout is static. Include it in the first HTML response so
-// navigation doesn't wait for the browser to download and start Wasm.
-const {instance}=await WebAssembly.instantiate(readFileSync(".local/station.wasm"));
-const core=instance.exports;
-core.__wasm_call_ctors();
-const capacity=16384,ptr=core.blood_alloc(capacity,16);
-const size=Number(core.bl_layout(ptr,capacity));
-if (!size) throw Error("Player layout failed");
-const layout=new TextDecoder().decode(new Uint8Array(core.memory.buffer,ptr,size));
-core.blood_free(ptr,capacity);
 await build({entryPoints: ["worker/index.ts"], outfile: ".local/worker.mjs",
   bundle: true, format: "esm", external: ["*.wasm", "*.bin"],
   plugins:[{name:"web-host",setup(b) {
-    b.onLoad({filter:/\/web\/index\.html$/},args=>({loader:"text",
-      contents:readFileSync(args.path,"utf8").replace("<!--layout-->",()=>layout)}));
     b.onLoad({filter:/\/web\/[^/]+\.js$/},args=>({loader:"text",contents:readFileSync(args.path,"utf8")}));
   }}],
-  loader: {".css": "text", ".html": "text", ".flac":"binary"}});
+  loader: {".css": "text", ".flac":"binary"}});

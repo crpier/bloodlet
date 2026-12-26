@@ -3,19 +3,17 @@ package org.bloodlet.radio
 import android.app.*
 import android.content.*
 import android.graphics.Bitmap
-import android.graphics.drawable.Icon
 import android.media.*
 import android.media.session.MediaSession
-import android.media.session.PlaybackState
 import android.os.*
-import okhttp3.Call
 
-internal class RadioService : Service() {
+@Suppress("unused") // Private callbacks invoked by the Blood service binding.
+internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener, Runnable {
     inner class Local : Binder() { val radio get() = this@RadioService }
     override fun onBind(intent: Intent) = Local()
     override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
         if (intent?.action == "pause") action(PAUSE)
-        if (playing == null) stopSelf(id)
+        if (!playing) stopSelf(id)
         return START_NOT_STICKY
     }
 
@@ -25,264 +23,148 @@ internal class RadioService : Service() {
         const val RESUME = 2
         const val PREVIEW = 4
         const val SELECT = 5
-        private const val INIT = 6
+        private const val INITIAL = 7
+        private const val REOPEN = 8
+        private const val FOCUS = 9
     }
 
     var changed: (() -> Unit)? = null
     var server: Endpoint? = null
         private set
-    var directory = Directory(emptyList(), false)
+    var count = 0
         private set
-    var shown: Station? = null
+    var optional = false
         private set
-    var playing: Station? = null
+    var shown = 0
         private set
-    var notice = ""
+    private var playing = false
+    var model = byteArrayOf()
         private set
-    val schedule get() = schedules[shown?.id]
+    var offset = 0L
+        private set
     val covers = mutableMapOf<String, Bitmap>()
-    private val loads = mutableMapOf<String, Call>()
-    private val schedules = mutableMapOf<String, Schedule>()
-    private val subscriptions = mutableMapOf<String, Feed>()
-    private val listener = Core.listener()
+    private val loads = mutableMapOf<String, SocketIO>()
+    private val subscriptions = mutableMapOf<Int, Feed>()
+    var listener = 0L
+        private set
+    private var serial = 0
     private var connection: Playback? = null
-    private var generation = 0
-    private var attempts = 0
-    private var started = false
-    private var audible = false
     private var focusHeld = false
-    private var resumeFocus = false
     private lateinit var media: MediaSession
     private lateinit var lock: PowerManager.WakeLock
-    private val renew = object : Runnable {
-        override fun run() {
-            if (playing == null) return
-            lock.acquire(120000)
-            main.postDelayed(this, 60000)
-        }
-    }
-    private val audio by lazy { getSystemService(AudioManager::class.java) }
-    private val focus by lazy {
-        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(music)
-            .setWillPauseWhenDucked(true).setOnAudioFocusChangeListener({ change ->
-                when (change) {
-                    AudioManager.AUDIOFOCUS_GAIN -> if (resumeFocus) action(RESUME)
-                    AudioManager.AUDIOFOCUS_LOSS -> action(PAUSE)
-                    else -> if (playing != null) action(PAUSE, transient = true)
-                }
-            }, main).build()
+    private lateinit var focus: AudioFocusRequest
+    private val handler = main
+    override fun run() = Core.renew(this, listener)
+    override fun onAudioFocusChange(change: Int) = action(FOCUS, change)
+    private fun attach(wake: PowerManager.WakeLock, request: AudioFocusRequest, session: MediaSession) {
+        lock = wake
+        focus = request
+        media = session
     }
     private val noisy = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) { action(PAUSE) }
     }
     override fun onCreate() {
         super.onCreate()
-        lock = getSystemService(PowerManager::class.java)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Bloodlet:radio")
-        lock.setReferenceCounted(false)
         val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisy, filter, RECEIVER_NOT_EXPORTED)
         else registerReceiver(noisy, filter)
-        getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel("radio", "Radio playback", NotificationManager.IMPORTANCE_LOW))
-        media = MediaSession(this, "Bloodlet")
-        media.setCallback(object : MediaSession.Callback() {
+        check(Core.attach(this, handler, object : MediaSession.Callback() {
             override fun onPlay() = action(RESUME)
             override fun onPause() = action(PAUSE)
             override fun onStop() = action(PAUSE)
-        }, main)
+        }))
     }
 
     fun connect(connection: Connection) {
         disconnect()
         val endpoint = connection.endpoint
-        val list = connection.directory
         server = endpoint
-        directory = list
-        Core.action(listener, INIT, list.stations.size)
-        val prefs = getSharedPreferences("listener", MODE_PRIVATE)
-        val last = if (prefs.getString("origin", null) == endpoint.origin) prefs.getString("last", null) else null
-        prefs.edit().putString("origin", endpoint.origin).putString("last", last)
-            .putBoolean("guest", endpoint.guest && connection.saved == null)
-            .putString("login", connection.saved).apply()
-        val index = list.stations.indexOfFirst { it.id == last }.coerceAtLeast(0)
-        action(PREVIEW, index + 1)
+        count = connection.count
+        optional = connection.optional
+        listener = Core.create(connection.ticket, this, endpoint.origin, connection.saved,
+            endpoint.guest, connection.forget).also { check(it != 0L) }
+        action(INITIAL, connection.initial)
     }
 
-    fun resumeOnOpen() {
-        // Preserve the active stream, focus interruptions and explicit denials.
-        // Blood resumes the audible station even when another is previewed.
-        if (playing == null && shown != null && !resumeFocus && notice.isEmpty()) action(RESUME)
-    }
+    fun resumeOnOpen() = action(REOPEN)
 
     fun disconnect() {
-        stop()
+        if (listener != 0L) Core.destroy(this, listener, focusHeld)
+        listener = 0L
+        model = byteArrayOf()
+        offset = 0L
         subscriptions.values.forEach { it.close() }
         subscriptions.clear()
-        schedules.clear()
         loads.values.forEach { it.cancel() }
         loads.clear()
         covers.clear()
         server = null
-        shown = null
-        playing = null
-        directory = Directory(emptyList(), false)
-        notice = ""
-        Core.action(listener, INIT, 0)
-        media.isActive = false
-        media.setMetadata(null)
+        shown = 0
+        playing = false
+        count = 0
+        optional = false
     }
 
-    private fun stop(keepFocus: Boolean = false) {
-        generation++
+    private fun closeStream() {
         connection?.close()
         connection = null
-        audible = false
-        started = false
-        attempts = 0
-        resumeFocus = keepFocus
-        if (focusHeld && !keepFocus) {
-            audio.abandonAudioFocusRequest(focus)
-            focusHeld = false
+    }
+
+    fun action(kind: Int, value: Int = 0) { step(kind, value) }
+
+    private fun step(event: Int, value: Int, status: Int = 0, data: ByteArray? = null): Int {
+        if (listener == 0L) return 0
+        val result = Core.step(this, listener, event, value, status, focusHeld, ticks(), Math.random(), data)
+        return if (result < 0) step(-result, 0) else result
+    }
+
+    private fun project(seq: Int, display: Int, active: Boolean, delta: Long, view: ByteArray) {
+        serial = seq
+        shown = display
+        playing = active
+        model = view
+        offset = delta
+    }
+    private fun changed() { changed?.invoke() }
+    private fun watch(id: Int, station: ByteArray?) {
+        subscriptions.remove(id)?.close()
+        if (station != null) subscriptions[id] = Feed(checkNotNull(server), station) { code, body ->
+            step(12, id, code, body)
+        }.also { it.start() }
+    }
+    private fun schedule(seq: Int, delay: Int, station: ByteArray) {
+        val owner = listener
+        val open = Runnable {
+            if (listener == owner && serial == seq) connection = Playback(checkNotNull(server), station,
+                ready = { if (listener == owner) step(10, seq) },
+                failed = { if (listener == owner) step(11, seq, it) }).also { it.start() }
         }
-        main.removeCallbacks(renew)
-        if (lock.isHeld) lock.release()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (delay == 0) open.run() else main.postDelayed(open, delay.toLong())
     }
-
-    fun action(kind: Int, value: Int = 0, transient: Boolean = false) {
-        val previous = playing
-        val state = Core.action(listener, kind, value)
-        shown = directory.stations.getOrNull((state ushr 32).toInt() - 1)
-        playing = directory.stations.getOrNull(state.toInt() - 1)
-        if (playing != previous || kind == PAUSE) {
-            stop(transient)
-            notice = ""
-            if (playing != null) {
-                try {
-                    startForegroundService(Intent(this, RadioService::class.java))
-                    media.isActive = true
-                    updateMedia()
-                } catch (_: IllegalStateException) {
-                    return error("Open Bloodlet to resume playback.")
-                }
-                focusHeld = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-                if (!focusHeld) return error("Audio is in use.")
-                renew.run()
-                open()
-            } else updateMedia()
-        }
-        watch()
-        changed?.invoke()
-    }
-
-    private fun error(message: String) {
-        action(PAUSE)
-        notice = message
-        changed?.invoke()
-    }
-
-    private fun open() {
-        val station = playing ?: return
-        val seq = ++generation
-        connection = Playback(checkNotNull(server), station, ready = {
-            if (generation == seq) {
-                audible = true
-                started = true
-                attempts = 0
-                notice = ""
-                getSharedPreferences("listener", MODE_PRIVATE).edit().putString("last", station.id).apply()
-                updateMedia()
-                changed?.invoke()
+    private fun removeCover(key: ByteArray) { covers.remove(key.decodeToString()) }
+    private fun cancelCover(key: ByteArray) { loads.remove(key.decodeToString())?.cancel() }
+    private fun loadCover(key: ByteArray) {
+        val path = key.decodeToString()
+        lateinit var call: SocketIO
+        call = checkNotNull(server).cover(path) { image ->
+            if (loads.remove(path, call)) {
+                if (image != null) covers[path] = image
+                step(13, 0, if (image == null) 0 else 1, key)
             }
-        }, failed = { code ->
-            if (generation == seq) {
-                connection = null
-                audible = false
-                val delay = Core.retry(code, started, attempts++, Math.random())
-                if (delay < 0) error(when (code) {
-                    429 -> "Listener limit reached."
-                    401, 403, 4003 -> "Disconnected. Check your account."
-                    else -> "BRP stream unavailable."
-                }) else {
-                    if (started) notice = "Reconnecting…"
-                    changed?.invoke()
-                    updateMedia()
-                    main.postDelayed({ if (generation == seq) open() }, delay.toLong())
-                }
-            }
-        }).also { it.start() }
+        }
+        loads[path] = call
     }
 
-    private fun watch() {
-        val endpoint = server ?: return
-        val ids = setOfNotNull(shown?.id, playing?.id)
-        for (id in subscriptions.keys - ids) {
-            subscriptions.remove(id)?.close()
-            schedules.remove(id)
+    private fun media(start: Boolean, state: Int, speed: Int,
+                      name: String?, artist: String?): Int = try {
+        if (start) {
+            startForegroundService(Intent(this, RadioService::class.java))
+            media.isActive = true
         }
-        for (id in ids) if (id !in subscriptions) {
-            subscriptions[id] = Feed(endpoint, id) { row ->
-                if (row == null) {
-                    schedules.remove(id)
-                    if (id == playing?.id) error("Station access denied.")
-                    else notice = "Station access denied."
-                } else schedules[id] = row
-                artwork()
-                if (id == playing?.id) updateMedia()
-                changed?.invoke()
-            }.also { it.start() }
-        }
-        artwork()
-    }
-
-    private fun artwork() {
-        val endpoint = server ?: return
-        val paths = schedule?.let { (listOf(it.track) + it.next + it.recent).mapNotNull(Track::art).toSet() }
-            ?: emptySet()
-        covers.keys.retainAll(paths)
-        for (path in loads.keys - paths) loads.remove(path)?.cancel()
-        for (path in paths - covers.keys - loads.keys) {
-            lateinit var call: Call
-            call = endpoint.cover(path) { image ->
-                if (loads.remove(path, call) && image != null) {
-                    covers[path] = image
-                    changed?.invoke()
-                }
-            }
-            loads[path] = call
-        }
-    }
-
-    private fun updateMedia() {
-        val state = if (playing == null) PlaybackState.STATE_PAUSED
-            else if (audible) PlaybackState.STATE_PLAYING else PlaybackState.STATE_BUFFERING
-        media.setPlaybackState(PlaybackState.Builder()
-            .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
-                PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP)
-            .setState(state, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (audible) 1f else 0f).build())
-        val station = playing ?: return
-        val track = schedules[station.id]?.track
-        val title = track?.title ?: station.name
-        val subtitle = listOfNotNull(track?.artist?.takeIf { it.isNotBlank() }, station.name)
-            .distinct().joinToString(" · ")
-        media.setMetadata(MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE, title)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, subtitle).build())
-        val flags = PendingIntent.FLAG_IMMUTABLE
-        val launch = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
-        media.setSessionActivity(launch)
-        val pause = PendingIntent.getService(this, 1, Intent(this, RadioService::class.java)
-            .setAction("pause"), flags)
-        val note = Notification.Builder(this, "radio").setSmallIcon(R.drawable.icon)
-            .setContentTitle(title).setContentText(subtitle).setContentIntent(launch)
-            .setOnlyAlertOnce(true).setOngoing(true)
-            .addAction(Notification.Action.Builder(Icon.createWithResource(this,
-                android.R.drawable.ic_media_pause), "Pause", pause).build())
-            .setStyle(Notification.MediaStyle().setMediaSession(media.sessionToken)
-                .setShowActionsInCompactView(0)).build()
-        startForeground(1, note)
-    }
+        Core.media(this, media, state, speed, name, artist, R.drawable.icon,
+            android.R.drawable.ic_media_pause, intArrayOf(0))
+    } catch (_: IllegalStateException) { 1 }
 
     override fun onDestroy() {
         changed = null

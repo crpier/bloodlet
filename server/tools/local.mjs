@@ -3,7 +3,7 @@ import {randomBytes} from "node:crypto";
 import {pathToFileURL} from "node:url";
 import {Miniflare,convertV4MiniflareOptions} from "miniflare";
 import {generate} from "./demo.mjs";
-import {publisher, publish} from "./publish.mjs";
+import {publisher,localPublish} from "./native.mjs";
 
 export async function start({port=0,bars=16,password="",config=publisher(),peaks,dir=".local/demo",
     secrets=process.env,persist,token=randomBytes(32).toString("hex"),resume=false,privateOnly=false}={}) {
@@ -28,7 +28,7 @@ export async function start({port=0,bars=16,password="",config=publisher(),peaks
     modules:[
       {type:"ESModule", path:"worker.mjs", contents:await readFile(".local/worker.mjs","utf8")},
       {type:"CompiledWasm", path:"station.wasm", contents:wasm},
-      {type:"Data", path:"player.bin", contents:wasm},
+      {type:"Data", path:"player.bin", contents:await readFile(".local/player.bin")},
       {type:"Data", path:"directory.bin", contents:await readFile(".local/directory.bin")},
       {type:"Data", path:"font.bin", contents:await readFile("node_modules/@fontsource-variable/manrope/files/manrope-latin-wght-normal.woff2")},
     ],
@@ -47,9 +47,12 @@ export async function start({port=0,bars=16,password="",config=publisher(),peaks
       return response.json();
     };
     const reload=async next=>{
-      const result=await publish(bucket,next,{secrets,peaks:generated});
-      await internal("activate",{revision:result.revision});
-      return result;
+      const {revision}=await localPublish(origin,token,next,secrets,generated);
+      const release=await (await bucket.get(revision)).json();
+      const catalogs=[];
+      for (const {key,name} of release.stations)
+        catalogs.push({...await (await bucket.get(key)).json(),name});
+      return {revision,release,catalogs,catalog:catalogs[0]};
     };
     const result=resume?{}:await reload(config);
     return {runtime,bucket,origin,internal,reload,config,...result};

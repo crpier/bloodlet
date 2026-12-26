@@ -1,0 +1,150 @@
+namespace bloodlet
+
+// The native publisher validates the entire station graph before the first
+// upload. Secrets are resolved later by the host and never enter this plan.
+@derive(Copy, std.Json)
+priv struct Settings {
+    priv limit: u64
+    priv analytics: bool
+    priv failures: u64
+    priv burst: u64
+    priv lag: u64
+    priv stall: u64
+}
+
+@derive(std.Json)
+priv struct Publication {
+    priv stations: Vec<Station>
+    priv settings: Settings
+    priv users: Vec<User>
+    priv roles: Vec<Role>
+    priv grants: Vec<Grant>
+}
+
+priv struct InvalidConfig { priv message: str }
+
+priv fn secret_name(name: str) -> bool {
+    if name.len() < 2 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 65 && b <= 90 { continue }
+        if i == 0 || (b != 95 && (b < 48 || b > 57)) { return false }
+    }
+    true
+}
+
+priv fn register_id(mut names: std.BTreeSet<str>, id: str, kind: str) fails { InvalidConfig } {
+    if !slug(id, 63) || !names.insert(id.clone()) {
+        fail InvalidConfig { message: "Invalid or duplicate $kind" }
+    }
+}
+
+priv fn check_station(s: Station, now_ms: u64) fails { InvalidConfig } {
+    let reserved: Vec<str> = ["api", "health", "ready", "play", "brp", "admin", "internal", "login"]
+    let rotations: Vec<str> = ["sequential", "shuffle", "album"]
+    let access: Vec<str> = ["public", "authenticated", "restricted"]
+    // Keep the 200 UTF-16 code unit limit used by existing clients.
+    let units = 0u64
+    for ch in s.name.chars() { units += if ch > 65535 { 2u64 } else { 1u64 } }
+    if reserved.contains(s.id) || s.name.trim().is_empty() || units > 200 ||
+        s.name.contains("\r") || s.name.contains("\n") || !rotations.contains(s.rotation) ||
+        !access.contains(s.access) || s.epoch_ms > now_ms || s.epoch_ms > 9007199254740991 / 48 ||
+        s.seed > 9007199254740991 || s.limit > 9007199254740991 || s.history < 1 || s.history > 1000 {
+        fail InvalidConfig { message: "Invalid station ${s.id}" }
+    }
+    if (!s.files.is_empty() && (!s.directory.is_empty() || !s.playlist.is_empty())) ||
+        (!s.directory.is_empty() && !s.playlist.is_empty()) {
+        fail InvalidConfig { message: "Choose one source per station" }
+    }
+}
+
+priv fn check_user(mut people: std.BTreeSet<str>, name: str, limit: u64, groups: Vec<str>) fails { InvalidConfig } {
+    register_id(mut people, name, "user")?
+    if limit > 9007199254740991 { fail InvalidConfig { message: "Invalid settings for $name" } }
+    for group in groups {
+        if !slug(group, 63) { fail InvalidConfig { message: "Invalid groups for $name" } }
+    }
+}
+
+priv fn check_grants(defined: Vec<Role>, grants: Vec<Grant>, people: std.BTreeSet<str>, ids: std.BTreeSet<str>) fails { InvalidConfig } {
+    let roles = std.BTreeSet.new<str>()
+    for role in defined {
+        register_id(mut roles, role.name, "role")?
+        for action in role.permissions {
+            if permission_bit(action) == 0 {
+                fail InvalidConfig { message: "Unknown permission on ${role.name}" }
+            }
+        }
+    }
+    for grant in grants {
+        if !roles.contains(grant.role) || grant.user.is_empty() == grant.group.is_empty() ||
+            (!grant.user.is_empty() && !people.contains(grant.user)) ||
+            (!grant.group.is_empty() && !slug(grant.group, 63)) ||
+            grant.server != grant.stations.is_empty() {
+            fail InvalidConfig { message: "Invalid grant" }
+        }
+        for id in grant.stations {
+            if !ids.contains(id) { fail InvalidConfig { message: "Invalid grant" } }
+        }
+    }
+}
+
+priv fn check_settings(settings: Settings) fails { InvalidConfig } {
+    if settings.limit > 9007199254740991 || settings.failures < 1 || settings.failures > 1000 ||
+        settings.burst > 15 || settings.lag < 1 || settings.lag > 300 ||
+        settings.stall < 1 || settings.stall > 300 {
+        fail InvalidConfig { message: "Invalid listener or stream setting" }
+    }
+}
+
+priv fn publication(config: Radio, now_ms: u64) -> Publication fails { InvalidConfig } {
+    if config.stations.is_empty() { fail InvalidConfig { message: "No stations configured" } }
+    let ids = std.BTreeSet.new<str>()
+    for station in config.stations {
+        register_id(mut ids, station.id, "station")?
+        check_station(station, now_ms)?
+    }
+    let people = std.BTreeSet.new<str>()
+    for user in config.users {
+        check_user(mut people, user.name, user.limit, user.groups)?
+        if !secret_name(user.secret) { fail InvalidConfig { message: "Invalid settings for ${user.name}" } }
+    }
+    check_grants(config.roles, config.grants, people, ids)?
+    let settings = Settings {
+        limit: config.limit, analytics: config.analytics, failures: config.failures_per_minute,
+        burst: config.burst_seconds, lag: config.lag_seconds, stall: config.stall_seconds,
+    }
+    check_settings(settings)?
+    Publication { stations: config.stations.clone(), settings, users: config.users.clone(),
+                  roles: config.roles.clone(), grants: config.grants.clone() }
+}
+
+test "publication checks references, secret names and all stations before upload" {
+    let config = preflight()
+    let now = 1800000000000u64
+    assert publication(config, now)?.settings.failures == 8
+    config.grants[0].stations = ["unknown"]
+    assert try {
+        publication(config, now)?
+        false
+    } catch { InvalidConfig { .. } => true }
+    config = preflight()
+    config.users[0].secret = "not-a-variable"
+    assert try {
+        publication(config, now)?
+        false
+    } catch { InvalidConfig { .. } => true }
+    config = preflight()
+    config.stations[0].history = 0
+    assert try {
+        publication(config, now)?
+        false
+    } catch { InvalidConfig { .. } => true }
+    config = preflight()
+    config.stations[0].id = "api"
+    assert try {
+        publication(config, now)?
+        false
+    } catch { InvalidConfig { .. } => true }
+    assert secret_name("PASS_2") && !secret_name("1PASS") && !slug("a/b", 63)
+}

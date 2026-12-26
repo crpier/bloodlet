@@ -5,74 +5,48 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.util.Log
-import okhttp3.*
-import org.json.JSONObject
-import java.io.IOException
+import java.nio.ByteBuffer
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
-internal val music: AudioAttributes = AudioAttributes.Builder()
-    .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+private val transport = ThreadPoolExecutor(0, 4, 20, TimeUnit.SECONDS, SynchronousQueue())
 
 // Single blocking writer, one short critical section shared with the producer.
 // The decoder and network callbacks never run under this lock.
-private class Output(private val failed: () -> Unit) {
+internal class Output(private val started: () -> Unit, private val failed: () -> Unit) {
     val ring = Core.ring()
     @Volatile var epoch = 0L
         private set
     @Volatile var closed = false
 
-    fun start(onStarted: () -> Unit) = thread(name = "Bloodlet audio") {
+    private val stamp = AudioTimestamp()
+    private val block = FloatArray(960)
+    private lateinit var device: AudioTrack
+
+    @Suppress("unused") // Invoked on the writer thread through JNI.
+    private fun fill(sample: Boolean, first: Boolean): Boolean {
+        if (closed) return false
+        val sampled = sample && device.getTimestamp(stamp)
+        synchronized(ring) {
+            epoch = Core.render(ring, block, ticks(), System.nanoTime() - stamp.nanoTime,
+                if (sampled) stamp.framePosition else 0L)
+        }
+        if (epoch <= 0 || closed) return false
+        if (first) started()
+        return true
+    }
+
+    fun start() = thread(name = "Bloodlet audio") {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         var track: AudioTrack? = null
         var written = 0L
         try {
-            val stereo = AudioFormat.CHANNEL_OUT_STEREO
-            val float = AudioFormat.ENCODING_PCM_FLOAT
-            // Cover scheduler stalls with at least 120 ms of device queue.
-            // Scheduling accounts for these frames when joining live.
-            val size = maxOf(5760 * 8, AudioTrack.getMinBufferSize(48000, stereo, float))
-            track = AudioTrack.Builder().setAudioAttributes(music)
-                .setAudioFormat(AudioFormat.Builder().setEncoding(float).setSampleRate(48000)
-                    .setChannelMask(stereo).build())
-                .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(size).build()
-            val stamp = AudioTimestamp()
-            val block = FloatArray(960)
-            var lastPosition = 0L
-            track.play()
-            epoch = ticks()
-            var lastWrite = epoch
-            onStarted()
-            while (!closed) {
-                // AudioTimestamp uses CLOCK_MONOTONIC. Translate it to the
-                // probe clock and subtract the hardware frame number. This
-                // mapping stays stable even when writes arrive in bursts.
-                if (written % 12000 == 0L && track.getTimestamp(stamp) &&
-                    stamp.framePosition > lastPosition && stamp.framePosition <= written) {
-                    val age = System.nanoTime() - stamp.nanoTime
-                    if (age in -500_000_000L..500_000_000L) {
-                        val candidate = ticks() - age / 1000 * 48 / 1000 - stamp.framePosition
-                        val ahead = candidate + written - ticks()
-                        if (ahead in -480L..24000L) {
-                            epoch = candidate
-                            lastPosition = stamp.framePosition
-                        }
-                    }
-                }
-                if (!synchronized(ring) { Core.render(ring, block) }) break
-                var offset = 0
-                while (offset < block.size && !closed) {
-                    val n = track.write(block, offset, block.size - offset, AudioTrack.WRITE_BLOCKING)
-                    check(n > 0 && n % 2 == 0)
-                    offset += n
-                    written += n / 2
-                }
-                val now = ticks()
-                // A suspended output needs a new live join, never a seek
-                // through the ring of the interrupted connection.
-                if (now - lastWrite >= 24000L) break
-                lastWrite = now
-            }
+            device = Core.track()
+            track = device
+            written = Core.write(this, device, block)
         } catch (_: RuntimeException) {
             // A device may disappear mid-write. Rejoin using a fresh clock.
         } finally {
@@ -86,50 +60,66 @@ private class Output(private val failed: () -> Unit) {
     }
 }
 
-internal class Playback(private val server: Endpoint, station: Station,
+internal class Playback(server: Endpoint, private val stationId: ByteArray,
                         private val ready: () -> Unit, private val failed: (Int) -> Unit) {
     private val worker = HandlerThread("BRP").apply { start() }
     private val io = Handler(worker.looper)
-    private val base = "/brp/1/${station.id}"
-    private val decoder = Core.decoder()
-    private val output = Output { deliver { fail(0) } }
-    private var socket: WebSocket? = null
-    private var call: Call? = null
-    private var pending = 0L
-    private var session: String? = null
-    private var revision = 0L
-    private var submitted = false
+    private val origin = server.origin.toByteArray()
+    private val auth = server.authorization
+    private val response by lazy { ByteBuffer.allocateDirect(16384 + 60000) }
+    private var decoder = 0L
+    private val output = Output({ deliver { request() } }) { deliver { fail(0) } }
+    private val control = SocketIO()
+    @Volatile private var call: SocketIO? = null
     @Volatile private var ended = false
+    @Volatile private var retired = false
     private val deadline = Runnable { fail(0) }
 
-    // Closing a WebSocket or cancelling a call produces one last callback on
-    // an OkHttp thread. Serialize posting with retirement of this worker.
+    // Serialize callbacks with retirement of the decoder thread.
     @Synchronized private fun deliver(block: () -> Unit) {
         if (!ended) io.post { if (!ended) block() }
     }
 
     fun start() {
         deliver {
-            io.postDelayed(deadline, 7000)
-            socket = http.newWebSocket(server.request("$base/control"), object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) { deliver { ping() } }
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    val received = ticks()
-                    deliver {
-                        try { state(text, received) } catch (_: Exception) { fail(0) }
-                    }
-                }
-                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    deliver { fail(code) }
-                }
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    deliver { fail(response?.code ?: 0) }
-                }
-            })
+            decoder = Core.decoder()
+            if (decoder == 0L) return@deliver fail(0)
+            io.postDelayed(deadline, Core.timeout(0))
+            dispatch {
+                val code = Core.control(origin, stationId, auth, this, control)
+                retired = true
+                call?.cancel()
+                deliver { fail(code) }
+            }
         }
     }
 
+    private fun dispatch(block: () -> Unit) {
+        try {
+            transport.execute { if (!ended && !retired) block() }
+        } catch (_: RejectedExecutionException) { fail(0) }
+    }
+
+    // Called synchronously by the native socket worker. The handler alone
+    // touches the decoder, even while the next block is being downloaded.
+    @Suppress("unused")
+    fun pulse(offset: Double, rev: Long, until: Long, id: ByteArray?): Long {
+        if (ended || retired) return 0
+        if (id != null) deliver {
+            if (retired) return@deliver
+            when (Core.grant(decoder, offset, rev, until, id)) {
+                -1 -> fail(0)
+                1 -> {
+                    io.removeCallbacks(deadline)
+                    output.start()
+                }
+            }
+        }
+        return ticks()
+    }
+
     fun close() {
+        retired = true
         output.closed = true
         deliver { finish() }
     }
@@ -138,7 +128,8 @@ internal class Playback(private val server: Endpoint, station: Station,
         ended = true
         output.closed = true
         call?.cancel()
-        socket?.close(1000, null)
+        control.cancel()
+        Core.retire(decoder)
         worker.quit()
     }
 
@@ -148,77 +139,35 @@ internal class Playback(private val server: Endpoint, station: Station,
         main.post { failed(code) }
     }
 
-    private fun ping() {
-        pending = ticks()
-        if (socket?.send(pending.toString()) != true) return fail(0)
-        io.removeCallbacks(deadline)
-        io.postDelayed(deadline, 1800)
-    }
-
-    private fun state(text: String, received: Long) {
-        require(text.length <= 16384)
-        val obj = JSONObject(text)
-        if (pending == 0L || obj.opt("echo") != pending.toString()) return
-        val id = obj.getString("session")
-        val rev = obj.number("rev")
-        require(obj.getString("type") == "state" && obj.has("cut") && obj.isNull("cut"))
-        require(Regex("[a-zA-Z0-9-]{1,128}").matches(id))
-        require(session == null || (session == id && revision == rev))
-        val delay = Core.probe(decoder, pending, obj.number("received"), obj.number("sent"),
-            received, rev, obj.number("until"))
-        check(delay > 0)
-        pending = 0L
-        io.removeCallbacks(deadline)
-        io.postDelayed({ ping() }, delay.toLong())
-        if (session == null) {
-            session = id
-            revision = rev
-            output.start { deliver { request() } }
-        }
-    }
-
     private fun request() {
-        val p = LongArray(4)
-        val delay = Core.request(decoder, ticks(), p)
-        if (delay < 0) return fail(0)
-        if (delay > 0) {
-            io.postDelayed({ request() }, delay.toLong())
-            return
-        }
-        val path = "$base/music?at=${p[0]}&rev=${p[1]}&count=${p[2]}&warm=${p[3]}"
-        call = http.newCall(server.request(path, session)).also {
-            it.timeout().timeout(3500, TimeUnit.MILLISECONDS)
-            it.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) { deliver { fail(0) } }
-                override fun onResponse(call: Call, response: Response) {
-                    response.use { r ->
-                        if (r.code != 200) {
-                            deliver { fail(r.code) }
-                            return
-                        }
-                        try {
-                            val cue = JSONObject(checkNotNull(r.header("BRP-Cue")))
-                            val fields = listOf("rev","start","samples","skip","first","count","bytes")
-                                .map { cue.number(it) }.toLongArray()
-                            val payload = r.bounded(60000)
-                            deliver { decode(fields, payload) }
-                        } catch (_: Exception) { deliver { fail(0) } }
-                    }
-                }
-            })
+        if (ended || retired) return
+        if (Core.request(this, decoder, ticks()) != 1) fail(0)
+    }
+
+    @Suppress("unused")
+    private fun wake(delay: Int) { io.postDelayed({ request() }, delay.toLong()) }
+
+    @Suppress("unused")
+    private fun read(args: ByteArray) {
+        val wire = SocketIO()
+        call = wire
+        dispatch {
+            val sizes = Core.fetch(origin, stationId, auth, args, response, wire)
+            deliver {
+                if (retired) return@deliver
+                if (sizes <= 0) fail(-sizes)
+                else if (!Core.decodeReply(decoder, response, sizes)) fail(502)
+                else submit()
+            }
         }
     }
 
-    private fun decode(cue: LongArray, payload: ByteArray) {
-        if (!Core.decode(decoder, cue, payload)) return fail(502)
+    private fun submit() {
         val result = synchronized(output.ring) {
             Core.submit(decoder, output.ring, output.epoch)
         }
         if (result < 0) return fail(0)
-        if (result > 0 && !submitted) {
-            submitted = true
-            main.post { ready() }
-        }
+        if (result > 0) main.post { ready() }
         request()
     }
 }

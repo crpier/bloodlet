@@ -1,0 +1,54 @@
+namespace bloodlet
+
+// These are local references. Finish each Android builder before the
+// enclosing native method returns. Never retain a peer in a Blood box.
+priv struct Builder {
+    priv p: Peer
+    priv path: str
+}
+
+priv fn java_object(env: jni.JniEnv, path: str, signature: str, args: [jni.JValue]) -> Peer
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let cls = jni.find_class(env, path)?
+    let init = jni.get_method_id(env, cls, "<init>", signature)?
+    let p = Peer { env, cls, target: jni.new_object_a(env, cls, init, args)? }
+    peer_check(p)?
+    p
+}
+
+priv fn java_call(p: Peer, method: str, signature: str, args: [jni.JValue]) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let id = jni.get_method_id(p.env, p.cls, method, signature)?
+    let result = jni.call_object_method_a(p.env, p.target, id, args)?
+    peer_check(p)?
+    jni.JValue.from_obj(result)
+}
+
+priv fn builder(env: jni.JniEnv, path: str, signature: str, args: [jni.JValue]) -> Builder
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let name = path.clone()
+    name.push(r"$Builder")
+    Builder { p: java_object(env, name, signature, args)?, path: path.clone() }
+}
+
+priv fn configure(b: Builder, method: str, types: str, args: [jni.JValue])
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let sig = "($types)L${b.path}"
+    sig.push(r"$Builder;")
+    let result = java_call(b.p, method, sig, args)?
+    jni.delete_local_ref(b.p.env, jni.LocalRef.from_raw(result.raw()))?
+}
+
+priv fn built(b: Builder) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    java_call(b.p, "build", "()L${b.path};", [])?
+}
+
+priv fn java_static(env: jni.JniEnv, path: str, method: str, signature: str, args: [jni.JValue]) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let cls = jni.find_class(env, path)?
+    let id = jni.get_static_method_id(env, cls, method, signature)?
+    let result = jni.call_static_object_method_a(env, cls, id, args)?
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    jni.JValue.from_obj(result)
+}

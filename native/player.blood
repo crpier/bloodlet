@@ -1,0 +1,235 @@
+namespace directory
+
+// Both native renderers call the animation and waveform engine in the
+// listener library. Each host supplies its own Input and texture uploads.
+priv extern service Visual {
+    fn local_time(tick: u64) -> u32 = "bl_panel_local_time"
+    fn position(tick: u64, start: u64, end: u64) -> u64 = "bl_progress"
+    fn stamp(tick: u64, start: u64, end: u64, mut out: [u8]) -> i32 = "bl_stamp"
+    fn drop(on: u32, elapsed: f64, from: f64, animate: u32, mut frame: [f64]) -> u32 = "bl_drop"
+    fn waveform(levels: [f64], width: u32, height: u32, position: u32, mut out: [f64]) -> u32 = "bl_waveform"
+}
+
+@derive(std.Json)
+priv struct Record { priv title: str = "", priv artist: str = "", priv album: str = "", priv artwork: str = "" }
+@derive(std.Json)
+priv struct Slot { priv track: Record, priv start: u64 = 0, priv time: str = "" }
+@derive(std.Json)
+priv struct Schedule {
+    priv start: u64 = 0
+    priv end: u64 = 0
+    priv track: Record = Record {}
+    priv levels: Vec<f64> = []
+    priv covers: Vec<str> = []
+    priv upcoming: Vec<Slot> = []
+    priv recent: Vec<Slot> = []
+}
+
+priv fn local_times(mut slots: Vec<Slot>) needs { Visual } {
+    for i in 0..slots.len() {
+        if slots[i].start == 0 { continue }
+        let minutes = Visual.local_time(slots[i].start)
+        if minutes < 1440 { slots[i].time = "${minutes / 60}:${minutes % 60 / 10}${minutes % 10}" }
+    }
+}
+
+pub struct Timeline {
+    priv bars: [f64; 578] = [0.0f64; 578]
+    priv count: u32 = 0
+    priv elapsed: str = ""
+    priv duration: str = ""
+}
+
+priv fn time_label(now: u64, start: u64, end: u64) -> str needs { Visual } {
+    let bytes = [0u8; 32]
+    let n = Visual.stamp(now, start, end, mut bytes)
+    if n <= 0 || n > 32 { return "" }
+    std.text.from_utf8_slice(bytes[0..n.to_u64()]) ?? ""
+}
+
+pub fn Timeline.refresh(mut t: Timeline, s: Schedule, now: u64) needs { Visual } {
+    if s.end <= s.start {
+        t.count = 0
+        t.elapsed = ""
+        t.duration = ""
+        return
+    }
+    t.elapsed = time_label(now, s.start, s.end)
+    t.duration = time_label(s.end, s.start, s.end)
+    let position = Visual.position(now, s.start, s.end)
+    t.count = Visual.waveform(s.levels, 616, 48, position.to_u32(), mut t.bars)
+}
+
+@derive(std.Json)
+pub struct Appearance {
+    priv background: u32 = 0x151419
+    priv foreground: u32 = 0xf6f5f8
+    priv light: bool = false
+    priv radius: u32 = 10
+    priv labels: Map<str, str> = Map.new()
+}
+
+pub fn Appearance.tr(a: Appearance, source: str) -> str {
+    a.labels.get(source) ?? source.clone()
+}
+
+pub fn Appearance.red(a: Appearance) -> u32 { if a.light { 0xb83225 } else { 0xff9484 } }
+
+pub fn Appearance.shade(a: Appearance, percent: u32) -> u32 {
+    let rgb = 0u32
+    for shift in [0u32, 8, 16] {
+        let bg = (a.background >> shift) & 255
+        let fg = (a.foreground >> shift) & 255
+        rgb = rgb | (((bg * (100 - percent) + fg * percent + 50) / 100) << shift)
+    }
+    rgb
+}
+
+priv struct Cover { priv key: str, priv image: ui.ImageId }
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+priv fn caption(mut v: ui.View<Input>, text: str, size: f32, rgb: u32) {
+    let style = ui.Style.plain().with_color(ink(rgb)).with_font(ui.Font.sized(size, ui.FACE_MEDIUM))
+    v.label_styled(text, v.style(style))
+}
+
+priv fn list(mut v: ui.View<Input>, key: str, title: str, slots: Vec<Slot>, covers: Vec<Cover>, a: Appearance) {
+    v.col(key, ui.Box { gap: 12.0 }) { mut v =>
+        caption(mut v, a.tr(title), 14.0, a.red())
+        for i in 0..std.num.min(3u64, slots.len()) {
+            let record = slots[i].track
+            v.row("play-$i", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                sleeve(mut v, covers, record, 42.0)
+                v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+                    caption(mut v, record.title, 15.0, a.foreground)
+                    caption(mut v, record.artist, 13.0, a.shade(75))
+                }
+                caption(mut v, slots[i].time, 12.0, a.shade(75))
+            }
+        }
+    }
+}
+
+priv fn wave(mut v: ui.View<Input>, width: f32, bars: [f64], count: u32, a: Appearance) {
+    v.canvas_static("waveform", ui.Size { w: width, h: 48.0 }) { mut c =>
+        for i in 0..count.to_u64() {
+            let j = 2 + i * 4
+            let x = bars[j].to_f32() * width / 616.0
+            let color = if bars[j + 3] > 0.0 { a.red() } else { a.shade(36) }
+            c.line(ui.canvas.Pt.new(x, bars[j + 1].to_f32()), ui.canvas.Pt.new(x, bars[j + 2].to_f32()),
+                ui.canvas.StrokeStyle { width: bars[0].to_f32() * width / 616.0, ink: ink(color) })
+        }
+    }
+}
+
+priv fn sleeve(mut v: ui.View<Input>, covers: Vec<Cover>, record: Record, size: f32) {
+    let image = for cover in covers {
+        if cover.key == record.artwork { break cover.image }
+    } else { ui.ImageId.none() }
+    let box = ui.Size { w: size, h: size }
+    let style = v.style(ui.Style { radius: size * 0.09, bg: .Some(ink(0x302b38)) })
+    if !image.is_none() {
+        v.image_styled("cover", box, image, style)
+        return
+    }
+    // A record sleeve for stations with no supplied cover.
+    let seed = 0u32
+    for ch in record.title.chars() { seed = (seed * 31 + ch) % 65536 }
+    let color = ui.Color.mix_srgb(ink(0xff937d), ink(0x9787ff), (seed % 31).to_f32() / 30.0)
+    v.canvas_static_styled("sleeve", box, style) { mut c =>
+        let center = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+        for i in 0u32..9 {
+            let r = size * (0.18 + i.to_f32() * 0.031)
+            c.arc(center, r, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: size * 0.013, ink: color.with_alpha(0.65) })
+        }
+        c.arc(center, size * 0.085, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: size * 0.115, ink: color })
+    }
+}
+
+priv struct Motion {
+    priv initialized: bool = false
+    priv active: bool = false
+    priv running: bool = false
+    priv start: u64 = 0
+    priv from: f64 = 0.0
+    priv frame: [f64; 37] = [0.0f64; 37]
+}
+
+priv fn advance(mut motion: Motion, active: bool, now: u64, reduce: bool = false) needs { Visual } {
+    let initial = !motion.initialized
+    if active != motion.active || initial {
+        motion.initialized = true
+        motion.active = active
+        motion.start = now
+        motion.from = motion.frame[0]
+    } else if !motion.running { return }
+    let ms = (std.num.max(now, motion.start) - motion.start).to_f64() / 1000000.0
+    motion.running = Visual.drop(if active { 1 } else { 0 }, ms, motion.from,
+        if initial || reduce { 0 } else { 1 }, mut motion.frame) != 0
+}
+
+priv fn drop(mut v: ui.View<Input>, motion: Motion, a: Appearance, action: u32 = 0) {
+    // The canvas supplies the pixels; a real named button supplies the
+    // keyboard target and the Android accessibility action.
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()),
+        color: .Some(ui.Color.clear()), hover_color: .Some(ui.Color.clear()),
+        pad: ui.Insets.zero(), radius: 24.0,
+    })
+    v.stack("control", ui.Box { w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 68.0 } }) { mut v =>
+        paint_drop(mut v, motion, a)
+        v.button_box("drop", a.tr(transport(motion.active)), .Fill, .Fill, style, .Transport(action))
+    }
+}
+
+priv fn paint_drop(mut v: ui.View<Input>, motion: Motion, a: Appearance) {
+    let p = motion.frame
+    let hover = v.is_hovered(v.scope_id().child("drop"))
+    let color = if hover { ui.Color.mix_srgb(ink(a.red()), ink(a.foreground), 0.32) } else { ink(a.red()) }
+    v.canvas_static("liquid", ui.Size { w: 60.0, h: 68.0 }) { mut c =>
+        let center = ui.canvas.Pt.new(30.0, 27.0)
+        let scale = 0.82 * p[6].to_f32()
+        let radius = 29.0 * scale
+        c.arc(center, radius, 0.0, 6.2831853, ui.canvas.StrokeStyle { ink: color, width: 1.8 })
+        // Vertical chords clip the moving liquid surface to the circle.
+        for i in 0u32..64 {
+            let t = (i.to_f32() + 0.5) / 64.0
+            let u = 1.0 - t
+            let x = radius * (2.0 * t - 1.0)
+            let dy = std.f32.sqrt(radius * radius - x * x)
+            let wave = u * u * u * p[1].to_f32() + 3.0 * u * u * t * p[2].to_f32()
+                + 3.0 * u * t * t * p[3].to_f32() + t * t * t * p[4].to_f32()
+            let top = std.num.max(-dy, (wave - 30.0) * scale)
+            if top < dy {
+                c.line(ui.canvas.Pt.new(30.0 + x, 27.0 + top), ui.canvas.Pt.new(30.0 + x, 27.0 + dy),
+                    ui.canvas.StrokeStyle { ink: color, width: 1.45 })
+            }
+        }
+        let stroke = ui.canvas.StrokeStyle { ink: if p[0] > 0.5 { ink(a.background) } else { color }, width: 2.0 }
+        let tip = ui.canvas.Pt.new(30.0, 12.0)
+        let left = ui.canvas.Pt.new(20.0, 30.0)
+        let right = ui.canvas.Pt.new(40.0, 30.0)
+        c.quad_bezier(tip, ui.canvas.Pt.new(20.0, 25.0), left, stroke)
+        c.cubic_bezier(left, ui.canvas.Pt.new(20.0, 44.0), ui.canvas.Pt.new(40.0, 44.0), right, stroke)
+        c.quad_bezier(right, ui.canvas.Pt.new(40.0, 25.0), tip, stroke)
+        let heights = [2.0f32, 5.0, 3.5, 2.0]
+        for i in 0..4 {
+            let x = 25.2 + i.to_f32() * 3.2
+            c.line(ui.canvas.Pt.new(x, 30.0 - heights[i]), ui.canvas.Pt.new(x, 30.0 + heights[i]),
+                ui.canvas.StrokeStyle { ink: ink(a.background).with_alpha(p[5].to_f32()), width: 2.0 })
+        }
+        if p[8] > 0.0 {
+            c.arc(center, p[7].to_f32() * 0.77, 0.0, 6.2831853,
+                ui.canvas.StrokeStyle { ink: color.with_alpha(p[8].to_f32()), width: 2.0 })
+        }
+        if p[19] > 0.0 {
+            let bead = ui.canvas.Pt.new(30.0, 50.0 + (p[20].to_f32() - 58.0) * 0.55)
+            c.line(bead, ui.canvas.Pt.new(30.0, bead.y + 0.1), ui.canvas.StrokeStyle { ink: color, width: p[19].to_f32() * 1.4 })
+        }
+        if p[27] > 0.0 {
+            let dx = p[28].to_f32()
+            c.line(ui.canvas.Pt.new(30.0 - dx, 65.0), ui.canvas.Pt.new(30.0 + dx, 65.0),
+                ui.canvas.StrokeStyle { ink: color.with_alpha(p[27].to_f32()), width: p[30].to_f32() })
+        }
+    }
+}

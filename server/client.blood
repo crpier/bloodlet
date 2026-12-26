@@ -1,0 +1,91 @@
+namespace bloodlet
+
+// Hosts parse URLs and HTTP challenges with their native networking APIs.
+// Only the Basic challenge permits prompting for an anonymous directory.
+// 0 load, 1 ask for credentials, 2 unsupported, 3 bad login, 4 forbidden,
+// 5 throttled, 6 network or protocol error.
+pub fn discovery(status: u32, guest: u32, basic: u32) -> u32 {
+    discovery_result(status, guest, basic)
+}
+
+priv fn discovery_result(status: u32, guest: u32, basic: u32) -> u32 {
+    match status {
+        200 => 0,
+        401 => if guest == 0 { 3 } else if basic != 0 { 1 } else { 2 },
+        403 => 4,
+        429 => 5,
+        _ => 6,
+    }
+}
+
+// Keep a successful guest connection unless a saved login is available
+// and the origin explicitly offers optional authentication.
+pub fn restore_login(same_origin: u32, saved: u32, challenge: u32, optional: u32) -> u32 {
+    if same_origin != 0 && saved != 0 && (challenge != 0 || optional != 0) { 1 } else { 0 }
+}
+
+// `saved` is a one-based handle resolved against the new directory. A
+// removed station must never leave the old handle pointing at a different ID.
+pub fn initial_station(mut s: Listener, saved: u32, autoplay: u32) {
+    if s.stations == 0 || s.playing != 0 { return }
+    let target = if saved > 0 && saved <= s.stations { saved } else { 1u32 }
+    if autoplay != 0 && s.volume == 0 { listener_volume(mut s, s.unmuted) }
+    listener_route(mut s, target, autoplay)
+}
+
+pub fn reopen(s: Listener, interrupted: u32, blocked: u32) -> u32 {
+    if s.playing == 0 && s.shown != 0 && interrupted == 0 && blocked == 0 { 1 } else { 0 }
+}
+
+// Transport 0: BRP with MP3 fallback. 1: MP3. 2: BRP only.
+// Reason 0: lost connection. 1: denied or explicitly stopped. 2: unsupported.
+// -1 stops, -2 switches to MP3, -3 waits for a network event. Otherwise
+// the return value is the delay in milliseconds before a fresh live join.
+pub fn recover(transport: u32, reason: u32, offline: u32,
+               started: u32, attempt: u32, jitter: f64) -> i32 {
+    recovery_delay(transport, reason, offline, started, attempt, jitter)
+}
+
+priv fn recovery_delay(transport: u32, reason: u32, offline: u32,
+                  started: u32, attempt: u32, jitter: f64) -> i32 {
+    if transport > 2 || reason == 1 || reason > 2 { return -1 }
+    if reason == 0 {
+        if offline != 0 { return -3 }
+        let native = if transport == 1 { 1u32 } else { 0u32 }
+        let delay = retry_backoff(native, started, attempt, jitter)
+        if delay >= 0.0 { return delay.to_i32() }
+    }
+    if transport == 0 { -2 } else { -1 }
+}
+
+test "discovery only unlocks saved credentials on the same origin with explicit permission" {
+    assert discovery(401, 1, 0) == 2 && discovery(401, 1, 1) == 1
+    assert discovery(401, 0, 1) == 3 && discovery(403, 1, 1) == 4
+    assert discovery(429, 1, 1) == 5 && discovery(301, 1, 1) == 6
+    assert restore_login(0, 1, 1, 1) == 0 && restore_login(1, 1, 0, 0) == 0
+    assert restore_login(1, 1, 1, 0) == 1 && restore_login(1, 1, 0, 1) == 1
+}
+
+test "restoration respects a removed station, mute, audio focus and active previews" {
+    let s = Listener { stations: 2, volume: 0, unmuted: 32 }
+    initial_station(mut s, 9, 0)
+    assert s.shown == 1 && s.playing == 0 && s.volume == 0
+    assert reopen(s, 1, 0) == 0 && reopen(s, 0, 1) == 0 && reopen(s, 0, 0) == 1
+    initial_station(mut s, 2, 1)
+    assert s.playing == 2 && s.volume == 32
+    listener_route(mut s, 1, 0)
+    initial_station(mut s, 2, 1)
+    assert s.shown == 1 && s.playing == 2 && reopen(s, 0, 0) == 0
+}
+
+test "only dual-protocol clients can fall back and denial always wins" {
+    for mode in [0u32, 1, 2] {
+        assert recover(mode, 1, 1, 1, 0, 0.5) == -1
+        assert recover(mode, 0, 1, 1, 0, 0.5) == -3
+    }
+    assert recover(0, 0, 0, 0, 0, 0.0) == 450
+    assert recover(0, 0, 0, 0, 1, 0.0) == -2
+    assert recover(2, 0, 0, 0, 1, 0.0) == -1
+    assert recover(0, 2, 0, 1, 0, 0.0) == -2
+    assert recover(1, 2, 0, 1, 0, 0.0) == -1
+}

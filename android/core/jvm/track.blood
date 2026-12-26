@@ -1,0 +1,99 @@
+namespace bloodlet
+
+// Keep a 120 ms device queue or the device minimum, whichever is larger.
+// The device timestamp removes that queue from the live join calculation.
+priv fn audio_track(env: jni.JniEnv) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let rate = arg(48000)
+    let stereo = arg(12)
+    let float_pcm = arg(4)
+    let cls = jni.find_class(env, "android/media/AudioTrack")?
+    let minimum = jni.get_static_method_id(env, cls, "getMinBufferSize", "(III)I")?
+    let bytes = jni.call_static_int_method_a(env, cls, minimum, [rate, stereo, float_pcm])?
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    let format = builder(env, "android/media/AudioFormat", "()V", [])?
+    configure(format, "setEncoding", "I", [float_pcm])?
+    configure(format, "setSampleRate", "I", [rate])?
+    configure(format, "setChannelMask", "I", [stereo])?
+    let track = builder(env, "android/media/AudioTrack", "()V", [])?
+    configure(track, "setAudioAttributes", "Landroid/media/AudioAttributes;", [music_attributes(env)?])?
+    configure(track, "setAudioFormat", "Landroid/media/AudioFormat;", [built(format)?])?
+    configure(track, "setTransferMode", "I", [arg(1)])?
+    configure(track, "setBufferSizeInBytes", "I", [jni.JValue.from_i32(std.num.max(5760i32 * 8, bytes))])?
+    built(track)?
+}
+
+@export("Java_org_bloodlet_radio_Core_track")
+pub fn android_track(raw: u64, instance: u64) -> u64 {
+    let _ = instance
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let track = audio_track(env) ?? return 0
+        track.raw()
+    } }
+}
+
+@derive(Copy)
+priv struct DeviceWrite {
+    priv frames: i64 = 0
+    priv offset: i32 = 0
+}
+
+priv fn consume_pcm(mut w: DeviceWrite, count: i32) -> bool {
+    if count <= 0 || count > 960 - w.offset || count % 2 != 0 { return false }
+    w.frames += (count / 2).to_i64()
+    w.offset = (w.offset + count) % 960
+    true
+}
+
+// All method lookups precede play(). One JVM monitor protects render
+// and submit; the blocking device write never holds it. On a partial
+// write, finish the previous block before advancing the render cursor.
+priv fn stream_pcm(output: Peer, track: Peer, buffer: jni.JValue) -> i64
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let env = output.env
+    let fill = jni.get_method_id(env, output.cls, "fill", "(ZZ)Z")?
+    let stopped = jni.get_method_id(env, output.cls, "getClosed", "()Z")?
+    let write = jni.get_method_id(env, track.cls, "write", "([FIII)I")?
+    let w = DeviceWrite {}
+    peer_send(track, "play", "()V", [])?
+    loop {
+        if w.offset == 0 {
+            let ready = jni.call_boolean_method_a(env, output.target, fill,
+                [jni.JValue.from_bool(w.frames % 12000 == 0), jni.JValue.from_bool(w.frames == 0)])?
+            peer_check(output)?
+            if !ready { break }
+        } else {
+            let closed = jni.call_boolean_method_a(env, output.target, stopped, [])?
+            peer_check(output)?
+            if closed { break }
+        }
+        let n = jni.call_int_method_a(env, track.target, write,
+            [buffer, jni.JValue.from_i32(w.offset), jni.JValue.from_i32(960 - w.offset), arg(0)])?
+        peer_check(track)?
+        if !consume_pcm(mut w, n) { break }
+    }
+    w.frames
+}
+
+@export("Java_org_bloodlet_radio_Core_write")
+pub fn android_write(raw: u64, instance: u64, output: u64, device: u64, block: u64) -> i64 {
+    let _ = instance
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let p = peer(env, output) ?? return 0
+        let track = peer(env, device) ?? return 0
+        stream_pcm(p, track, jni.JValue.from_obj(jni.JObject.from_raw(block))) ?? 0
+    } }
+}
+
+test "a partial AudioTrack write never requests new PCM or accepts a half frame" {
+    let w = DeviceWrite {}
+    let before = std.perf.heap_allocs()
+    assert consume_pcm(mut w, 128)
+    assert !consume_pcm(mut w, 831) && !consume_pcm(mut w, 834)
+    assert w.frames == 64 && w.offset == 128
+    assert consume_pcm(mut w, 832) && w.frames == 480 && w.offset == 0
+    assert !consume_pcm(mut w, -6) && !consume_pcm(mut w, 0)
+    assert before == std.perf.heap_allocs()
+}

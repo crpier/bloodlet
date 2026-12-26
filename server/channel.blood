@@ -1,0 +1,449 @@
+namespace bloodlet
+
+// Keep the clock and its permutation cache together in the coordinator.
+// The persisted catalog stays in the host. Preserve a recording's exact
+// JSON for retained history, including tags introduced by newer publishers.
+priv struct SourceRow {
+    priv data: str
+    priv index: u64
+    priv id: str
+    priv art: bool
+}
+
+priv struct Channel {
+    priv limit: u64
+    priv program: StationProgram
+    priv cycle: Vec<u64>
+    priv sources: Vec<SourceRow>
+    priv pictures: std.BTreeMap<str, ImageObject>
+    priv epoch: u64
+    priv revision: u64
+    priv rate: u32
+    priv channels: u32
+    priv checked: u64 = 0
+    priv down: bool
+    priv bad: Vec<str>
+    priv reason: str
+    priv tests: Vec<str>
+    priv probe: str
+}
+
+@derive(std.Json)
+priv struct ChannelPlan {
+    priv epoch: u64
+    priv prior: Vec<Boundary>
+    priv changed: u64
+    priv reason: str
+    priv storageDown: bool = false
+    priv bad: Vec<str>
+    priv revision: u64 = 1
+}
+
+@derive(std.Json)
+priv struct ChannelCatalog {
+    priv epoch: u64
+    priv rotation: str
+    priv seed: u64
+    priv brp: bool = false
+    priv tracks: Vec<RotationSource>
+    priv fallback: Option<RotationSource> = .None
+}
+
+priv fn raw_text(row: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_slice(row.raw()?) ?? ""
+}
+
+priv fn source_row(mut pictures: std.BTreeMap<str, ImageObject>, row: std.json.Cursor, index: u64) -> SourceRow
+    fails { std.json.Bad } {
+    let id = row.field("id")?.as_str()?
+    let art = false
+    if row.opt_field("art")? is .Some(image) {
+        if image.raw()? != b"null" {
+            art = true
+            if !pictures.contains(id) {
+                pictures.insert(id.clone(), std.json.decode_bytes<ImageObject>(image.raw()?)?)
+            }
+        }
+    }
+    SourceRow { data: raw_text(row)?, index, id, art }
+}
+
+// Health probes need only the two object references, even when a track
+// has a large waveform. Missing references are retired without I/O.
+priv fn probe_keys(rows: Vec<SourceRow>, index: i64) -> str fails { std.json.Bad } {
+    if index < 0 || index.to_u64() >= rows.len() { return "null" }
+    let item = std.json.Cursor.new(rows[index.to_u64()].data)
+    let key = item.field("key")?.as_str()?
+    let frames = item.field("frames")?.as_u64()?
+    let size = item.field("size")?.as_u64()?
+    let index_key = item.field("indexKey")?.as_str()?
+    "{\"key\":${std.json.encode(key)},\"size\":$size,\"indexKey\":${std.json.encode(index_key)},\"frames\":$frames}"
+}
+
+priv fn open_channel(spec: PublishedStation, catalog: std.json.Cursor, saved: str) -> Option<Channel>
+    fails { std.json.Bad } {
+    let plan = std.json.decode<ChannelPlan>(saved)?
+    let c = std.json.decode_bytes<ChannelCatalog>(catalog.raw()?)?
+    let input = StationInput {
+        id: spec.id.clone(), name: spec.name.clone(), history: spec.history, rotation: c.rotation,
+        seed: c.seed, brp: c.brp, epoch: plan.epoch, changed: plan.changed, reason: plan.reason.clone(),
+        bad: plan.bad.clone(), storageDown: plan.storageDown, tracks: c.tracks, fallback: c.fallback, prior: plan.prior,
+    }
+    let .Some(program) = compile_station(input) else { return .None }
+    let pictures = std.BTreeMap.new<str, ImageObject>()
+    let catalog_rows: Vec<SourceRow> = []
+    let tracks = catalog.field("tracks")?
+    while true {
+        let .Some(track) = tracks.next_elem()? else { break }
+        catalog_rows.push(source_row(mut pictures, track, 0)?)
+    }
+    if input.fallback.is_some() {
+        catalog_rows.push(source_row(mut pictures, catalog.field("fallback")?, 0)?)
+    }
+    let tests: Vec<str> = []
+    for i in program.view.checks { tests.push(probe_keys(catalog_rows, i)?) }
+    let probe = probe_keys(catalog_rows, program.view.probe)?
+    let .Some(first) = catalog_rows.get_view(0) else { return .None }
+    let format = std.json.Cursor.new(first.data)
+    let rate = format.field("rate")?.as_u64()?.to_u32()
+    let channels = format.field("channels")?.as_u64()?.to_u32()
+    let sources: Vec<SourceRow> = []
+    for i in program.view.active {
+        let row = catalog_rows.replace(i, SourceRow { data: "", index: 0, id: "", art: false }) ?? return .None
+        row.index = sources.len()
+        sources.push(row)
+    }
+    let cycle = Vec.filled<u64>(1 + 2 * sources.len(), 0)
+    let prior = std.json.Cursor.new(saved).field("prior")?
+    while true {
+        let .Some(item) = prior.next_elem()? else { break }
+        sources.push(source_row(mut pictures, item.field("track")?, item.field("i")?.as_u64()?)?)
+    }
+    .Some(Channel { program, cycle, sources, pictures, limit: spec.limit, epoch: plan.epoch, revision: plan.revision, rate, channels,
+        down: plan.storageDown, bad: plan.bad, reason: plan.reason, tests, probe })
+}
+
+priv fn on_air(mut c: Channel, tick: u64) -> Option<Span> {
+    let row = [0u64; 5]
+    let request = WindowRequest { kind: 0, tick, count: 1, retain: tick }
+    if schedule_window(c.program.words, mut c.cycle, request, mut row) != 1 { return .None }
+    .Some(Span { handle: row[2], start: row[3], end: row[4] })
+}
+
+priv fn play_json(c: Channel, play: Span, cover: bool) -> str {
+    let source = c.sources[play.handle]
+    let text = "{\"i\":${source.index},\"start\":${play.start},\"end\":${play.end},\"track\":${source.data}"
+    if cover && (source.art || (play.start < c.epoch && c.pictures.contains(source.id))) {
+        text.push(",\"cover\":true")
+    }
+    text.push("}")
+    text
+}
+
+priv fn channel_feed(mut c: Channel, kind: str, tick: u64, count: u64) -> str fails { std.json.Bad } {
+    if count > 1000 { return "" }
+    let mode = match kind { "history" => 2u32, "now" => 0u32, "schedule" | "event" => 1u32, _ => return "" }
+    let rows = Vec.filled<u64>(2 + 3 * std.num.max(7u64, count), 0)
+    let query = WindowRequest { kind: mode, tick, count: count.to_u32(), retain: tick }
+    let n = schedule_window(c.program.words, mut c.cycle, query, mut rows)
+    if n < 0 || (mode != 2 && n == 0) { return "" }
+    let id = c.program.view.info.id
+    let text = std.bytes.Bytes.new()
+    if kind == "event" { text.push_str("data: ") }
+    if mode == 2 { text.push_byte(91) }
+    for i in 0..n.to_u64() {
+        if i == 1 && mode == 1 { text.push_str(",\"upcoming\":[") }
+        if i == rows[0] && mode == 1 { text.push_str("],\"recent\":[") }
+        let history = i >= rows[0]
+        let current = mode != 2 && i == 0
+        if (history && i > rows[0]) || (!history && i > 1) { text.push_byte(44) }
+        let j = 2 + i * 3
+        let raw = play_json(c, Span { handle: rows[j], start: rows[j + 1], end: rows[j + 2] }, true)
+        if !feed_play(mut text, id, std.json.Cursor.new(raw), tick, current, history)? { return "" }
+        if !current { text.push_byte(125) }
+    }
+    if mode == 1 && n == 1 { text.push_str(",\"upcoming\":[") }
+    if mode == 1 && n.to_u64() == rows[0] { text.push_str("],\"recent\":[") }
+    if mode != 0 { text.push_byte(93) }
+    if mode != 2 { text.push_byte(125) }
+    if kind == "event" { text.push_str("\n\n") }
+    text.to_str() ?? ""
+}
+
+// A publication retains all promised future occurrences in addition to
+// configured history. Grow only when the future spans exceed the estimate.
+priv fn cut_plan(mut c: Channel, edit: Quarantine, history: u64, now: u64) -> str {
+    let query = WindowRequest { kind: 3, tick: edit.cut, count: history.to_u32() + 1, retain: now * 48 }
+    let slots = history + 1
+    let rows = Vec.filled<u64>(2 + slots * 3, 0)
+    let n = schedule_window(c.program.words, mut c.cycle, query, mut rows)
+    while n == -2 && slots < 65536 {
+        slots *= 2
+        rows = Vec.filled<u64>(2 + slots * 3, 0)
+        n = schedule_window(c.program.words, mut c.cycle, query, mut rows)
+    }
+    if n < 0 { return "" }
+    let text = "{\"epoch\":${edit.cut},\"prior\":["
+    for i in 0..n.to_u64() {
+        if i > 0 { text.push(",") }
+        let j = 2 + 3 * i
+        text.push(play_json(c, Span { handle: rows[j], start: rows[j + 1], end: rows[j + 2] }, false))
+    }
+    text.push("],\"bad\":${std.json.encode(edit.bad)},\"reason\":${std.json.encode(edit.reason)},")
+    text.push("\"storageDown\":${edit.storageDown},\"changed\":$now,\"revision\":${c.revision + 1}}")
+    text
+}
+
+priv fn next_plan(mut c: Channel, catalog: std.json.Cursor, history: u64, now: u64, through: u64) -> str
+    fails { std.json.Bad } {
+    let tracks = catalog.field("tracks")?
+    let first = tracks.next_elem()? ?? catalog.field("fallback")?
+    let rate = first.field("rate")?.as_u64()?.to_u32()
+    let channels = first.field("channels")?.as_u64()?.to_u32()
+    if rate != c.rate || channels != c.channels { return "" }
+    let .Some(last) = on_air(mut c, last_promised(now * 48, through)) else { return "" }
+    cut_plan(mut c, Quarantine { cut: last.end, storageDown: false, bad: [], reason: "" }, history, now)
+}
+
+// All candidates are compiled after the last R2 await. Until the SQLite
+// transaction commits, old channels stay addressable and unchanged.
+priv fn stage_channel(mut l: Ledger, root: std.json.Cursor, now: u64) -> str fails { std.json.Bad } {
+    let spec = std.json.decode_bytes<PublishedStation>(root.field("spec")?.raw()?)?
+    let catalog = root.field("catalog")?
+    let plan = ""
+    if root.opt_field("plan")? is .Some(saved) {
+        plan = raw_text(saved)?
+    } else {
+        let prior = root.u64_or("old", 0)?.to_u32()
+        let index = l.channels.index_of(prior) ?? l.channels.len()
+        if index < l.channels.len() {
+            let through = committed_through(l, spec.id)
+            let list = l.channels.values_view_mut()
+            if list[index].program.words[5] > 0 {
+                if root.bool_or("same", false)? {
+                    plan = raw_text(root.field("original")?)?
+                } else {
+                    plan = next_plan(mut list[index], catalog, spec.history, now, through)?
+                    if plan.is_empty() { return "\"Incompatible station format change\"" }
+                }
+            }
+        }
+        if plan.is_empty() {
+            let epoch = catalog.field("epoch")?.as_u64()?
+            plan = "{\"epoch\":$epoch,\"prior\":[],\"bad\":[],\"changed\":$now,\"reason\":\"\"}"
+        }
+    }
+    let .Some(c) = open_channel(spec, catalog, plan)? else { return "\"Invalid station timeline\"" }
+    c.checked = root.u64_or("checked", 0)?
+    let handle = channel_id(mut l)
+    let health = std.json.encode(c.program.view.info.health)
+    let json = "{\"handle\":$handle,\"health\":$health,\"plan\":$plan}"
+    l.channels.insert(handle, c)
+    json
+}
+
+@overflow(wrap)
+priv fn channel_id(mut l: Ledger) -> u32 {
+    loop {
+        l.version += 1
+        if l.version != 0 && !l.channels.contains(l.version) { return l.version }
+    }
+}
+
+priv fn keep_channels(mut l: Ledger, handles: Vec<u32>) {
+    let keep = Set.new<u32>()
+    l.live = std.BTreeMap.new()
+    l.order.clear()
+    for handle in handles {
+        let .Some(channel) = l.channels.get_view(handle) else { continue }
+        let id = channel.program.view.info.id
+        l.live.insert(id.clone(), handle)
+        l.order.push(id.clone())
+        let _ = keep.insert(handle)
+    }
+    let obsolete: Vec<u32> = []
+    for handle in l.channels.keys_view() {
+        if !keep.contains(handle) { obsolete.push(handle) }
+    }
+    for handle in obsolete { let _ = l.channels.remove(handle) }
+}
+
+priv fn channel_card(mut c: Channel, tick: u64) -> Card fails { std.json.Bad } {
+    let play = on_air(mut c, tick)
+    let info = c.program.view.info
+    let card = Card {
+        id: info.id.clone(), name: info.name.clone(), healthy: info.health == "healthy", brp: info.brp,
+        online: false, title: "", artist: "", album: "", artwork: "", generated: false, end: 0,
+    }
+    if c.program.words[5] != 0 && play is .Some(row) {
+        let source = c.sources[row.handle]
+        let track = std.json.Cursor.new(source.data)
+        card.online = true
+        card.end = row.end
+        card.title = track.str_or("title", "") ?? ""
+        card.artist = track.str_or("artist", "") ?? ""
+        card.album = track.str_or("album", "") ?? ""
+        card.generated = track.opt_field("peaks")?.is_some()
+        if source.art || (row.start < c.epoch && c.pictures.contains(source.id)) {
+            card.artwork = "/api/stations/${info.id}/art/${source.id}"
+        }
+    }
+    card
+}
+
+priv fn channel_checks(mut c: Channel, now: u64, force: bool) -> str {
+    let mode = probe_due(c.bad.len().to_u32(), if c.down { 1 } else { 0 }, if force { 1 } else { 0 }, c.checked, now)
+    if mode == 0 { return "null" }
+    c.checked = now
+    if mode == 2 && c.probe == "null" { return "null" }
+    let primary = if mode == 2 { c.probe.clone() } else { "null" }
+    let checks = std.text.join(c.tests, ",")
+    "{\"primary\":$primary,\"checks\":[$checks]}"
+}
+
+priv fn channel_repair(mut c: Channel, results: Vec<bool>, now: u64) -> str {
+    if results.len() != c.bad.len() { return "null" }
+    let recovered: Vec<str> = []
+    for i in 0..results.len() {
+        if results[i] { recovered.push(c.bad[i].clone()) }
+    }
+    let tick = now * 48
+    let until = match on_air(mut c, tick) { .Some(play) => play.end, .None => 0u64 }
+    let input = ProbeResults {
+        storageDown: c.down, primaryReady: true, bad: c.bad.clone(), recovered, reason: c.reason.clone(),
+        now: tick, playingUntil: until,
+    }
+    let .Some(edit) = recovery(input) else { return "null" }
+    let history = c.program.words[4]
+    cut_plan(mut c, edit, history, now)
+}
+
+priv fn channel_failure(mut c: Channel, root: std.json.Cursor, now: u64) -> str fails { std.json.Bad } {
+    let input = Fault {
+        key: root.field("key")?.as_str()?, id: root.field("id")?.as_str()?, start: root.field("start")?.as_u64()?,
+        at: root.field("at")?.as_u64()?, outage: root.bool_or("outage", false)?, bad: c.bad.clone(), storageDown: c.down,
+    }
+    let .Some(edit) = isolate(input) else { return "null" }
+    let history = c.program.words[4]
+    cut_plan(mut c, edit, history, now)
+}
+
+// Read the packet window directly from the selected occurrence. Neither
+// waveforms nor the complete track record cross into JS on each BRP read.
+priv fn channel_music(mut c: Channel, root: std.json.Cursor, tick: u64) -> str fails { std.json.Bad } {
+    let request = read_query(Query {
+        at: root.field("at")?.as_str()?, count: root.field("count")?.as_str()?,
+        warm: root.field("warm")?.as_str()?, rev: root.field("rev")?.as_str()?,
+        fields: root.field("fields")?.as_u64()?, revision: c.revision, now: tick,
+    })
+    if request.status != 200 { return "{\"status\":${request.status}}" }
+    let .Some(span) = on_air(mut c, request.at) else { return "{\"status\":416}" }
+    let source = c.sources[span.handle]
+    let track = std.json.Cursor.new(source.data)
+    let key = track.str_or("opus", "")?
+    if key.is_empty() { return "{\"status\":502}" }
+    let input = BlockInput {
+        request, start: span.start, end: span.end, duration: track.field("duration")?.as_u64()?,
+        id: source.id.clone(), label: Title { artist: track.str_or("artist", "")?, title: track.str_or("title", "")? },
+    }
+    let .Some(block) = music_block(move input) else { return "{\"status\":502}" }
+    join_fields("{\"status\":200,\"key\":${std.json.encode(key)}}", std.json.encode(block))
+}
+
+// Each SSE reader remembers only the last occurrence and send tick.
+// Replacing a channel invalidates that cursor without retaining a handle
+// to its old program, even if the new start happens to be identical.
+priv fn channel_event(mut c: Channel, root: std.json.Cursor, tick: u64) -> str fails { std.json.Bad } {
+    if c.program.words[5] == 0 { return "null" }
+    let .Some(span) = on_air(mut c, tick) else { return "null" }
+    let handle = root.field("handle")?.as_u64()?
+    let changed = root.u64_or("previous", 0)? != handle || root.u64_or("start", 0)? != span.start
+    let wait = event_wait(if changed { 1 } else { 0 }, root.u64_or("last", 0)?, tick, span.end)
+    if wait > 0 { return "{\"wait\":$wait}" }
+    let data = if wait == 0 { channel_feed(mut c, "event", tick, 0)? } else { ": heartbeat\n\n" }
+    "{\"previous\":$handle,\"start\":${span.start},\"last\":$tick,\"data\":${std.json.encode(data)}}"
+}
+
+priv fn channel_request(mut c: Channel, kind: u32, root: std.json.Cursor, now: u64) -> str fails { std.json.Bad } {
+    match kind {
+        10 => {
+            let .Some(play) = on_air(mut c, root.field("tick")?.as_u64()?) else { return "null" }
+            play_json(c, play, false)
+        },
+        11 => channel_feed(mut c, root.field("kind")?.as_str()?, root.field("tick")?.as_u64()?, root.u64_or("count", 0)?)?,
+        12 => channel_music(mut c, root, now * 48)?,
+        13 => channel_event(mut c, root, now * 48)?,
+        14 => channel_checks(mut c, now, root.bool_or("force", false)?),
+        15 => channel_repair(mut c, std.json.decode_bytes<Vec<bool>>(root.field("results")?.raw()?)?, now),
+        16 => channel_failure(mut c, root, now)?,
+        _ => "",
+    }
+}
+
+test "staged channels keep promised spans, public tags and old handles until collection" {
+    let l = Ledger {}
+    let data = r#"{"spec":{"id":"one","name":"One","access":"public","key":"catalog/a","listed":true,"history":3,"limit":0},
+        "catalog":{"epoch":48000,"seed":1,"rotation":"sequential","tracks":[
+        {"id":"a","key":"mp3/a","size":48,"indexKey":"index/b","frames":42,"rate":48000,"channels":2,"duration":48000,
+        "title":"a\nb","artist":"Zoë","genre":["jazz"],"number":null,"waveform":"wave","future":"hidden","art":{"key":"art/c","type":"image/png"}}]}}"#
+    let initial = ledger_request(mut l, 8, 1000, data)?
+    assert std.json.Cursor.new(initial).field("handle")?.as_u64()? == 1
+    keep_channels(mut l, [1])
+    let a = Admission { id: "stream", station: "one", action: "mp3" }
+    let lease = ledger_admit(mut l, a, StreamLimits { brp: false, server: 1, station: 0, user: 0 }, 1100)
+    let _ = ledger_delivery(mut l, lease.handle, 1, 1200, 1000, 144000)
+    let edit = data.replace("{\"spec\":", "{\"old\":1,\"spec\":").replace("mp3/a", "mp3/b")
+    assert ledger_request(mut l, 8, 1300, edit.replace("\"rate\":48000", "\"rate\":44100"))?.contains("Incompatible")
+    assert ledger_request(mut l, 8, 1300, edit.replace("\"channels\":2", "\"channels\":1"))?.contains("Incompatible")
+    assert l.channels.len() == 1
+    let next = ledger_request(mut l, 8, 1300, edit)?
+    let saved = std.json.Cursor.new(next).field("plan")?
+    assert saved.field("epoch")?.as_u64()? == 144000
+    assert saved.field("prior")?.index(0)?.field("track")?.field("future")?.as_str()? == "hidden"
+    assert l.live.get_cloned("one").unwrap_or(0) == 1 && l.channels.len() == 2
+    let text = ledger_request(mut l, 11, 1400, r#"{"handle":2,"kind":"schedule","tick":100000}"#)?
+    assert !text.contains("hidden") && !text.contains("mp3/") && text.contains("\"number\":null")
+    assert text.split("\"waveform\"").len() == 2 && text.contains("/api/stations/one/art/a")
+    let json = std.json.Cursor.new(text)
+    assert json.field("upcoming")?.index(0)?.field("tick")?.as_u64()? == 144000
+    assert json.field("recent")?.index(0)?.field("tick")?.as_u64()? == 95999
+    assert json.field("track")?.field("genre")?.index(0)?.as_str()? == "jazz"
+    let view = std.json.decode<Schedule>(schedule_text(text, "one", 0)?)?
+    assert view.track.title == "a\nb" && view.covers.len() == 1
+    assert ledger_request(mut l, 11, 1400, r#"{"handle":2,"kind":"event","tick":100000}"#)? == "data: $text\n\n"
+    keep_channels(mut l, [2])
+    assert ledger_request(mut l, 10, 1400, r#"{"handle":1,"tick":144000}"#)?.is_empty()
+    assert ledger_request(mut l, 10, 1400, r#"{"handle":2,"tick":144000}"#)?.contains("mp3/b")
+    let fault = ledger_request(mut l, 16, 3100, r#"{"handle":2,"key":"mp3/b","id":"a","start":144000,"at":148800}"#)?
+    let damaged = edit.replace("{\"old\":1,", "{\"plan\":$fault,")
+    let _ = ledger_request(mut l, 8, 3100, damaged)?
+    assert ledger_request(mut l, 14, 3200, r#"{"handle":3,"force":true}"#)?.contains("mp3/b")
+    let repair = ledger_request(mut l, 15, 3200, r#"{"handle":3,"results":[true]}"#)?
+    assert std.json.Cursor.new(repair).field("epoch")?.as_u64()? == 153600
+    keep_channels(mut l, [2])
+    assert l.channels.len() == 1 && !l.channels.contains(3)
+}
+
+test "the committed station owns BRP windows, SSE cursors and the shared limit" {
+    let l = Ledger {}
+    let data = r#"{"spec":{"id":"one","name":"One","access":"public","key":"catalog/a","listed":true,"history":3,"limit":1},
+        "catalog":{"epoch":48000,"seed":1,"brp":true,"rotation":"sequential","tracks":[
+        {"id":"a","key":"mp3/a","opus":"opus/b","size":48,"indexKey":"index/b","frames":1000,"rate":48000,
+        "channels":2,"duration":1152000,"title":"Test","artist":"Example"}]}}"#
+    let _ = ledger_request(mut l, 8, 1000, data)?
+    keep_channels(mut l, [1])
+    let _ = install_site(mut l, r#"{"limit":8,"privateOnly":false,"roles":[],"grants":[],
+        "stations":[{"id":"one","access":"public","listed":true}],"roster":{"users":[],"disabled":[],"aliases":[]}}"#)?
+    let a = Admission { id: "s", station: "one", action: "control", upgrade: true }
+    assert site_admission(mut l, a, 1000).status == 200
+    a.action = "mp3"
+    assert site_admission(mut l, a, 1001).error == "Listener limit reached"
+    let args = r#"{"handle":1,"fields":4,"at":"48000","rev":"1","warm":"0","count":"10"}"#
+    let block = std.json.Cursor.new(ledger_request(mut l, 12, 1000, args)?)
+    assert block.field("key")?.as_str()? == "opus/b" && block.field("length")?.as_u64()? == 4000
+    assert ledger_request(mut l, 12, 4000, args)? == "{\"status\":416}"
+    let cursor = r#"{"handle":1,"previous":1,"last":48000,"start":48000}"#
+    assert ledger_request(mut l, 13, 1100, cursor)? == "{\"wait\":1000}"
+    assert ledger_request(mut l, 13, 16000, cursor)?.contains("heartbeat")
+    assert ledger_request(mut l, 13, 16000, cursor.replace("\"previous\":1", "\"previous\":2"))?.contains("data: ")
+}

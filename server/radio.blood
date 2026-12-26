@@ -1,0 +1,182 @@
+namespace bloodlet
+
+// One fixed allocation per Web Audio connection. Keep decoder progress
+// at the front for AudioData callbacks. WebSocket probes may arrive in
+// the middle of a fetch or decode, so they never borrow the output frame.
+@repr(C)
+pub struct WebRadio {
+    pub decoder: WebDecoder = WebDecoder {}
+    pub receiver: Receiver = Receiver {}
+    pub serial: u32
+    pub facts: u32 = 0
+    pub expected: u32 = 0
+    pub granted: u32 = 0
+}
+
+@export("bl_radio_size")
+pub fn radio_size() -> u32 { std.mem.size_of<WebRadio>().to_u32() }
+
+@export("bl_radio_open")
+pub fn radio_open(mut radio: WebRadio, s: Listener) {
+    radio = WebRadio { serial: s.serial }
+}
+
+@export("bl_radio_now")
+pub fn radio_now(radio: WebRadio, local: f64) -> f64 {
+    if radio.receiver.revision == 0 { 0.0 } else { local + radio.receiver.offset }
+}
+
+// The host can race a close code, a failed HTTP read and a device error.
+// Accumulate the facts until the read loop unwinds. Retire queued samples
+// immediately on rotation, denial, suspension or an incomplete decoder.
+// 0 upgrade error, 1 read/close, 2 unsupported device, 3 discard.
+@export("bl_radio_failure")
+pub fn radio_failure(mut radio: WebRadio, source: u32, code: u32) -> u32 {
+    let reason = match source {
+        0 => classify_failure(1, code),
+        1 => classify_failure(0, code),
+        2 => 2u32,
+        _ => 0u32,
+    }
+    radio.facts |= reason
+    radio.granted = 0
+    radio.expected = 0
+    if radio.facts & 1 != 0 || code == 4002 || source == 3 {
+        clear_queue(mut radio.receiver)
+        return 1
+    }
+    0
+}
+
+@export("bl_radio_retry")
+pub fn radio_retry(mut radio: WebRadio, mut s: Listener, jitter: f64) -> i32 {
+    let delay = interrupt_audio(mut s, radio.serial, radio.facts, 0, jitter)
+    if delay >= 0 { radio.serial = s.serial }
+    delay
+}
+
+// Recheck after a retry timer. A late revocation can arrive after the
+// failed read but before the next socket has been opened.
+@export("bl_radio_join")
+pub fn radio_join(mut radio: WebRadio, s: Listener) -> u32 {
+    if radio.serial != s.serial || s.playing == 0 || s.transport != 2 || radio.facts != 0 { return 0 }
+    begin_sync(mut radio.receiver)
+    radio.expected = 0
+    radio.decoder = WebDecoder {}
+    radio.granted = 0
+    timeout_budget(0, 3)
+}
+
+@export("bl_radio_ping")
+pub fn radio_ping(mut radio: WebRadio, tick: u64) -> u32 {
+    if radio.facts != 0 { return 0 }
+    send_ping(mut radio.receiver, tick, 0)
+}
+
+// First accepted reply supplies the session ID. Later probes may refine
+// the clock but must agree with the first grant on this socket.
+@export("bl_radio_reply")
+pub fn radio_reply(mut radio: WebRadio, mut buffer: [u8], n: u32, tick: u64, mut effects: [u32]) -> i32 {
+    if radio.facts != 0 || n.to_u64() > buffer.len() || effects.len() != 2 { return -1 }
+    let previous = radio.receiver.revision
+    let delay = receive_reply(mut radio.receiver, buffer[0..n.to_u64()], tick)
+    if delay <= 0 { return delay }
+    effects[0] = 0
+    effects[1] = 0
+    if radio.granted == 0 {
+        effects[0] = session_id(radio.receiver, mut buffer)
+        if effects[0] == 0 { return -1 }
+        if previous != radio.receiver.revision { effects[1] = 1 }
+        radio.granted = 1
+    }
+    delay
+}
+
+@export("bl_radio_read")
+pub fn radio_read(mut radio: WebRadio, tick: u64, mut query: [u8]) -> i32 {
+    if radio.granted == 0 || radio.expected != 0 { return -1 }
+    request_query(mut radio.receiver, tick, mut query)
+}
+
+// A response cannot reserve more than one decoder block. Check the
+// declared length before the browser allocates a body, then compare the
+// actual length before exposing any packet to WebCodecs.
+@export("bl_radio_header")
+pub fn radio_header(mut radio: WebRadio, status: u32, length: f64) -> u32 {
+    // The control socket can close while fetch is delivering its headers.
+    // A denial still applies to that read after the grant is retired.
+    if status != 200 {
+        let _ = radio_failure(mut radio, 1, status)
+        return 0
+    }
+    if radio.granted == 0 || radio.receiver.reading == 0 || radio.expected != 0 { return 0 }
+    radio.expected = web_length(length)
+    radio.expected
+}
+
+@export("bl_radio_block")
+pub fn radio_block(mut radio: WebRadio, cue: [u8], length: u32, configured: u32) -> u32 {
+    let expected = radio.expected
+    radio.expected = 0
+    if radio.granted == 0 || expected == 0 || length != expected { return 0 }
+    web_block(mut radio.decoder, mut radio.receiver, cue, length.to_u64(), configured)
+}
+
+@export("bl_radio_finish")
+pub fn radio_finish(mut radio: WebRadio, local: f64, device: f64, latency: f64, mut out: [f64]) -> i32 {
+    if radio.granted == 0 || out.len() != 3 { return -1 }
+    let now = local + radio.receiver.offset
+    let action = web_finish(mut radio.decoder, mut radio.receiver, now, device, latency)
+    if action > 0 {
+        out[0] = radio.receiver.when
+        out[1] = radio.receiver.from
+        out[2] = radio.receiver.length
+    }
+    action
+}
+
+@export("bl_radio_ready")
+pub fn radio_ready(radio: WebRadio, mut s: Listener) -> u32 {
+    if radio.granted == 0 { return 0 }
+    audio_ready(mut s, radio.serial)
+}
+
+test "a rejected music response and decoder failure cannot fall back after a denial" {
+    let s = Listener { stations: 1, playing: 1, transport: 2, preferred: 3, serial: 1 }
+    let r = WebRadio { serial: 1 }
+    assert radio_join(mut r, s) == 5000 && radio_ping(mut r, 0) > 0
+    let msg = std.bytes.of_str(r#"{"type":"state","echo":"0","rev":1,"cut":null,"received":1000,"sent":1000,"until":200000,"session":"abc-1"}"#)
+    let n = msg.len().to_u32()
+    let effects = [0u32; 2]
+    assert radio_reply(mut r, mut msg, n, 5, mut effects) == 250
+    assert effects == [5u32, 1] && radio_now(r, 10.0) == 1008.0
+    assert radio_read(mut r, 6, mut msg) == 0
+    assert radio_header(mut r, 403, 400.0) == 0
+    assert radio_failure(mut r, 2, 0) == 1
+    assert radio_retry(mut r, mut s, 0.0) == -1
+    assert radio_join(mut r, s) == 0
+}
+
+test "browser read reservations expire on a new join and stale timers cannot reclaim audio" {
+    let s = Listener { stations: 1, playing: 1, transport: 2, preferred: 3, serial: 1 }
+    let r = WebRadio { serial: 1, granted: 1, receiver: Receiver { reading: 1 } }
+    assert radio_header(mut r, 200, 400.0) == 400
+    assert radio_header(mut r, 200, 800.0) == 0 && radio_block(mut r, "", 800, 1) == 0
+    assert r.expected == 0
+    assert radio_retry(mut r, mut s, 0.0) >= 0 && radio_join(mut r, s) > 0
+    assert r.receiver.reading == 0 && r.expected == 0
+    assert radio_failure(mut r, 1, 4003) == 1 && radio_join(mut r, s) == 0
+    s.serial += 1
+    assert radio_retry(mut r, mut s, 0.0) == -4
+}
+
+test "a music denial after a socket failure overrides retry and fallback" {
+    for status in [401u32, 403, 429] {
+        let s = Listener { stations: 1, playing: 1, transport: 2, preferred: 3, serial: 1 }
+        let r = WebRadio { serial: 1, granted: 1, receiver: Receiver { reading: 1, next: 48000 } }
+        assert radio_failure(mut r, 1, 1006) == 0
+        assert radio_header(mut r, status, 0.0) == 0 && r.receiver.next == 0
+        assert radio_failure(mut r, 2, 0) == 1
+        assert radio_retry(mut r, mut s, 0.0) == -1 && s.blocked == 1
+    }
+}

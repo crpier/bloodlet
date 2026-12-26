@@ -1,0 +1,85 @@
+namespace bloodlet
+
+// One MediaSession per service. Publish the exact same strings to the
+// notification and the system session, even while previewing another feed.
+priv fn publish_media(session: Peer, state: u32, speed: u32, title: jni.JValue, artist: jni.JValue)
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let playback = builder(session.env, "android/media/session/PlaybackState", "()V", [])?
+    // STOP, PAUSE, PLAY, PLAY_PAUSE. A live station cannot seek.
+    configure(playback, "setActions", "J", [jni.JValue.from_i64(519)])?
+    configure(playback, "setState", "IJF", [arg(state), jni.JValue.from_i64(-1), jni.JValue.from_f32(speed.to_f32())])?
+    peer_send(session, "setPlaybackState", "(Landroid/media/session/PlaybackState;)V", [built(playback)?])?
+    if title.raw() == 0 { return }
+    let tags = builder(session.env, "android/media/MediaMetadata", "()V", [])?
+    let pair = "Ljava/lang/String;Ljava/lang/String;"
+    configure(tags, "putString", pair, [peer_text(session, "android.media.metadata.TITLE")?, title])?
+    configure(tags, "putString", pair, [peer_text(session, "android.media.metadata.ARTIST")?, artist])?
+    peer_send(session, "setMetadata", "(Landroid/media/MediaMetadata;)V", [built(tags)?])?
+}
+
+priv fn pending_action(p: Peer, pause: bool) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let path = if pause { "org/bloodlet/radio/RadioService" } else { "org/bloodlet/radio/MainActivity" }
+    let target = jni.find_class(p.env, path)?
+    let context = jni.JValue.from_obj(p.target)
+    let intent = java_object(p.env, "android/content/Intent", "(Landroid/content/Context;Ljava/lang/Class;)V",
+        [context, jni.JValue.from_obj(target.as_object())])?
+    if pause {
+        let _ = java_call(intent, "setAction", "(Ljava/lang/String;)Landroid/content/Intent;", [peer_text(p, "pause")?])?
+    }
+    let method = if pause { "getService" } else { "getActivity" }
+    // FLAG_IMMUTABLE, explicit components only.
+    java_static(p.env, "android/app/PendingIntent", method,
+        "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
+        [context, arg(if pause { 1 } else { 0 }), jni.JValue.from_obj(intent.target), arg(0x04000000)])?
+}
+
+priv fn foreground_note(p: Peer, session: Peer, title: jni.JValue, subtitle: jni.JValue,
+                        logo: u32, icon: u32, compact: jni.JValue) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let launch = pending_action(p, false)?
+    let pause = pending_action(p, true)?
+    peer_send(session, "setSessionActivity", "(Landroid/app/PendingIntent;)V", [launch])?
+    let context = jni.JValue.from_obj(p.target)
+    let note = builder(p.env, "android/app/Notification", "(Landroid/content/Context;Ljava/lang/String;)V",
+        [context, peer_text(p, "radio")?])?
+    configure(note, "setSmallIcon", "I", [arg(logo)])?
+    configure(note, "setContentTitle", "Ljava/lang/CharSequence;", [title])?
+    configure(note, "setContentText", "Ljava/lang/CharSequence;", [subtitle])?
+    configure(note, "setContentIntent", "Landroid/app/PendingIntent;", [launch])?
+    configure(note, "setOnlyAlertOnce", "Z", [jni.JValue.from_bool(true)])?
+    configure(note, "setOngoing", "Z", [jni.JValue.from_bool(true)])?
+    let symbol = java_static(p.env, "android/graphics/drawable/Icon", "createWithResource",
+        "(Landroid/content/Context;I)Landroid/graphics/drawable/Icon;", [context, arg(icon)])?
+    let action = builder(p.env, r"android/app/Notification$Action",
+        "(Landroid/graphics/drawable/Icon;Ljava/lang/CharSequence;Landroid/app/PendingIntent;)V",
+        [symbol, peer_text(p, "Pause")?, pause])?
+    configure(note, "addAction", r"Landroid/app/Notification$Action;", [built(action)?])?
+    let token = java_call(session, "getSessionToken", r"()Landroid/media/session/MediaSession$Token;", [])?
+    let style = java_object(p.env, r"android/app/Notification$MediaStyle", "()V", [])?
+    let _ = java_call(style, "setMediaSession",
+        r"(Landroid/media/session/MediaSession$Token;)Landroid/app/Notification$MediaStyle;", [token])?
+    let _ = java_call(style, "setShowActionsInCompactView", r"([I)Landroid/app/Notification$MediaStyle;", [compact])?
+    configure(note, "setStyle", r"Landroid/app/Notification$Style;", [jni.JValue.from_obj(style.target)])?
+    built(note)?
+}
+
+@export("Java_org_bloodlet_radio_Core_media")
+pub fn android_media(raw: u64, instance: u64, service: u64, media: u64, state: u32, speed: u32,
+                     name: u64, artist: u64, logo: u32, icon: u32, compact: u64) -> i32 {
+    let _ = instance
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let session = peer(env, media) ?? return 1
+        let title = jni.JValue.from_obj(jni.JObject.from_raw(name))
+        let subtitle = jni.JValue.from_obj(jni.JObject.from_raw(artist))
+        publish_media(session, state, speed, title, subtitle) ?? return 1
+        if name != 0 {
+            let p = peer(env, service) ?? return 1
+            let actions = jni.JValue.from_obj(jni.JObject.from_raw(compact))
+            let note = foreground_note(p, session, title, subtitle, logo, icon, actions) ?? return 1
+            peer_send(p, "startForeground", "(ILandroid/app/Notification;)V", [arg(1), note]) ?? return 1
+        }
+        0
+    } }
+}

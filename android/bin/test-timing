@@ -4,5 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../build/core"
 "${BLOOD:-$HOME/.blood/bin/blood}" build bloodlet --release --emit staticlib --emit-header test.h -o test.a
-cc -std=c17 -O2 -Wall -Werror -I. ../../core/timing_test.c test.a -lm -lpthread -ldl -o timing_test
+cc -std=c17 -O2 -Wall -Werror -I. -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+    ../../core/timing_test.c test.a -lopus -lm -lpthread -ldl -o timing_test
 ./timing_test

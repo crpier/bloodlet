@@ -1,0 +1,201 @@
+namespace bloodlet
+
+// Keep the policy input separate from the password database. One projection
+// covers the whole authorized directory and all server-level operations.
+@derive(std.Json)
+priv struct PolicyInput {
+    priv name: str
+    priv groups: Vec<str>
+    priv roles: Vec<Role>
+    priv grants: Vec<Grant>
+    priv stations: Vec<str>
+}
+
+priv fn permission_bit(name: str) -> u8 {
+    match name {
+        "listen" => 1,
+        "monitor" => 2,
+        "manage" => 4,
+        "disconnect" => 8,
+        _ => 0,
+    }
+}
+
+// The first byte holds server permissions. Subsequent bytes follow the
+// station order in the release. A station grant never flows up to server.
+priv fn resolve_permissions(input: PolicyInput, mut out: [u8]) -> u32 {
+    if input.name.is_empty() || out.len() != input.stations.len() + 1 { return 0 }
+    let masks = std.BTreeMap.new<str, u8>()
+    for role in input.roles {
+        let bits = 0u8
+        for action in role.permissions {
+            let bit = permission_bit(action)
+            if bit == 0 { return 0 }
+            bits = bits | bit
+        }
+        if masks.contains(role.name) { return 0 }
+        masks.insert(role.name.clone(), bits)
+    }
+    let scoped = std.BTreeMap.new<str, u8>()
+    let server = 0u8
+    for grant in input.grants {
+        if grant.user.is_empty() == grant.group.is_empty() || grant.server == !grant.stations.is_empty() {
+            return 0
+        }
+        if grant.user != input.name && (grant.group.is_empty() || !input.groups.contains(grant.group)) {
+            continue
+        }
+        let bits = masks.get_cloned(grant.role) ?? 0u8
+        if grant.server {
+            server = server | bits
+        } else {
+            for id in grant.stations {
+                let prior = scoped.get_cloned(id) ?? 0u8
+                scoped.insert(id.clone(), prior | bits)
+            }
+        }
+    }
+    out[0] = server
+    for i in 0..input.stations.len() {
+        out[i + 1] = server | (scoped.get_cloned(input.stations[i]) ?? 0u8)
+    }
+    1
+}
+
+priv fn permissions(bytes: [u8], mut out: [u8]) -> u32 {
+    let policy = try { std.json.decode_bytes<PolicyInput>(bytes)? } catch { std.json.Bad { .. } => return 0 }
+    resolve_permissions(policy, mut out)
+}
+
+// Cached per release and authenticated identity. Account enablement and
+// credential checks are deliberately outside this immutable projection.
+@derive(std.Json)
+priv struct MountAccess {
+    priv id: str
+    priv access: str
+    priv listed: bool
+}
+
+@derive(std.Json)
+priv struct Audience {
+    priv name: str = ""
+    priv groups: Vec<str> = []
+    priv roles: Vec<Role> = []
+    priv grants: Vec<Grant> = []
+    priv stations: Vec<MountAccess>
+}
+
+@derive(Copy, std.Json)
+priv struct Abilities {
+    priv admin: bool
+    priv manage: bool
+    priv disconnect: bool
+}
+
+@derive(std.Json)
+priv struct DirectoryAccess {
+    priv mask: u8
+    priv abilities: Abilities
+    priv guest: bool = false
+    priv allowed: Vec<str> = []
+    priv listed: Vec<str> = []
+}
+
+priv fn directory_access(a: Audience) -> Option<DirectoryAccess> {
+    let signed = !a.name.is_empty()
+    let masks = Vec.filled<u8>(a.stations.len() + 1, 0)
+    if signed {
+        let ids = Vec.with_capacity<str>(a.stations.len())
+        for station in a.stations { ids.push(station.id.clone()) }
+        let input = PolicyInput {
+            name: a.name.clone(), groups: a.groups.clone(), roles: a.roles.clone(),
+            grants: a.grants.clone(), stations: ids,
+        }
+        if resolve_permissions(input, mut masks) == 0 { return .None }
+    }
+    let mask = masks[0]
+    let view = DirectoryAccess { mask, abilities: Abilities {
+        admin: mask & permission_bit("monitor") != 0,
+        manage: mask & permission_bit("manage") != 0,
+        disconnect: mask & permission_bit("disconnect") != 0,
+    } }
+    for i in 0..a.stations.len() {
+        let station = a.stations[i]
+        let access = match station.access {
+            "public" => 2u64, "authenticated" => 1u64, "restricted" => 0u64, _ => continue,
+        }
+        let grant = masks[i + 1] & permission_bit("listen")
+        if can_listen(access, if signed { 1 } else { 0 }, grant.to_u64()) == 0 { continue }
+        if !signed { view.guest = true }
+        view.allowed.push(station.id.clone())
+        if station.listed { view.listed.push(station.id.clone()) }
+    }
+    .Some(view)
+}
+
+test "unlisted public mounts admit guests without leaking restricted stations or scoped permissions" {
+    let a = Audience { stations: [
+        MountAccess { id: "one", access: "public", listed: false },
+        MountAccess { id: "two", access: "authenticated", listed: true },
+        MountAccess { id: "three", access: "restricted", listed: true },
+    ] }
+    let .Some(guest) = directory_access(a) else {
+        assert false
+        return
+    }
+    assert guest.guest && guest.allowed == ["one"] && guest.listed.is_empty()
+    a.name = "alex"
+    a.groups = ["crew"]
+    a.roles = [Role { name: "host", permissions: ["listen", "manage"] }]
+    a.grants = [Grant { role: "host", group: "crew", stations: ["three"] }]
+    let .Some(member) = directory_access(a) else {
+        assert false
+        return
+    }
+    assert !member.abilities.manage && member.listed == ["two", "three"]
+    assert member.allowed == ["one", "two", "three"]
+}
+
+priv fn admit(total: u64, limit: u64, listeners: u64, station_limit: u64,
+             active: u64, user_limit: u64) -> u32 {
+    if (limit > 0 && total >= limit) || (station_limit > 0 && listeners >= station_limit) ||
+        (user_limit > 0 && active >= user_limit) { return 0 }
+    1
+}
+
+test "direct and group grants combine without implicit admin listening" {
+    let policy = PolicyInput {
+        name: "sam", groups: ["listeners"], stations: ["one", "two", "three"],
+        roles: [
+            Role { name: "ops", permissions: ["monitor", "manage"] },
+            Role { name: "audience", permissions: ["listen"] },
+            Role { name: "moderator", permissions: ["disconnect"] },
+        ],
+        grants: [
+            Grant { user: "sam", role: "ops", server: true },
+            Grant { group: "listeners", role: "audience", stations: ["two", "three"] },
+            Grant { user: "sam", role: "moderator", stations: ["two"] },
+            Grant { user: "other", role: "audience", server: true },
+        ],
+    }
+    let out = [0u8; 4]
+    assert permissions(std.json.encode(policy), mut out) == 1
+    assert out[0] == 6 && out[1] == 6 && out[2] == 15 && out[3] == 7
+    policy.grants[1].server = true
+    assert permissions(std.json.encode(policy), mut out) == 0
+    assert permissions("{}", mut out) == 0
+}
+
+test "zero limits are unlimited and each nonzero cap is independent" {
+    assert admit(5, 0, 3, 0, 1, 0) == 1
+    assert admit(5, 6, 3, 4, 1, 2) == 1
+    assert admit(5, 5, 3, 4, 1, 2) == 0
+    assert admit(5, 6, 3, 3, 1, 2) == 0
+    assert admit(5, 6, 3, 4, 1, 1) == 0
+}
+
+test "sparse local configurations use the same defaults as compiled stations" {
+    let cfg = std.json.decode<Radio>(r#"{"stations":[{"id":"one","name":"One","epoch_ms":1}]}"#)?
+    assert cfg.stations[0].access == "restricted" && cfg.stations[0].history == 100
+    assert cfg.failures_per_minute == 8
+}

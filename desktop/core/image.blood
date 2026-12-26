@@ -1,0 +1,84 @@
+namespace bloodlet
+
+// Renderer only. Keep the native decoder and its expanded pixels inside
+// one synchronous request. The caller owns the small reusable upload slot.
+@repr(C)
+priv struct PngImage {
+    priv opaque: u64 = 0
+    priv version: u32 = 1
+    priv width: u32 = 0
+    priv height: u32 = 0
+    priv format: u32 = 0
+    priv flags: u32 = 0
+    priv entries: u32 = 0
+    priv error: u32 = 0
+    priv message: [u8; 64] = [0u8; 64]
+}
+
+priv extern service Images {
+    fn begin(mut image: PngImage, src: [u8]) -> i32 = "png_image_begin_read_from_memory"
+    fn finish(mut image: PngImage, background: u64, @ptr mut out: [u8], stride: i32, colors: u64) -> i32 = "png_image_finish_read"
+    fn free(mut image: PngImage) = "png_image_free"
+    fn init(mode: i32) -> u64 = "tj3Init"
+    fn set(handle: u64, key: i32, value: i32) -> i32 = "tj3Set"
+    fn get(handle: u64, key: i32) -> i32 = "tj3Get"
+    fn header(handle: u64, src: [u8]) -> i32 = "tj3DecompressHeader"
+    fn decode(handle: u64, src: [u8], @ptr mut out: [u8], pitch: i32, format: i32) -> i32 = "tj3Decompress8"
+    fn destroy(handle: u64) = "tj3Destroy"
+    fn info(src: [u8], @ptr mut width: [i32], @ptr mut height: [i32]) -> i32 = "WebPGetInfo"
+    fn webp(src: [u8], mut out: [u8], stride: i32) -> u64 = "WebPDecodeRGBAInto"
+}
+
+priv fn png_cover(src: [u8], mut rgba: [u8]) -> u32 needs { Images } {
+    let image = PngImage {}
+    defer Images.free(mut image)
+    if Images.begin(mut image, src) == 0 || image.width > 4096 || image.height > 4096 { return 0 }
+    let w = image.width.to_i32()
+    let h = image.height.to_i32()
+    let size = cover_size(w, h)
+    if size == 0 { return 0 }
+    image.format = 3
+    let pixels = Vec.filled<u8>(size.to_u64(), 0)
+    if Images.finish(mut image, 0, mut pixels, 0, 0) == 0 { return 0 }
+    scale_cover(pixels, w, h, mut rgba)
+}
+
+priv fn jpeg_cover(src: [u8], mut rgba: [u8]) -> u32 needs { Images } {
+    let handle = Images.init(1)
+    if handle == 0 { return 0 }
+    defer Images.destroy(handle)
+    // Limit both the pixel count and the decoder's internal memory before
+    // it parses a potentially progressive image.
+    if Images.set(handle, 24, 4194304) != 0 || Images.set(handle, 23, 32) != 0 ||
+        Images.header(handle, src) != 0 { return 0 }
+    let w = Images.get(handle, 5)
+    let h = Images.get(handle, 6)
+    let size = cover_size(w, h)
+    if size == 0 { return 0 }
+    let pixels = Vec.filled<u8>(size.to_u64(), 0)
+    if Images.decode(handle, src, mut pixels, 0, 7) != 0 { return 0 }
+    scale_cover(pixels, w, h, mut rgba)
+}
+
+priv fn webp_cover(src: [u8], mut rgba: [u8]) -> u32 needs { Images } {
+    let w = [0i32; 1]
+    let h = [0i32; 1]
+    if Images.info(src, mut w, mut h) == 0 { return 0 }
+    let size = cover_size(w[0], h[0])
+    if size == 0 { return 0 }
+    let pixels = Vec.filled<u8>(size.to_u64(), 0)
+    if Images.webp(src, mut pixels, w[0] * 4) == 0 { return 0 }
+    scale_cover(pixels, w[0], h[0], mut rgba)
+}
+
+@export("bl_decode_cover")
+pub fn decode_cover(src: [u8], mut rgba: [u8]) -> u32 needs { Images } {
+    if src.len() < 8 || src.len() > 2097152 || rgba.len() < 384 * 384 * 4 { return 0 }
+    if src[0] == 137 && src[1] == 80 { return png_cover(src, mut rgba) }
+    if src[0] == 255 && src[1] == 216 { return jpeg_cover(src, mut rgba) }
+    webp_cover(src, mut rgba)
+}
+
+test "png image has the native simplified API size" {
+    assert std.mem.size_of<PngImage>() == 104
+}

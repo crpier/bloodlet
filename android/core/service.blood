@@ -1,0 +1,236 @@
+namespace bloodlet
+
+// One account per foreground service. The main Looper owns this value;
+// no Activity, socket, bitmap or credential is retained in a Blood box.
+priv struct Mobile {
+    priv phone: Phone
+    priv stations: Vec<Listing>
+    priv feeds: Vec<u32> = []
+    priv tracks: Map<u32, MobileTrack> = Map.new()
+    priv covers: CoverCache = CoverCache { wanted: [], ready: [], pending: [] }
+    priv notice: str = ""
+    priv drawer: Vec<SnapshotRow> = []
+    priv drawer_id: u64 = 0
+    priv requests: Map<u32, DrawerJob> = Map.new()
+    priv thumbnails: Vec<str> = []
+}
+
+priv struct MobileTrack {
+    priv schedule: Schedule
+    priv offset: i64
+}
+
+priv struct PhoneEffects {
+    priv display: u32 = 0
+    priv playing: u32 = 0
+    priv serial: u32 = 0
+    priv retire: bool = false
+    priv release: bool = false
+    priv focus: bool = false
+    priv delay: i32 = -1
+    priv remember: str = ""
+    priv retry: i32 = 0
+    priv add: Vec<u32> = []
+    priv drop: Vec<u32> = []
+    priv art: CoverChanges = CoverChanges {}
+    priv media: bool = false
+    priv state: u32 = 0
+    priv speed: u32 = 0
+    priv lease: u32 = 0
+    priv interval: u32 = 0
+    priv title: str = ""
+    priv subtitle: str = ""
+    priv view: str = ""
+    priv offset: i64 = 0
+}
+
+priv fn mobile_session(move stations: Vec<Listing>) -> Mobile {
+    let phone = Phone { listener: Listener { stations: 0 } }
+    let init = [0u32; 4]
+    phone_event(mut phone, 6, stations.len().to_i32(), 0, mut init)
+    Mobile { phone, stations }
+}
+
+priv fn mobile_controls(mut m: Mobile, mut e: PhoneEffects, action: u32, value: i32, held: u32) -> bool {
+    let plan = [0u32; 4]
+    let argument = if action == 8 && !m.notice.is_empty() { 2 } else { value }
+    phone_event(mut m.phone, action, argument, held, mut plan)
+    let effects = plan[2]
+    if effects == 0 { return false }
+    if effects & 2 != 0 {
+        e.retire = true
+        e.release = effects & 64 != 0
+        e.focus = effects & 8 != 0
+        if e.focus { e.delay = plan[3].to_i32() }
+        e.media = true
+        m.notice = ""
+    }
+    true
+}
+
+priv fn mobile_watch(mut m: Mobile, mut e: PhoneEffects) {
+    let changes = [0u32; 4]
+    subscriptions(m.phone.listener, 0, m.feeds.get(0) ?? 0, m.feeds.get(1) ?? 0, mut changes)
+    for i in 0..2 {
+        let id = changes[i]
+        if id == 0 { continue }
+        e.drop.push(id)
+        m.feeds = m.feeds.filter { current => current != id }
+        let _ = m.tracks.remove(id)
+    }
+    for i in 2u64..4 {
+        if changes[i] == 0 { continue }
+        m.feeds.push(changes[i])
+        e.add.push(changes[i])
+    }
+}
+
+priv fn mobile_failure(mut m: Mobile, mut e: PhoneEffects, serial: u32, status: u32, jitter: f64, held: u32) -> bool {
+    let plan = [0i32; 2]
+    service_retry(mut m.phone.listener, serial, status, jitter, mut plan)
+    if plan[0] == -4 { return false }
+    if plan[0] >= 0 {
+        e.delay = plan[0]
+        e.media = true
+        if plan[1] == 4 { m.notice = "Reconnecting…" }
+    } else {
+        let _ = mobile_controls(mut m, mut e, 1, 0, held)
+        m.notice = match plan[1] {
+            1 => "Listener limit reached.",
+            2 => "Disconnected. Check your account.",
+            _ => "BRP stream unavailable.",
+        }
+    }
+    true
+}
+
+priv fn mobile_feed(mut m: Mobile, mut e: PhoneEffects, id: u32, status: u32, data: [u8], now: i64, held: u32) -> bool {
+    if !m.feeds.contains(id) { return false }
+    let targets = feed_action(m.phone.listener, id, status)
+    if targets == 0 { return false }
+    if targets < 0 {
+        let _ = m.tracks.remove(id)
+        if (-targets) & 2 != 0 { let _ = mobile_controls(mut m, mut e, 1, 0, held) }
+        m.notice = "Station access denied."
+        return true
+    }
+    if status != 200 {
+        e.retry = targets
+        return false
+    }
+    if data.len() > 262144 || !document(data) { return false }
+    let last = match m.tracks.get_view(id) { .Some(row) => row.schedule.tick, .None => 0u64 }
+    let station = m.stations[id.to_u64() - 1].id
+    let .Some(schedule) = read_schedule(data, station, last) ?? .None else { return false }
+    let offset = schedule.tick.to_i64() - now
+    m.tracks.insert(id, MobileTrack { schedule, offset })
+    if targets & 1 != 0 { m.covers.failed.clear() }
+    e.media = targets & 2 != 0
+    true
+}
+
+priv fn mobile_media(m: Mobile, mut e: PhoneEffects) {
+    let plan = [0u32; 4]
+    service_media(m.phone.listener, mut plan)
+    e.state = plan[0]
+    e.speed = plan[1]
+    e.lease = plan[2]
+    e.interval = plan[3]
+    if e.playing == 0 { return }
+    let label = MediaLabel { station: m.stations[e.playing.to_u64() - 1].name.clone() }
+    if m.tracks.get_view(e.playing) is .Some(row) {
+        label.title = row.schedule.track.title.clone()
+        label.artist = row.schedule.track.artist.clone()
+    }
+    media_label(mut label)
+    e.title = label.title
+    e.subtitle = label.subtitle
+}
+
+@derive(std.Json)
+priv struct PlayerFields {
+    priv station: str
+    priv playing: bool
+    priv notice: str
+    priv now: i64
+    @std.Json(omit_empty)
+    priv data: Option<Schedule> = .None
+}
+
+priv fn mobile_view(mut m: Mobile, mut e: PhoneEffects, now: i64) {
+    if e.display == 0 { return }
+    let player = PlayerFields { station: m.stations[e.display.to_u64() - 1].name.clone(),
+        playing: e.playing == e.display, notice: m.notice.clone(), now: 0 }
+    m.covers.wanted.clear()
+    if m.tracks.get_view(e.display) is .Some(row) {
+        player.data = .Some(row.schedule.clone())
+        player.now = now + row.offset
+        e.offset = row.offset
+        m.covers.wanted = row.schedule.covers.clone()
+    }
+    e.art = sync_artwork(mut m.covers)
+    let data = std.json.encode(player)
+    e.view = data[1..data.len() - 1].clone()
+}
+
+// 0–9 transport and focus, 10 ready, 11 failed, 12 feed, 13 image,
+// 14 foreground start failure, 15 focus denied. Image completions update
+// the cache only; they never serialize the waveform or rebuild MediaSession.
+priv fn mobile_step(mut m: Mobile, event: u32, value: i32, status: u32, held: u32,
+               now: i64, jitter: f64, data: [u8]) -> Option<PhoneEffects> {
+    let e = PhoneEffects {}
+    let id = std.num.max(value, 0i32).to_u32()
+    if event < 10 {
+        if !mobile_controls(mut m, mut e, event, value, held) { return .None }
+    } else {
+        match event {
+            10 => {
+                let ready = audio_ready(mut m.phone.listener, id)
+                if ready == 0 { return .None }
+                e.remember = m.stations[ready.to_u64() - 1].id.clone()
+                m.notice = ""
+                e.media = true
+            },
+            11 => if !mobile_failure(mut m, mut e, id, status, jitter, held) { return .None },
+            12 => if !mobile_feed(mut m, mut e, id, status, data, now, held) {
+                if e.retry > 0 { return .Some(e) }
+                return .None
+            },
+            13 => {
+                let path = std.text.from_utf8_slice(data) ?? return .None
+                if !m.covers.pending.contains(path) { return .None }
+                cover_event(mut m.covers, path, status != 0)
+                e.art = sync_artwork(mut m.covers)
+                return .Some(e)
+            },
+            14 | 15 => {
+                let _ = mobile_controls(mut m, mut e, 1, 0, held)
+                m.notice = if event == 14 { "Open Bloodlet to resume playback." } else { "Audio is in use." }
+            },
+            _ => return .None,
+        }
+    }
+    mobile_watch(mut m, mut e)
+    e.display = m.phone.listener.shown
+    e.playing = m.phone.listener.playing
+    e.serial = m.phone.listener.serial
+    if e.media { mobile_media(m, mut e) }
+    mobile_view(mut m, mut e, now)
+    .Some(e)
+}
+
+test "phone preview preserves media ownership, ignores stale failure and denies a revoked feed" {
+    let m = mobile_session([
+        Listing { id: "north", name: "North", stream: "", brp: true },
+        Listing { id: "coast", name: "Coast", stream: "", brp: true },
+    ])
+    let start = mobile_step(mut m, 5, 1, 0, 0, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    assert start.focus && start.add == [1u32] && start.title == "North"
+    let ready = mobile_step(mut m, 10, start.serial.to_i32(), 0, 1, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    assert ready.remember == "north" && ready.state == 3
+    let preview = mobile_step(mut m, 5, 2, 0, 1, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    assert preview.display == 2 && preview.playing == 1 && preview.add == [2u32]
+    assert mobile_step(mut m, 11, 0, 403, 1, 0, 0.0, "").is_none()
+    let denied = mobile_step(mut m, 12, 1, 403, 1, 0, 0.0, "").unwrap_or(PhoneEffects {})
+    assert denied.release && denied.retire && denied.playing == 0 && denied.drop == [1u32]
+}

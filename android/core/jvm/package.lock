@@ -1,0 +1,14 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "jni"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:fe31901ffb4da50c1a8957bdeae85c2b7ec62e754293462a8817a85401009f6c"
+      path: "pkg/jni"
+      allow_ffi: true
+    }
+  ]
+}

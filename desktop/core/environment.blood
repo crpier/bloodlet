@@ -1,0 +1,128 @@
+namespace bloodlet
+
+// Keep canonical URI and keyring identity together. GLib handles IDNA
+// and IPv6 normalization, then the native transport checks the destination.
+priv extern service Environment {
+    fn parse(value: std.ffi.CStr, flags: i32, error: u64) -> u64 = "g_uri_parse"
+    fn host(uri: u64) -> Option<std.ffi.CStr> = "g_uri_get_host"
+    fn scheme(uri: u64) -> std.ffi.CStr = "g_uri_get_scheme"
+    fn port(uri: u64) -> i32 = "g_uri_get_port"
+    fn release(uri: u64) = "g_uri_unref"
+    fn lower(name: std.ffi.CStr, size: i64) -> std.ffi.CStr = "g_ascii_strdown"
+    fn address(name: std.ffi.CStr) -> u64 = "g_inet_address_new_from_string"
+    fn numeric(address: u64) -> std.ffi.CStr = "g_inet_address_to_string"
+    fn free(value: std.ffi.CStr) = "g_free"
+    fn folder(path: std.ffi.CStr) -> std.ffi.CStr = "g_path_get_dirname"
+    fn mkdir(path: std.ffi.CStr, mode: i32) -> i32 = "g_mkdir_with_parents"
+    fn save(path: std.ffi.CStr, body: [u8], flags: i32, mode: i32, error: u64) -> i32 = "g_file_set_contents_full"
+    fn config() -> std.ffi.CStr = "g_get_user_config_dir"
+    fn state() -> std.ffi.CStr = "g_get_user_state_dir"
+    fn data() -> std.ffi.CStr = "g_get_user_data_dir"
+    fn runtime() -> std.ffi.CStr = "g_get_user_runtime_dir"
+    fn variable(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "g_getenv"
+    fn local() -> u64 = "g_vfs_get_local"
+    fn file(vfs: u64, path: std.ffi.CStr) -> u64 = "g_vfs_get_file_for_path"
+    fn monitor(file: u64, flags: i32, cancel: u64, error: u64) -> u64 = "g_file_monitor"
+    fn cancel(monitor: u64) -> i32 = "g_file_monitor_cancel"
+    fn remove(obj: u64, id: u64) = "g_signal_handler_disconnect"
+}
+
+priv fn canonical_origin(bytes: [u8]) -> str needs { Environment, Wire, std.mem.Arena } {
+    let value = (std.text.from_utf8_slice(bytes) ?? "").trim()
+    if value.ends_with("/") { value = value[0..value.len() - 1].clone() }
+    let start = value.find("://") ?? return ""
+    if value.ends_with(":") { return "" }
+    for i in start + 3..value.len() {
+        match value.byte(i) {
+            0 | 9 | 10 | 13 | 32 | 35 | 37 | 47 | 63 | 64 | 92 => return "",
+            _ => (),
+        }
+    }
+    let name = std.ffi.CStr.from_str(value) ?? return ""
+    let uri = Environment.parse(name, 0, 0)
+    if uri == 0 { return "" }
+    defer Environment.release(uri)
+    let port = Environment.port(uri)
+    let .Some(raw) = Environment.host(uri) else { return "" }
+    if port == 0 || raw.len() == 0 { return "" }
+    let lower = Environment.lower(raw, -1)
+    defer Environment.free(lower)
+    let host = lower.to_str() ?? return ""
+    if host.contains(":") {
+        let address = Environment.address(lower)
+        if address == 0 { return "" }
+        defer Wire.unref(address)
+        let number = Environment.numeric(address)
+        defer Environment.free(number)
+        let ip = number.to_str() ?? return ""
+        host = "[$ip]"
+    }
+    let scheme = Environment.scheme(uri).to_str() ?? return ""
+    let result = "$scheme://$host"
+    if port > 0 { result.push(":$port") }
+    if desktop_origin(result) == 0 { "" } else { result }
+}
+
+// G_FILE_SET_CONTENTS_CONSISTENT replaces the old settings atomically.
+priv fn persist(path: str, prefs: Preferences) -> bool needs { Environment, std.mem.Arena } {
+    let file = std.ffi.CStr.from_str(path) ?? return false
+    let dir = Environment.folder(file)
+    defer Environment.free(dir)
+    Environment.mkdir(dir, 448) == 0 && Environment.save(file, settings_text(prefs), 1, 384, 0) != 0
+}
+
+priv struct Watch {
+    priv handle: u64
+    priv signal: u64
+}
+
+priv struct DesktopStyle {
+    priv theme: str = ""
+    priv language: str = ""
+    priv registry: str = ""
+    priv socket: str = ""
+    priv monitors: Vec<Watch> = []
+    priv appearance: str = "{}"
+    priv connection: u64 = 0
+    priv source: u32 = 0
+    priv events: ThemeEvents = ThemeEvents {}
+    priv query: u64 = 0
+    priv again: bool = false
+    priv backoff: u32 = 1000
+}
+
+priv fn style_paths(preview: bool) -> DesktopStyle needs { Environment } {
+    if preview { return DesktopStyle {} }
+    let config = Environment.config().to_str() ?? ""
+    let state = Environment.state().to_str() ?? ""
+    let data = Environment.data().to_str() ?? ""
+    let paths = DesktopStyle { theme: "$state/omarchy/current", language: "$config/omarchy/language", registry: "$data/omarchy" }
+    if Environment.variable(c"HYPRLAND_INSTANCE_SIGNATURE") is .Some(env) {
+        let signature = env.to_str() ?? ""
+        if !signature.is_empty() {
+            let runtime = Environment.runtime().to_str() ?? ""
+            paths.socket = "$runtime/hypr/$signature/.socket2.sock"
+        }
+    }
+    paths
+}
+
+priv fn clear_watches(mut s: DesktopStyle) needs { Environment, Wire } {
+    for watch in s.monitors {
+        Environment.remove(watch.handle, watch.signal)
+        let _ = Environment.cancel(watch.handle)
+        Wire.unref(watch.handle)
+    }
+    s.monitors.clear()
+}
+
+priv fn watch_file(mut s: DesktopStyle, path: str, callback: u64, context: u64)
+    needs { Environment, Wire, DBus, std.mem.Arena } {
+    let name = std.ffi.CStr.from_str(path) ?? return
+    let file = Environment.file(Environment.local(), name)
+    defer Wire.unref(file)
+    let monitor = Environment.monitor(file, 0, 0, 0)
+    if monitor == 0 { return }
+    let id = DBus.connect(monitor, c"changed", callback, context, 0, 0)
+    s.monitors.push(Watch { handle: monitor, signal: id })
+}

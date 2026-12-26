@@ -1,0 +1,120 @@
+namespace directory
+
+priv struct Account {
+    priv server: ui.TextField = ui.TextField {}
+    priv user: ui.TextField = ui.TextField {}
+    priv password: ui.TextField = ui.TextField {}
+    priv hidden: ui.TextField = ui.TextField {}
+    priv reveal: bool = false
+    priv remember: bool = false
+}
+
+// Field offsets are byte indices. Keep a separate view with one ASCII
+// placeholder per scalar so masked clipboard and accessibility output
+// never receive the original string.
+priv fn source_offset(value: str, offset: u64) -> u64 {
+    let count = 0u64
+    for i in 0..value.len() {
+        if (value.byte(i) & 192) == 128 { continue }
+        if count == offset { return i }
+        count += 1
+    }
+    value.len()
+}
+
+priv fn mask(mut a: Account) {
+    let stars = ""
+    let anchor = 0u64
+    let caret = 0u64
+    for i in 0..a.password.value.len() {
+        if (a.password.value.byte(i) & 192) == 128 { continue }
+        if i < a.password.selection.anchor { anchor += 1 }
+        if i < a.password.selection.caret { caret += 1 }
+        stars.push_char(std.text.Char(42))
+    }
+    if stars != a.hidden.value { a.hidden.set(stars) }
+    a.hidden.select(anchor, caret)
+}
+
+priv fn edit_password(mut a: Account, move edit: ui.FieldChange) {
+    if !a.reveal {
+        if edit.basis is .Some(rev) {
+            if rev != a.hidden.rev { return }
+        }
+        edit.basis = .None
+        edit.selection.anchor = source_offset(a.password.value, edit.selection.anchor)
+        edit.selection.caret = source_offset(a.password.value, edit.selection.caret)
+    }
+    let _ = a.password.apply_change(edit)
+    mask(mut a)
+}
+
+priv fn forget(mut a: Account) {
+    a.password = ui.TextField {}
+    a.hidden = ui.TextField {}
+    a.reveal = false
+}
+
+priv fn submit(mut a: Account, code: u32) needs { Desktop } {
+    if code == 1 { Desktop.account(code, a.server.value, "", 0) }
+    else if code == 2 { Desktop.account(code, a.user.value, a.password.value, if a.remember { 1 } else { 0 }) }
+    else { Desktop.account(code, "", "", 0) }
+    forget(mut a)
+}
+
+priv fn login(mut v: ui.View<Input>, s: Snapshot, a: Account) {
+    let theme = s.appearance
+    let challenge = !s.challenge.is_empty()
+    let code = if challenge { 2u32 } else { 1u32 }
+    let field = ui.FieldSpec { h: .Fixed { pt: 40.0 }, style: v.style(ui.Style {
+        bg: .Some(ink(theme.shade(7))), color: .Some(ink(theme.foreground)),
+        hover_bg: .Some(ink(theme.shade(12))), border: .Some(ink(theme.shade(25))),
+        hover_border: .Some(ink(theme.shade(55))), border_w: 1.0, radius: 11.0,
+        font: ui.Font.sized(15.0, ui.FACE_MEDIUM),
+    }) }
+    let secondary = v.style(ui.Style {
+        bg: .Some(ink(theme.shade(14))), color: .Some(ink(theme.foreground)),
+        hover_bg: .Some(ink(theme.shade(22))), radius: 14.0, pad: ui.Insets.xy(14.0, 9.0),
+    })
+    let button = v.style(ui.Style {
+        bg: .Some(ink(theme.red())), color: .Some(ink(theme.background)),
+        hover_bg: .Some(ui.Color.mix_srgb(ink(theme.red()), ink(theme.foreground), 0.25)),
+        radius: 18.0, pad: ui.Insets.xy(19.0, 10.0),
+    })
+    v.col("login", ui.Box { gap: 14.0, max_w: 420.0 }) { mut v =>
+        if challenge {
+            caption(mut v, theme.tr("Sign in"), 26.0, theme.foreground)
+            caption(mut v, s.challenge, 15.0, theme.red())
+            caption(mut v, theme.tr("Username"), 14.0, theme.shade(75))
+            v.text_field("user", theme.tr("Username"), a.user, field, |move c| .User(move c))
+            if !s.busy { v.on_key(.Enter, ui.Mods {}, .Account(code)) }
+            caption(mut v, theme.tr("Password"), 14.0, theme.shade(75))
+            if a.reveal {
+                v.text_field("password", theme.tr("Password"), a.password, field, |move c| .Password(move c))
+            } else {
+                v.text_field("masked", theme.tr("Password"), a.hidden, field, |move c| .Password(move c))
+            }
+            if !s.busy { v.on_key(.Enter, ui.Mods {}, .Account(code)) }
+            v.button_styled("show", theme.tr(if a.reveal { "Hide password" } else { "Show password" }),
+                secondary, .Reveal(!a.reveal))
+            if !s.temporary {
+                ui.kit.checkbox(mut v, "save", theme.tr("Remember in system keyring"),
+                    if a.remember { .Checked } else { .Unchecked }, .Remember(!a.remember), theme.scheme())
+            }
+        } else {
+            caption(mut v, theme.tr("Connect to a server"), 26.0, theme.foreground)
+            caption(mut v, theme.tr("Server"), 14.0, theme.shade(75))
+            v.text_field("address", theme.tr("Server"), a.server, field, |move c| .Server(move c))
+            if !s.busy { v.on_key(.Enter, ui.Mods {}, .Account(code)) }
+        }
+        if !s.busy {
+            v.row("actions", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.button_styled("submit", theme.tr(if challenge { "Sign in" } else { "Connect" }), button, .Account(code))
+                if challenge {
+                    v.button_styled("cancel", theme.tr("Back"), secondary, .Account(4))
+                    v.key(.Escape, ui.Mods {}, .Account(4))
+                }
+            }
+        }
+    }
+}

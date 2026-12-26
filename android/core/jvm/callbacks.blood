@@ -1,0 +1,75 @@
+namespace bloodlet
+
+// The panel and the audio library have separate Blood runtimes. Only
+// these immutable JVM identifiers cross the boundary. Resolve them on
+// JNI_OnLoad, where FindClass has the application's class loader.
+@derive(Copy)
+@repr(C)
+pub struct PanelMethods {
+    pub player: u64
+    pub consumed: u64
+    pub action: u64
+}
+
+priv fn panel_methods(env: jni.JniEnv) -> PanelMethods
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let cls = jni.find_class(env, "org/bloodlet/radio/BloodPlayer")?
+    let consumed = jni.get_static_method_id(env, cls, "consumed", "(I)V")?
+    let action = jni.get_static_method_id(env, cls, "action", "(III[B[B)V")?
+    let player = jni.new_global_ref(env, cls.as_object())?
+    PanelMethods { player: jni.GlobalRef.into_raw(move player), consumed: consumed.raw(), action: action.raw() }
+}
+
+@export("bl_bind_panel")
+pub fn bind_panel(raw: u64, mut methods: PanelMethods) -> u32 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        methods = panel_methods(env) ?? return 0
+        1
+    } }
+}
+
+// An empty field is still a non-null array for the Kotlin callback. The
+// main looper holds the only surviving reference and wipes the password
+// even if the submitting view was detached while the action was queued.
+priv fn action_field(env: jni.JniEnv, bytes: [u8]) -> jni.JObject
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let field = jni.new_byte_array(env, bytes.len().to_i32())?
+    if !bytes.is_empty() {
+        jni.set_byte_array_region(env, field, 0, bytes)?
+        if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    }
+    field.as_object()
+}
+
+priv fn notify_panel(env: jni.JniEnv, methods: PanelMethods, generation: i32,
+                     code: i32, value: i32, field: [u8], password: [u8])
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let cls = jni.JClass.from_raw(methods.player)
+    let owner = jni.JValue.from_i32(generation)
+    if code == -1 {
+        let ack = jni.JMethodId.from_raw(methods.consumed)
+        jni.call_static_void_method_a(env, cls, ack, [owner])?
+        return
+    }
+    if generation <= 0 || code < 0 || code > 10 || field.len() > 8192 || password.len() > 8192 { return }
+    if code != 2 && !password.is_empty() { return }
+    if code != 1 && code != 2 && !field.is_empty() { return }
+    let text = action_field(env, field)?
+    defer jni.delete_local_ref(env, jni.LocalRef.from_raw(text.raw())) ?? ()
+    let secret = action_field(env, password)?
+    defer jni.delete_local_ref(env, jni.LocalRef.from_raw(secret.raw())) ?? ()
+    let action = jni.JMethodId.from_raw(methods.action)
+    jni.call_static_void_method_a(env, cls, action, [
+        owner, jni.JValue.from_i32(code), jni.JValue.from_i32(value),
+        jni.JValue.from_obj(text), jni.JValue.from_obj(secret)])?
+}
+
+@export("bl_notify_panel")
+pub fn panel_callback(raw: u64, methods: PanelMethods, generation: i32, code: i32,
+                      value: i32, field: [u8], password: [u8]) {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        notify_panel(env, methods, generation, code, value, field, password) ?? ()
+    } }
+}

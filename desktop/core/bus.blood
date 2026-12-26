@@ -1,0 +1,244 @@
+namespace bloodlet
+
+// GDBus dispatches on the main GLib context. A single registration owns
+// both MPRIS interfaces, the tray, and subscriptions to system events.
+@repr(C)
+pub struct DesktopBus {
+    pub session: u64 = 0
+    pub system: u64 = 0
+    pub monitor: u64 = 0
+    pub network: u64 = 0
+    pub props: u64 = 0
+    pub root: u32 = 0
+    pub player: u32 = 0
+    pub tray: u32 = 0
+    pub watcher: u32 = 0
+    pub sleep: u32 = 0
+    pub owned: u32 = 0
+}
+
+priv extern service DBus {
+    fn get(kind: u32, cancel: u64, err: u64) -> u64 = "g_bus_get_sync"
+    fn xml(@ptr xml: [u8], error: u64) -> u64 = "g_dbus_node_info_new_for_xml"
+    fn interface(node: u64, name: std.ffi.CStr) -> u64 = "g_dbus_node_info_lookup_interface"
+    fn free(node: u64) = "g_dbus_node_info_unref"
+    fn register(bus: u64, path: std.ffi.CStr, info: u64, table: u64, ctx: u64, destroy: u64, err: u64) -> u32 = "g_dbus_connection_register_object"
+    fn remove(bus: u64, id: u32) -> i32 = "g_dbus_connection_unregister_object"
+    fn call(bus: u64, target: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr, method: std.ffi.CStr,
+            args: u64, reply: u64, flags: u32, ms: i32, cancel: u64, err: u64) -> u64 = "g_dbus_connection_call_sync"
+    fn post(bus: u64, target: std.ffi.CStr, path: std.ffi.CStr, iface: std.ffi.CStr, method: std.ffi.CStr,
+            args: u64, reply: u64, flags: u32, ms: i32, cancel: u64, callback: u64, ctx: u64) = "g_dbus_connection_call"
+    fn watch(bus: u64, name: std.ffi.CStr, flags: u32, appeared: u64, vanished: u64, ctx: u64, destroy: u64) -> u32 = "g_bus_watch_name_on_connection"
+    fn unwatch(id: u32) = "g_bus_unwatch_name"
+    fn subscribe(bus: u64, sender: std.ffi.CStr, iface: std.ffi.CStr, member: std.ffi.CStr, path: std.ffi.CStr,
+                 arg: u64, flags: u32, callback: u64, ctx: u64, free: u64) -> u32 = "g_dbus_connection_signal_subscribe"
+    fn unsubscribe(bus: u64, id: u32) = "g_dbus_connection_signal_unsubscribe"
+    fn connect(obj: u64, name: std.ffi.CStr, callback: u64, ctx: u64, destroy: u64, flags: u32) -> u64 = "g_signal_connect_data"
+    fn disconnect(obj: u64, id: u64) = "g_signal_handler_disconnect"
+    fn signal(bus: u64, target: u64, path: std.ffi.CStr, iface: std.ffi.CStr, name: std.ffi.CStr, args: u64, err: u64) -> i32 = "g_dbus_connection_emit_signal"
+    fn string(value: std.ffi.CStr) -> u64 = "g_variant_new_string"
+    fn path(value: std.ffi.CStr) -> u64 = "g_variant_new_object_path"
+    fn number(value: u32) -> u64 = "g_variant_new_uint32"
+    fn integer(value: i64) -> u64 = "g_variant_new_int64"
+    fn boolean(value: u32) -> u64 = "g_variant_new_boolean"
+    fn real(value: f64) -> u64 = "g_variant_new_double"
+    fn variant(value: u64) -> u64 = "g_variant_new_variant"
+    fn tuple(items: [u64]) -> u64 = "g_variant_new_tuple"
+    fn array(kind: std.ffi.CStr, items: [u64]) -> u64 = "g_variant_new_array"
+    fn pair(key: u64, value: u64) -> u64 = "g_variant_new_dict_entry"
+    fn child(value: u64, index: u64) -> u64 = "g_variant_get_child_value"
+    fn get_number(value: u64) -> u32 = "g_variant_get_uint32"
+    fn lookup(dict: u64, key: std.ffi.CStr, kind: u64) -> u64 = "g_variant_lookup_value"
+    fn own(value: u64) -> u64 = "g_variant_ref_sink"
+    fn equal(a: u64, b: u64) -> i32 = "g_variant_equal"
+    fn release(value: u64) = "g_variant_unref"
+}
+
+priv fn name_call(bus: u64, claim: bool) -> u32 needs { DBus } {
+    let name = DBus.string(c"org.mpris.MediaPlayer2.bloodlet")
+    let args = if claim { DBus.tuple([name, DBus.number(4)]) } else { DBus.tuple([name]) }
+    let method = if claim { c"RequestName" } else { c"ReleaseName" }
+    let result = DBus.call(bus, c"org.freedesktop.DBus", c"/org/freedesktop/DBus", c"org.freedesktop.DBus",
+                           method, args, 0, 0, 1500, 0, 0)
+    if result == 0 { return 0 }
+    defer DBus.release(result)
+    let code = DBus.child(result, 0)
+    defer DBus.release(code)
+    DBus.get_number(code)
+}
+
+priv fn install_interfaces(mut b: DesktopBus, table: u64, ctx: u64) needs { DBus } {
+    let xml = r#"<node>
+      <interface name="org.mpris.MediaPlayer2">
+        <method name="Raise"/><method name="Quit"/>
+        <property name="CanQuit" type="b" access="read"/>
+        <property name="CanRaise" type="b" access="read"/>
+        <property name="HasTrackList" type="b" access="read"/>
+        <property name="Identity" type="s" access="read"/>
+        <property name="DesktopEntry" type="s" access="read"/>
+        <property name="SupportedUriSchemes" type="as" access="read"/>
+        <property name="SupportedMimeTypes" type="as" access="read"/>
+      </interface>
+      <interface name="org.mpris.MediaPlayer2.Player">
+        <method name="Play"/><method name="Pause"/><method name="PlayPause"/>
+        <method name="Stop"/><method name="Next"/><method name="Previous"/>
+        <property name="PlaybackStatus" type="s" access="read"/>
+        <property name="Metadata" type="a{sv}" access="read"/>
+        <property name="Volume" type="d" access="readwrite"/>
+        <property name="CanPlay" type="b" access="read"/>
+        <property name="CanPause" type="b" access="read"/>
+        <property name="CanControl" type="b" access="read"/>
+        <property name="CanSeek" type="b" access="read"/>
+        <property name="CanGoNext" type="b" access="read"/>
+        <property name="CanGoPrevious" type="b" access="read"/>
+        <property name="Rate" type="d" access="read"/>
+        <property name="MinimumRate" type="d" access="read"/>
+        <property name="MaximumRate" type="d" access="read"/>
+        <property name="Position" type="x" access="read"/>
+      </interface>
+      <interface name="org.kde.StatusNotifierItem">
+        <method name="Activate"><arg type="i"/><arg type="i"/></method>
+        <method name="SecondaryActivate"><arg type="i"/><arg type="i"/></method>
+        <method name="ContextMenu"><arg type="i"/><arg type="i"/></method>
+        <method name="Scroll"><arg type="i"/><arg type="s"/></method>
+        <property name="Category" type="s" access="read"/>
+        <property name="Id" type="s" access="read"/>
+        <property name="Title" type="s" access="read"/>
+        <property name="IconName" type="s" access="read"/>
+        <property name="Status" type="s" access="read"/>
+        <property name="ItemIsMenu" type="b" access="read"/>
+      </interface>
+    </node>"#
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(xml)
+    bytes.push_bytes([0u8])
+    let node = DBus.xml(bytes.view_of(), 0)
+    if node == 0 { return }
+    defer DBus.free(node)
+    b.root = DBus.register(b.session, c"/org/mpris/MediaPlayer2", DBus.interface(node, c"org.mpris.MediaPlayer2"), table, ctx, 0, 0)
+    b.player = DBus.register(b.session, c"/org/mpris/MediaPlayer2", DBus.interface(node, c"org.mpris.MediaPlayer2.Player"), table, ctx, 0, 0)
+    b.tray = DBus.register(b.session, c"/StatusNotifierItem", DBus.interface(node, c"org.kde.StatusNotifierItem"), table, ctx, 0, 0)
+}
+
+@export("bl_bus_open")
+pub fn bus_open(mut b: DesktopBus, ctx: u64, table: u64, appeared: u64, sleep: u64, network: u64) -> i32 {
+    provide { DBus, Wire } {
+        b.session = DBus.get(2, 0, 0)
+        if b.session != 0 {
+            let result = name_call(b.session, true)
+            if result == 3 {
+                let reply = DBus.call(b.session, c"org.mpris.MediaPlayer2.bloodlet", c"/org/mpris/MediaPlayer2",
+                                     c"org.mpris.MediaPlayer2", c"Raise", 0, 0, 0, 1500, 0, 0)
+                if reply != 0 { DBus.release(reply) }
+                return 0
+            }
+            if result == 1 {
+                b.owned = 1
+                install_interfaces(mut b, table, ctx)
+                b.watcher = DBus.watch(b.session, c"org.kde.StatusNotifierWatcher", 0, appeared, 0, ctx, 0)
+            }
+        }
+        b.system = DBus.get(1, 0, 0)
+        if b.system != 0 {
+            b.sleep = DBus.subscribe(b.system, c"org.freedesktop.login1", c"org.freedesktop.login1.Manager",
+                                     c"PrepareForSleep", c"/org/freedesktop/login1", 0, 0, sleep, ctx, 0)
+        }
+        b.monitor = Wire.monitor()
+        b.network = DBus.connect(b.monitor, c"network-changed", network, ctx, 0, 0)
+        1
+    }
+}
+
+@export("bl_bus_close")
+pub fn bus_close(mut b: DesktopBus) {
+    provide { DBus, Wire } {
+        if b.network != 0 { DBus.disconnect(b.monitor, b.network) }
+        if b.sleep != 0 { DBus.unsubscribe(b.system, b.sleep) }
+        if b.system != 0 { Wire.unref(b.system) }
+        if b.watcher != 0 { DBus.unwatch(b.watcher) }
+        for id in [b.root, b.player, b.tray] {
+            if id != 0 { let _ = DBus.remove(b.session, id) }
+        }
+        if b.owned != 0 { let _ = name_call(b.session, false) }
+        if b.session != 0 { Wire.unref(b.session) }
+        if b.props != 0 { DBus.release(b.props) }
+        b = DesktopBus {}
+    }
+}
+
+@export("bl_announce")
+pub fn announce(b: DesktopBus) {
+    if b.tray == 0 { return }
+    provide { DBus } {
+        DBus.post(b.session, c"org.kde.StatusNotifierWatcher", c"/StatusNotifierWatcher", c"org.kde.StatusNotifierWatcher",
+                  c"RegisterStatusNotifierItem", DBus.tuple([DBus.string(c"/StatusNotifierItem")]), 0, 0, 2000, 0, 0, 0)
+    }
+}
+
+priv fn prop(name: std.ffi.CStr, value: u64) -> u64 needs { DBus } {
+    DBus.pair(DBus.string(name), DBus.variant(value))
+}
+
+@export("bl_bus_update")
+pub fn bus_update(mut b: DesktopBus, state: u32, volume: u32, title: std.ffi.CStr, artist: std.ffi.CStr, station: std.ffi.CStr) {
+    if b.player == 0 { return }
+    provide { DBus } {
+        let status = if state == 0 { c"Stopped" } else if state == 1 { c"Paused" } else { c"Playing" }
+        let available = if state == 0 { 0u32 } else { 1u32 }
+        let track: Vec<u64> = []
+        if state > 1 {
+            track.push(prop(c"mpris:trackid", DBus.path(c"/bloodlet/live")))
+            track.push(prop(c"xesam:title", DBus.string(title)))
+            track.push(prop(c"xesam:artist", DBus.array(c"s", [DBus.string(artist)])))
+            track.push(prop(c"xesam:album", DBus.string(station)))
+        }
+        let props = DBus.own(DBus.array(c"{sv}", [
+            prop(c"PlaybackStatus", DBus.string(status)), prop(c"Volume", DBus.real(volume.to_f64() / 100.0)),
+            prop(c"Metadata", DBus.array(c"{sv}", track)), prop(c"CanPlay", DBus.boolean(available)),
+            prop(c"CanPause", DBus.boolean(available)), prop(c"CanControl", DBus.boolean(available)),
+        ]))
+        if b.props != 0 {
+            if DBus.equal(b.props, props) != 0 {
+                DBus.release(props)
+                return
+            }
+            DBus.release(b.props)
+        }
+        b.props = props
+        let args = DBus.tuple([DBus.string(c"org.mpris.MediaPlayer2.Player"), props, DBus.array(c"s", [])])
+        let _ = DBus.signal(b.session, 0, c"/org/mpris/MediaPlayer2", c"org.freedesktop.DBus.Properties",
+                            c"PropertiesChanged", args, 0)
+    }
+}
+
+@export("bl_bus_property")
+pub fn bus_property(b: DesktopBus, key: std.ffi.CStr) -> u64 {
+    let name = key.to_str() ?? return 0
+    provide { DBus } {
+        if name == "Title" || name == "Identity" { return DBus.string(c"Bloodlet") }
+        if name == "DesktopEntry" || name == "Id" || name == "IconName" { return DBus.string(c"bloodlet") }
+        if name == "Category" { return DBus.string(c"ApplicationStatus") }
+        if name == "Status" { return DBus.string(c"Active") }
+        if name == "CanQuit" || name == "CanRaise" { return DBus.boolean(1) }
+        if name == "ItemIsMenu" || name == "HasTrackList" || name == "CanSeek" ||
+            name == "CanGoNext" || name == "CanGoPrevious" { return DBus.boolean(0) }
+        if name == "Rate" || name == "MinimumRate" || name == "MaximumRate" { return DBus.real(1.0) }
+        if name == "Position" { return DBus.integer(0) }
+        if name == "SupportedUriSchemes" || name == "SupportedMimeTypes" { return DBus.array(c"s", []) }
+        if b.props == 0 { return 0 }
+        DBus.lookup(b.props, key, 0)
+    }
+}
+
+@export("bl_bus_action")
+pub fn bus_action(method: std.ffi.CStr) -> u32 {
+    let name = method.to_str() ?? return 0
+    if name == "Pause" || name == "Stop" { return 1 }
+    if name == "Play" { return 2 }
+    if name == "PlayPause" || name == "SecondaryActivate" { return 3 }
+    if name == "Raise" { return 4 }
+    if name == "Activate" || name == "ContextMenu" { return 5 }
+    if name == "Quit" { return 6 }
+    if name == "Scroll" { return 7 }
+    0
+}

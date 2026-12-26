@@ -1,0 +1,128 @@
+namespace bloodlet
+
+// Keep JVM strings out of the protocol: the wire format and projections
+// are UTF-8. Only ASCII origins and Basic headers use JNI modified UTF-8.
+priv fn java_bytes(env: jni.JniEnv, data: [u8]) -> u64
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    if data.is_empty() || data.len() > 4194304 { return 0 }
+    let array = jni.new_byte_array(env, data.len().to_i32())?
+    jni.set_byte_array_region(env, array, 0, data)?
+    if jni.exception_check(env)? { 0 } else { array.raw() }
+}
+
+priv fn platform_name(env: jni.JniEnv, core: jni.JObject, name: str) -> str
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let cls = jni.get_object_class(env, core)?
+    let resolve = jni.get_method_id(env, cls, "asciiHost", "([B)[B")?
+    let input = jni.JObject.from_raw(java_bytes(env, name)?)
+    if input.raw() == 0 { return "" }
+    let result = jni.call_object_method_a(env, core, resolve, [jni.JValue.from_obj(input)])?
+    if jni.exception_check(env)? || result.raw() == 0 { return "" }
+    let bytes = take_bytes(env, result.raw(), 255)?
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+@export("Java_org_bloodlet_radio_Core_origin")
+pub fn java_origin(raw: u64, instance: u64, bytes: u64) -> u64 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let input = take_bytes(env, bytes, 8192) ?? return 0
+        let .Some(address) = mobile_address(std.text.from_utf8_slice(input) ?? "") else { return 0 }
+        let ascii = platform_name(env, jni.JObject.from_raw(instance), address.name) ?? return 0
+        let origin = mobile_origin(address, ascii)
+        if origin.is_empty() { return 0 }
+        let text = jni.new_string_utf(env, origin) ?? return 0
+        text.raw()
+    } }
+}
+
+@export("Java_org_bloodlet_radio_Core_timeout")
+pub fn java_timeout(raw: u64, instance: u64, phase: u32) -> i64 {
+    let _ = (raw, instance)
+    timeout_budget(2, phase).to_i64()
+}
+
+// Read the directory anonymously first. A stored credential is opened
+// by Keystore only in response to an explicit restore action. The optional
+// identity endpoint is never required for a working public directory.
+priv fn discovery_socket(p: Peer) -> u64
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let cls = jni.find_class(p.env, "org/bloodlet/radio/SocketIO")?
+    let init = jni.get_method_id(p.env, cls, "<init>", "()V")?
+    let wire = jni.new_object_a(p.env, cls, init, [])?
+    peer_check(p)?
+    bind_socket(p.env, wire.raw(), 0, false)?
+}
+
+priv fn restore_header(p: Peer) -> Vec<u8>
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let method = jni.get_method_id(p.env, p.cls, "restore", "()[B")?
+    let result = jni.call_object_method_a(p.env, p.target, method, [])?
+    peer_check(p)?
+    if result.raw() == 0 { return [] }
+    take_bytes(p.env, result.raw(), 8192)?
+}
+
+// Keep sockets, Keystore and authorization values on the directory
+// worker. Only the filtered rows change owners on the main looper.
+@export("Java_org_bloodlet_radio_Core_directory")
+pub fn java_directory(raw: u64, instance: u64, connection: u64, base: u64, auth: u64, previous: u64,
+                      last: u64, saved: u8, remember: u8) -> i32 {
+    let _ = instance
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let p = peer(env, connection) ?? return 4
+        let origin = take_bytes(env, base, 270) ?? return 4
+        let header = take_bytes(env, auth, 8192) ?? return 4
+        let old = take_bytes(env, previous, 1024) ?? []
+        let station = take_bytes(env, last, 1024) ?? []
+        let same = origin == old
+        let prefs = LoginResult { last: std.text.from_utf8_slice(station) ?? "", sameServer: same,
+            restoring: saved != 0 && same, signed: !header.is_empty(), remember: remember != 0, checked: true }
+        for _ in 0..2 {
+            let binding = discovery_socket(p) ?? return 4
+            defer std.hot.box_drop<MobileSocket>(binding)
+            let data: Vec<u8> = []
+            let size = provide { Wire, Channel, std.sys.Clock.Live } {
+                owned_resource(binding, origin, "/api/stations", header, mut data)
+            }
+            if jni.exception_check(env) ?? true { return 4 }
+            if size > 0 && !prefs.signed {
+                let probe = discovery_socket(p) ?? return 4
+                defer std.hot.box_drop<MobileSocket>(probe)
+                let reply = [0u8; 16384]
+                let n = resource(probe, origin, "/api/me", "", mut reply)
+                if jni.exception_check(env) ?? true { return 4 }
+                if n > 0 { prefs.optional = optional_login(reply[0..n.to_u64()]) != 0 }
+            }
+            let status = if size > 0 { 200i32 } else { size }
+            let .Some(result) = arrival(data, prefs, status) else { return 4 }
+            let plan = result.plan
+            match plan.action {
+                "restore" if !prefs.signed && prefs.restoring => {
+                    header = restore_header(p) ?? return 1
+                    if header.is_empty() { return 1 }
+                    prefs.signed = true
+                    prefs.optional = false
+                    prefs.remember = false
+                },
+                "expired" => return 1,
+                "prompt" => return 2,
+                "empty" => return 3,
+                "accept" => {
+                    let count = result.stations.len().to_u32()
+                    let ticket = std.hot.box_new_shared<Vec<Listing>>(move result.stations)
+                    peer_send(p, "accept", "(JIIZZZZ)V", [jni.JValue.from_i64(ticket.to_i64()), arg(count),
+                        arg(plan.initial), jni.JValue.from_bool(prefs.optional), jni.JValue.from_bool(plan.forget),
+                        jni.JValue.from_bool(plan.store), jni.JValue.from_bool(plan.reset)]) ?? {
+                            let _ = std.hot.try_box_drop<Vec<Listing>>(ticket)
+                            return 4
+                        }
+                    return 0
+                },
+                _ => return 4,
+            }
+        }
+        4
+    } }
+}

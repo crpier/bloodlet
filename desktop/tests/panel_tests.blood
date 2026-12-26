@@ -1,0 +1,78 @@
+namespace directory
+
+test "Blood panel keeps station preview, volume and the drop on distinct actions" {
+    let m = Model { state: Snapshot { stations: ["First", "Second"], shown: 1, playing: 1, volume: 65 } }
+    let scene = ui.Scene.new<Input>(900.0, 600.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    let id = ui.key("radio").child("sidebar").child("stations").child("row-1").child("station-1")
+    scene.input_with(mut m, .Activate { id }, draw, on)
+    assert m.queue.len() == 1 && m.queue[0].code == 5 && m.queue[0].value == 2
+    m.state.shown = 2
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    let play = ui.key("radio").child("player").child("transport").child("control").child("drop")
+    scene.input_with(mut m, .Activate { id: play }, draw, on)
+    assert m.queue.len() == 2 && m.queue[1].code == 0
+    scene.input_with(mut m, .Key { key: .Right }, draw, on)
+    scene.input_with(mut m, .Key { key: .Space }, draw, on)
+    assert m.queue.len() == 4 && m.queue[2].code == 13 && m.queue[3].code == 0
+}
+
+test "slow sign-in suppresses controls, translated help leaves playback alone, Ctrl+W hides" {
+    let m = Model { state: Snapshot { startup: 0, challenge: "https://radio.example.org" } }
+    let scene = ui.Scene.new<Input>(740.0, 530.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Key { key: .Enter }, draw, on)
+    assert m.queue.is_empty()
+    m.state = Snapshot { stations: ["First"], shown: 1, playing: 1 }
+    m.state.appearance = std.json.decode<Appearance>(r#"{"background":16777215,"foreground":0,"light":true,"radius":0,"labels":{"Back":"Tilbage"}}"#)?
+    let a = m.state.appearance
+    assert a.tr("Back") == "Tilbage" && a.tr("Quit") == "Quit"
+    assert a.stations().radius == 10.0 && a.shade(75) == 0x404040
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Key { key: .F { n: 1 } }, draw, on)
+    assert m.help
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Key { key: .Space }, draw, on)
+    scene.input_with(mut m, .Key { key: .Escape }, draw, on)
+    assert !m.help && m.queue.is_empty()
+    scene.input_with(mut m, .Key { key: .Char { ch: 119 }, mods: ui.engine.mac_mods(1) }, draw, on)
+    assert m.queue.len() == 1 && m.queue[0].code == 21
+}
+
+test "Basic login edits Unicode without exposing the password in the masked field" {
+    let m = Model { state: Snapshot { challenge: "https://radio.example.org" } }
+    let scene = ui.Scene.new<Input>(740.0, 530.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    let id = ui.key("radio").child("player").child("login").child("masked")
+    scene.input_with(mut m, .Focus { id }, draw, on)
+    scene.input_with(mut m, .Commit { text: "é🌍" }, draw, on)
+    assert m.account.hidden.value == "**" && m.account.password.value == "é🌍"
+    scene.input_with(mut m, .Key { key: .Left }, draw, on)
+    scene.input_with(mut m, .Key { key: .Space }, draw, on)
+    assert m.account.password.value == "é 🌍" && m.queue.is_empty()
+    scene.input_with(mut m, .Key { key: .Backspace }, draw, on)
+    assert m.account.password.value == "é🌍"
+    let login = ui.key("radio").child("player").child("login")
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Focus { id: login.child("show") }, draw, on)
+    scene.input_with(mut m, .Key { key: .Enter }, draw, on)
+    assert m.account.reveal && m.queue.is_empty()
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Commit { text: "x" }, draw, on)
+    assert m.account.password.value == "éx🌍" && m.account.hidden.value == "***"
+    scene.input_with(mut m, .Activate { id: login.child("save").child("action") }, draw, on)
+    assert m.account.remember && m.queue.is_empty()
+    scene.input_with(mut m, .Focus { id: login.child("password") }, draw, on)
+    scene.input_with(mut m, .Key { key: .Enter }, draw, on)
+    assert m.queue.len() == 1 && m.queue[0].value == 2
+    forget(mut m.account)
+    assert m.account.password.value.is_empty() && m.account.hidden.value.is_empty()
+}

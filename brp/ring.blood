@@ -1,17 +1,107 @@
 namespace bloodlet
 
-// Schedule the next network wake at the receiver's two-second low water
-// mark. An event-driven desktop client need not wake ten times per second.
-@export("bl_wait")
-pub fn wait_ms(r: Receiver, now: u64) -> u32 {
-    if r.next <= now || r.next - now <= 96000 { return 0 }
-    std.num.min(3000u64, (r.next - now - 96000 + 47) / 48).to_u32()
+// Occupied device intervals, independent of sample amplitude. This also
+// counts delivered digital silence. Producer and consumer hold the device
+// lock for these operations; neither path allocates.
+@repr(C)
+pub struct Delivery {
+    pub cursor: u64 = 0
+    pub starts: [u64; 32] = [0u64; 32]
+    pub stops: [u64; 32] = [0u64; 32]
+    pub head: u64 = 0
+    pub count: u64 = 0
+}
+
+@export("bl_queue")
+pub fn queue_samples(mut q: Delivery, mut ring: [f32], played: u64, start: u64, pcm: [f32]) -> u32 {
+    queue_pcm(mut q, mut ring, played, start, pcm)
+}
+
+priv fn queue_pcm(mut q: Delivery, mut ring: [f32], played: u64, start: u64, pcm: [f32]) -> u32 {
+    let tail = (q.head + q.count + 31) % 32
+    let merge = q.count > 0 && start <= q.stops[tail]
+    if !merge && q.count == 32 { return 0 }
+    if write_pcm(mut ring, played, start, pcm) == 0 { return 0 }
+    let stop = start + pcm.len() / 2
+    if merge {
+        q.stops[tail] = std.num.max(q.stops[tail], stop)
+    } else {
+        let next = (tail + 1) % 32
+        q.starts[next] = std.num.max(played, start)
+        q.stops[next] = stop
+        q.count += 1
+    }
+    1
+}
+
+@export("bl_delivered")
+pub fn delivered(mut q: Delivery, at: u64, frames: u64) -> u64 {
+    advance_delivery(mut q, at, frames)
+}
+
+priv fn advance_delivery(mut q: Delivery, at: u64, frames: u64) -> u64 {
+    q.cursor = at + frames
+    let total = 0u64
+    while q.count > 0 && q.starts[q.head] < q.cursor {
+        let first = std.num.max(q.starts[q.head], at)
+        let last = std.num.min(q.stops[q.head], q.cursor)
+        if last > first { total += last - first }
+        if q.stops[q.head] > q.cursor {
+            q.starts[q.head] = q.cursor
+            break
+        }
+        q.head = (q.head + 1) % 32
+        q.count -= 1
+    }
+    total
+}
+
+// PipeWire counts absolute ticks, AudioTrack counts frames from an epoch.
+// Clip against the same presentation clock before touching either device.
+@export("bl_native_submit")
+pub fn native_submit(mut r: Receiver, mut q: Delivery, mut ring: [f32], pcm: [f32],
+                     cursor: u64, epoch: u64, latency: f64) -> i32 {
+    submit_pcm(mut r, mut q, mut ring, pcm, cursor, epoch, latency)
+}
+
+priv fn submit_pcm(mut r: Receiver, mut q: Delivery, mut ring: [f32], pcm: [f32],
+                     cursor: u64, epoch: u64, latency: f64) -> i32 {
+    let device = cursor.to_f64() / 48000.0
+    let presentation = (epoch + cursor).to_f64() + r.offset
+    let result = complete_block(mut r, pcm.len().to_u32(), presentation, device, latency)
+    if result <= 0 { return result }
+    let start = (r.when * 48000.0 + 0.5).to_u64()
+    let first = (r.from * 48000.0 + 0.5).to_u64() * 2
+    let last = first + (r.length * 48000.0 + 0.5).to_u64() * 2
+    if first >= last || last > pcm.len() { return -1 }
+    let played = if q.cursor == 0 { cursor } else { q.cursor }
+    if queue_pcm(mut q, mut ring, played, start, pcm[first..last]) == 0 { return -1 }
+    1
+}
+
+test "delivery counts queued silence across gaps, clock corrections and wrap" {
+    let q = Delivery {}
+    let ring = [0.0f32; 32]
+    let pcm = [0.0f32; 8]
+    for i in 0..80 {
+        let at = i * 16
+        assert queue_samples(mut q, mut ring, at, at + 1, pcm) == 1
+        assert queue_samples(mut q, mut ring, at, at + 5, pcm) == 1
+        assert queue_samples(mut q, mut ring, at, at + 12, pcm) == 1
+        assert q.count == 2 && delivered(mut q, at, 4) == 3
+        assert delivered(mut q, at + 6, 10) == 7 && q.count == 0
+        assert delivered(mut q, at, 16) == 0
+    }
 }
 
 // Convert a PipeWire timestamp to an output position. Small variations in
 // callback timing must not insert silence or repeat the end of a block.
 @export("bl_device")
 pub fn device_tick(previous_end: u64, now: u64) -> u64 {
+    output_tick(previous_end, now)
+}
+
+priv fn output_tick(previous_end: u64, now: u64) -> u64 {
     if previous_end > 0 && std.num.max(previous_end, now) - std.num.min(previous_end, now) < 1200 {
         return previous_end
     }
@@ -22,6 +112,10 @@ pub fn device_tick(previous_end: u64, now: u64) -> u64 {
 // skipped frames so the ring cannot replay them on the next revolution.
 @export("bl_realign")
 pub fn realign(mut ring: [f32], previous: u64, at: u64) -> u32 {
+    realign_pcm(mut ring, previous, at)
+}
+
+priv fn realign_pcm(mut ring: [f32], previous: u64, at: u64) -> u32 {
     if previous == 0 || previous == at { return 0 }
     let frames = ring.len() / 2
     let gap = std.num.max(previous, at) - std.num.min(previous, at)
@@ -44,6 +138,10 @@ pub fn realign(mut ring: [f32], previous: u64, at: u64) -> u32 {
 // frame it reads. This ring holds at most six seconds, independent of uptime.
 @export("bl_enqueue")
 pub fn enqueue(mut ring: [f32], played: u64, start: u64, samples: [f32]) -> u32 {
+    write_pcm(mut ring, played, start, samples)
+}
+
+priv fn write_pcm(mut ring: [f32], played: u64, start: u64, samples: [f32]) -> u32 {
     let frames = ring.len() / 2
     let count = samples.len() / 2
     if frames == 0 || count > frames || start + count > played + frames { return 0 }
@@ -60,9 +158,13 @@ pub fn enqueue(mut ring: [f32], played: u64, start: u64, samples: [f32]) -> u32 
 
 @export("bl_render")
 pub fn render_frames(mut ring: [f32], start: u64, gain: f32, mut out: [f32]) {
+    render_pcm(mut ring, start, gain, mut out)
+}
+
+priv fn render_pcm(mut ring: [f32], start: u64, gain: f32, mut out: [f32]) {
     let frames = ring.len() / 2
     if frames == 0 { return }
-    for i in 0u64..out.len() / 2 {
+    for i in 0..out.len() / 2 {
         let src = (start + i) % frames * 2
         out[2 * i] = ring[src] * gain
         out[2 * i + 1] = ring[src + 1] * gain

@@ -1,5 +1,11 @@
 # Bloodlet operator guide
 
+**Experimental publisher:** Blood 0.0.23 marks its cryptography and TLS
+implementations as unaudited and unsuitable for production. The native
+publisher uses them for Argon2id, SHA-256 and HTTPS requests carrying the
+operator token. The Worker verifies passwords independently. Linux and
+Android listeners use their platforms' TLS implementations.
+
 ## Cloudflare installation
 
 1. Use a private working copy for [station configuration](#configuration).
@@ -10,7 +16,7 @@
    copy. Both environments use `PRIVATE_ONLY` by default, which rejects
    public stations. Keep R2 private even if you enable public stations.
 3. [Build and publish](#build-and-publish) with a separate operator token
-   per environment. Check `npm run operator -- status` and take a
+   per environment. Check `.local/publisher status` and take a
    [backup](#recovery-and-backups) before changing an existing deployment.
 
 ## Checking a player rollout
@@ -162,9 +168,27 @@ Radio {
 
 ## Build and publish
 
-1. Install the dependencies in [README.md](README.md), then run `npm run build`.
-   The first build fetches the locked official Blood `ui.web` package.
-   `npm run operator -- validate` reads and validates the sources offline.
+For a deployed server, build the standalone operator from `server/` using
+Blood 0.0.23. Install ffprobe and FFmpeg with libopus and libsoxr.
+The operator needs no Node.js installation. Set the account variables named
+in your private `radio()` configuration before validation.
+
+```sh
+mkdir -p .local
+blood pkg fetch
+blood build --release -o .local/publisher
+.local/publisher validate
+```
+
+Validation uses existing files. For the bundled demo, run the local runner
+once to prepare those files. Only the loopback runner supplies test
+rotations and demo data over stdin. Remote publication uses `radio()`
+compiled into the executable. Treat that executable as private.
+
+1. To build the Worker too, install the dependencies in [README.md](README.md)
+   and run `npm run build`. This also builds the operator. The first build
+   fetches the locked official Blood `ui.web` package.
+   `.local/publisher validate` reads and validates the sources offline.
    Validation includes frame structure and source format. BRP stations also
    exercise offline encoding. No audio encoder runs in the Worker.
 2. `npm run package:worker` dry-runs staging and production builds using the
@@ -183,8 +207,13 @@ Radio {
    `BLOODLET_PUBLISH_TOKEN` to the matching secret (at least 32 characters)
    and the configured password variables. For loopback, set the token before
    starting the runner and use `http://127.0.0.1:8787`. Use fresh secrets per
-   environment. `npm run operator -- publish` accepts non-demo stations only.
-   `npm run operator -- status` reports the active revision and station health.
+   environment. `.local/publisher publish` accepts non-demo stations only.
+   `.local/publisher status` reports the active revision and station health.
+   The operator reads the bearer token from its environment. Blood's HTTP
+   client verifies HTTPS peers against system roots and refuses redirects.
+   The target needs IPv4 and TLS 1.3; plain HTTP is limited to loopback.
+   The codec processes receive no account variables. Allow scratch space
+   under `.local/` for media preparation.
 5. Publishing uses immutable SHA-256 object names. It checks uploaded objects,
    stores indexes separately, validates references and mirrors the fallback
    into the Durable Object before activating the revision. A failed candidate
@@ -234,7 +263,7 @@ a brief retry and shared exclusion. The console reports degraded, fallback
 or offline status. Restore missing objects or reindex corrupt sources, then
 retry. Recovered primary audio takes over at a track boundary.
 
-1. `npm run operator -- backup /private/path/radio.backup` creates a new
+1. `.local/publisher backup /private/path/radio.backup` creates a new
    mode-0600 file containing the compiled configuration, password hashes,
    aggregate counters, timeline state and media references. Archive the
    trusted Blood source separately. Keep backups encrypted and outside Git.
@@ -243,12 +272,16 @@ retry. Recovered primary audio takes over at a track boundary.
    history. Do not delete unreferenced objects until rollback and backup
    retention requirements are settled.
 3. Restore the private objects to the destination with their SHA-256
-   checksums. Run `npm run operator -- restore /private/path/radio.backup`.
+   checksums. Run `.local/publisher restore /private/path/radio.backup`.
+   Preserve the backup bytes: the operator checks each catalog and release
+   against its original digest before uploading anything.
    The tool republishes the catalogs and policy and verifies referenced
    objects before activation. Restore replaces policy and disabled accounts
    with those in the backup. Review access after restoring.
-4. `npm run operator -- rollback` restores the previous active snapshot,
-   including its policy. Check `status` and confirm audio and permissions.
+4. `.local/publisher rollback` restores the previous active snapshot,
+   including its policy and disabled accounts. It preserves current login
+   edits for surviving accounts and keeps cumulative counters. Check
+   `status` and confirm audio and permissions.
 
 ## Release checks
 

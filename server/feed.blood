@@ -1,0 +1,61 @@
+namespace bloodlet
+
+// Listener API output is an allowlist. Adding an operator-only field to a
+// catalog must never make it part of /now, /history or an SSE event.
+// Copy JSON values verbatim so sparse tags, nulls and numeric precision
+// survive a round trip, including through backups made by older publishers.
+priv fn public_tag(key: str, current: bool) -> bool {
+    match key {
+        "id" | "title" | "artist" | "album" | "albumArtist" => true,
+        "year" | "genre" | "disc" | "number" | "peaks" => true,
+        "rate" | "channels" | "bitrate" | "duration" | "codec" => true,
+        "waveform" => current,
+        _ => false,
+    }
+}
+
+priv fn feed_track(mut text: std.bytes.Bytes, station: str, row: std.json.Cursor,
+              current: bool) fails { std.json.Bad } {
+    let track = row.field("track")?
+    let index = row.field("i")?.as_u64()?
+    let id = track.field("id")?.as_str()?
+    let path = "/api/stations/$station/art/$id"
+    text.push_str("{\"index\":")
+    text.push_u64(index)
+    text.push_str(",\"artwork\":")
+    if row.bool_or("cover", false)? && artwork_path(station, path) {
+        text.push_str(std.json.encode(path))
+    } else {
+        text.push_str("null")
+    }
+    while true {
+        let .Some(field) = track.next_field()? else { break }
+        let key = std.text.from_utf8_slice(field.key_raw) ?? ""
+        if !public_tag(key, current) { continue }
+        text.push_str(",\"")
+        text.push_str(key)
+        text.push_str("\":")
+        text.push_bytes(field.value.raw()?)
+    }
+    text.push_byte(125)
+}
+
+// Start an occurrence; callers may append the two schedule arrays before
+// closing it. Historical ticks point at the final sample of each play.
+priv fn feed_play(mut text: std.bytes.Bytes, station: str, row: std.json.Cursor,
+             tick: u64, current: bool, history: bool) -> bool fails { std.json.Bad } {
+    let start = row.field("start")?.as_u64()?
+    let end = row.field("end")?.as_u64()?
+    if start >= end || end > 9007199254740991 || (current && (tick < start || tick >= end)) {
+        return false
+    }
+    text.push_str("{\"station\":\"$station\",\"start\":")
+    text.push_u64(start)
+    text.push_str(",\"end\":")
+    text.push_u64(end)
+    text.push_str(",\"tick\":")
+    text.push_u64(if current { tick } else if history { end - 1 } else { start })
+    text.push_str(",\"track\":")
+    feed_track(mut text, station, row, current)?
+    true
+}

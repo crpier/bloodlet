@@ -1,0 +1,189 @@
+namespace bloodlet
+
+// The Worker parses URLs, checks the operator token in constant time and
+// forwards only facts about headers. Never include a cookie, token, ticket
+// or Authorization header in the Wasm request model.
+@derive(std.Json)
+priv struct GatewayRequest {
+    priv path: str
+    priv method: str = "GET"
+    priv secure: bool = false
+    priv local: bool = false
+    priv html: bool = false
+    priv privateOnly: bool = false
+    priv identified: bool = false
+    priv operator: bool = false
+    priv adminHeader: bool = false
+    priv origin: bool = false
+    priv sameOrigin: bool = false
+    priv upgrade: bool = false
+}
+
+priv fn console_route(path: str, html: bool) -> bool {
+    path.starts_with("/admin/") || (path == "/admin" && html)
+}
+
+// Console cookies are resolved in SQLite. An enabled account still needs
+// a current monitor grant, including when requesting scripts or Wasm.
+@derive(std.Json)
+priv struct ConsoleRequest {
+    priv path: str
+    priv method: str
+    priv form: bool
+    priv authorized: bool
+}
+
+priv fn console_action(r: ConsoleRequest) -> Route {
+    if r.method == "POST" {
+        if r.path == "/admin/logout" { return Route { action: "logout" } }
+        if r.path == "/admin/session" {
+            return Route { action: if r.form { "verify" } else { "forbidden" } }
+        }
+    }
+    if r.path == "/admin/player.css" { return Route { action: "style" } }
+    if r.path == "/admin/manrope.woff2" { return Route { action: "font" } }
+    let home = r.path == "/admin" || r.path == "/admin/"
+    if !r.authorized { return Route { action: if home { "login" } else { "expired" } } }
+    if home { return Route { action: "console" } }
+    if !r.path.starts_with("/admin/") { return Route {} }
+    let resource = r.path[6..r.path.len()].clone()
+    if resource == "/api/me" { return Route { action: "identity" } }
+    Route { action: if resource.starts_with("/api/admin/") { "admin" } else { "asset" }, resource }
+}
+
+// The generation check takes precedence even over a successful login.
+// The host checks it again after asynchronous session hashing.
+priv fn console_duration(current: u32, status: u32, monitor: u32) -> i32 {
+    if current == 0 { return -1 }
+    if status == 429 { return -429 }
+    if status != 200 || monitor == 0 { return -403 }
+    8 * 3600
+}
+
+test "console login is independent of cached listener credentials and expires on a policy change" {
+    let r = ConsoleRequest { method: "GET", path: "/admin", authorized: false, form: false }
+    assert console_action(r).action == "login"
+    r.path = "/admin/player.wasm"
+    assert console_action(r).action == "expired"
+    r.authorized = true
+    assert console_action(r).resource == "/player.wasm"
+    r.path = "/admin/api/admin/users"
+    assert console_action(r).action == "admin" && console_action(r).resource == "/api/admin/users"
+    r.path = "/admin/session"
+    r.method = "POST"
+    assert console_action(r).action == "forbidden"
+    r.form = true
+    assert console_action(r).action == "verify"
+    assert console_duration(1, 200, 1) == 28800 && console_duration(0, 200, 1) == -1
+    assert console_duration(1, 429, 0) == -429 && console_duration(1, 200, 0) == -403
+}
+
+priv fn operator_object(path: str) -> Route {
+    let prefix = "/internal/objects/"
+    if !path.starts_with(prefix) { return Route { action: "forward" } }
+    let key = path[prefix.len()..path.len()]
+    for kind in ["mp3", "index", "art", "opus", "catalog", "release"] {
+        if object_key(key, kind) {
+            return Route { action: "object", id: key.clone(), resource: key[kind.len() + 1..key.len()].clone() }
+        }
+    }
+    Route {}
+}
+
+priv fn gateway(r: GatewayRequest) -> Route {
+    if !r.secure && !r.local { return Route { action: "forbidden" } }
+    if r.path == "/health" { return Route { action: "health" } }
+    if r.path.starts_with("/internal/") {
+        if !r.operator { return Route { action: "forbidden" } }
+        let route = operator_object(r.path)
+        if route.action == "forward" && r.upgrade && r.origin && !r.sameOrigin {
+            return Route { action: "forbidden" }
+        }
+        return route
+    }
+    let console = console_route(r.path, r.html)
+    if r.privateOnly && !console && !r.identified { return Route { action: "challenge" } }
+    if r.method != "GET" {
+        let form = r.path == "/admin/session" || r.path == "/admin/logout"
+        let api = r.path.starts_with("/api/admin/") || r.path.starts_with("/admin/api/admin/")
+        if !form && !api { return Route { action: "method" } }
+        if (form && r.method != "POST") || (!form && !r.adminHeader) ||
+            ((console || r.origin) && !r.sameOrigin) { return Route { action: "forbidden" } }
+    }
+    if r.upgrade && r.origin && !r.sameOrigin { return Route { action: "forbidden" } }
+    Route { action: "forward" }
+}
+
+@export("bl_gateway")
+pub fn gateway_json(input: [u8], mut out: [u8]) -> i32 {
+    let r = try { std.json.decode_bytes<GatewayRequest>(input)? } catch { std.json.Bad { .. } => return 0 }
+    write_projection(std.json.encode(gateway(r)), mut out)
+}
+
+// This runs inside the coordinator after the edge check. Public stations
+// can be hidden from the directory without making their direct URLs private.
+priv fn dispatch(path: [u8], html: u32, signed: u32, guest: u32) -> u32 {
+    let name = std.text.from_utf8_slice(path) ?? ""
+    if name.starts_with("/internal/") { return 1 }
+    if console_route(name, html != 0) { return 2 }
+    if name == "/admin" || name.starts_with("/api/admin/") { return if signed != 0 { 3 } else { 4 } }
+    if signed == 0 && (guest == 0 || name == "/login") { return 4 }
+    match name {
+        "/ready" => 5,
+        "/api/stations" => 6,
+        "/" | "/login" => 7,
+        "/api/me" => 8,
+        _ => 0,
+    }
+}
+
+priv fn history_count(maximum: u32, supplied: u32, value: f64) -> u32 {
+    if supplied == 0 { return std.num.min(maximum, 20) }
+    if !(value >= 1.0 && value <= maximum.to_f64()) || value != value.floor() { return 0 }
+    value.to_u32()
+}
+
+test "gateway separates the operator, browser console and listener authentication surfaces" {
+    let req = GatewayRequest { path: "/health", privateOnly: true }
+    assert gateway(req).action == "forbidden"
+    req.secure = true
+    assert gateway(req).action == "health"
+    req.path = "/admin"
+    assert gateway(req).action == "challenge"
+    req.html = true
+    assert gateway(req).action == "forward"
+    req.path = "/admin/session"
+    req.method = "POST"
+    assert gateway(req).action == "forbidden"
+    req.origin = true
+    req.sameOrigin = true
+    assert gateway(req).action == "forward"
+    req.path = "/admin/api/admin/users/example/disable"
+    assert gateway(req).action == "forbidden"
+    req.adminHeader = true
+    assert gateway(req).action == "forward"
+    req.path = "/internal/status"
+    assert gateway(req).action == "forbidden"
+    req.operator = true
+    assert gateway(req).action == "forward"
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    req.path = "/internal/objects/index/$hash"
+    assert gateway(req).id == "index/$hash" && gateway(req).resource == hash
+    req.path.push("0")
+    assert gateway(req).action == "missing"
+    req.path = "/brp/1/example/control"
+    req.identified = true
+    req.method = "GET"
+    req.upgrade = true
+    req.sameOrigin = false
+    assert gateway(req).action == "forbidden"
+}
+
+test "dispatch challenges guest sign in and bounds history independently of station visibility" {
+    assert dispatch("/admin", 0, 1, 0) == 3 && dispatch("/admin", 1, 1, 0) == 2
+    assert dispatch("/login", 0, 0, 1) == 4 && dispatch("/login", 0, 1, 0) == 7
+    assert dispatch("/api/stations", 0, 0, 0) == 4 && dispatch("/api/stations", 0, 0, 1) == 6
+    assert history_count(50, 0, 0.0) == 20 && history_count(5, 0, 0.0) == 5
+    assert history_count(5, 1, 5.0) == 5 && history_count(5, 1, 5.5) == 0
+    assert history_count(5, 1, 3.5) == 0 && history_count(5, 1, 6.0) == 0
+}

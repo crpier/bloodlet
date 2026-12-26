@@ -1,0 +1,139 @@
+namespace bloodlet
+
+// GSocketClient verifies the certificate chain and hostname against system
+// trust. Disable proxies so a loopback request can never leave the device.
+priv extern service Wire {
+    fn client() -> u64 = "g_socket_client_new"
+    fn tls(client: u64, enabled: u32) = "g_socket_client_set_tls"
+    fn proxy(client: u64, enabled: u32) = "g_socket_client_set_enable_proxy"
+    fn timeout(client: u64, seconds: u32) = "g_socket_client_set_timeout"
+    fn address(@ptr host: [u8], port: u16) -> u64 = "g_network_address_new"
+    fn connect(client: u64, address: u64, cancel: u64, error: u64) -> u64 = "g_socket_client_connect"
+    fn input(stream: u64) -> u64 = "g_io_stream_get_input_stream"
+    fn output(stream: u64) -> u64 = "g_io_stream_get_output_stream"
+    fn socket(stream: u64) -> u64 = "g_socket_connection_get_socket"
+    fn set_timeout(socket: u64, seconds: u32) = "g_socket_set_timeout"
+    fn wait(socket: u64, condition: u32, us: i64, cancel: u64, error: u64) -> i32 = "g_socket_condition_timed_wait"
+    fn read(input: u64, mut data: [u8], cancel: u64, @ptr mut error: [u64]) -> i64 = "g_pollable_input_stream_read_nonblocking"
+    fn write(output: u64, data: [u8], size: u64, cancel: u64, error: u64) -> i32 = "g_output_stream_write_all"
+    fn io_domain() -> u32 = "g_io_error_quark"
+    fn matches(error: u64, domain: u32, code: i32) -> i32 = "g_error_matches"
+    fn free(error: u64) = "g_error_free"
+    fn unref(obj: u64) = "g_object_unref"
+    fn cancel_new() -> u64 = "g_cancellable_new"
+    fn cancel(token: u64) = "g_cancellable_cancel"
+    fn cancelled(token: u64) -> i32 = "g_cancellable_is_cancelled"
+    fn monitor() -> u64 = "g_network_monitor_get_default"
+    fn available(monitor: u64) -> i32 = "g_network_monitor_get_network_available"
+    fn local(@ptr path: [u8]) -> u64 = "g_unix_socket_address_new"
+    fn fd(socket: u64) -> i32 = "g_socket_get_fd"
+}
+
+@export("bl_online")
+pub fn online() -> i32 { provide { Wire } { Wire.available(Wire.monitor()) } }
+
+// Keep the local connection alive until its file descriptor is detached
+// from the desktop event loop. Hyprland uses a pathname Unix socket.
+priv fn theme_open(path: [u8], mut fd: [i32]) -> u64 needs { Wire } {
+    if path.is_empty() || path.len() > 107 || fd.is_empty() { return 0 }
+    let name = [0u8; 108]
+    for i in 0..path.len() {
+        if path[i] == 0 { return 0 }
+        name[i] = path[i]
+    }
+    let client = Wire.client()
+    defer Wire.unref(client)
+    Wire.timeout(client, 1)
+    Wire.proxy(client, 0)
+    let address = Wire.local(name)
+    defer Wire.unref(address)
+    let stream = Wire.connect(client, address, 0, 0)
+    if stream != 0 { fd[0] = Wire.fd(Wire.socket(stream)) }
+    stream
+}
+
+@derive(Copy)
+@repr(C)
+pub struct ThemeEvents {
+    pub matched: u32 = 0
+}
+
+// Recognize a reload even when it spans reads, retaining no event payload.
+@export("bl_theme_read")
+pub fn theme_read(stream: u64, mut state: ThemeEvents) -> i32 {
+    let data = [0u8; 4096]
+    let error = [0u64; 1]
+    let n = provide { Wire } {
+        let count = Wire.read(Wire.input(stream), mut data, 0, mut error)
+        if error[0] != 0 { Wire.free(error[0]) }
+        count
+    }
+    if n <= 0 { return -1 }
+    let reload = false
+    let prefix = "configreloaded>>"
+    for i in 0..n.to_u64() {
+        if data[i] == 10 {
+            if state.matched == prefix.len().to_u32() { reload = true }
+            state.matched = 0
+        } else if state.matched < prefix.len().to_u32() {
+            if prefix.byte(state.matched.to_u64()) == data[i] { state.matched += 1 }
+            else { state.matched = 255 }
+        }
+    }
+    if reload { 1 } else { 0 }
+}
+
+@export("bl_cancel_new")
+pub fn cancel_new() -> u64 { provide { Wire } { Wire.cancel_new() } }
+@export("bl_cancel")
+pub fn cancel_io(token: u64) { provide { Wire } { Wire.cancel(token) } }
+@export("bl_cancel_free")
+pub fn cancel_free(token: u64) { provide { Wire } { Wire.unref(token) } }
+
+priv fn socket_open(cancel: u64, host: str, port: u16, tls: u32, ms: u32) -> u64 needs { Wire } {
+    let name = [0u8; 272]
+    if host.len() >= name.len() { return 0 }
+    for i in 0..host.len() { name[i] = host.byte(i) }
+    let client = Wire.client()
+    defer Wire.unref(client)
+    Wire.proxy(client, 0)
+    Wire.tls(client, tls)
+    Wire.timeout(client, (std.num.min(ms, 6000u32) + 999) / 1000)
+    let address = Wire.address(name, port)
+    defer Wire.unref(address)
+    Wire.connect(client, address, cancel, 0)
+}
+
+priv fn socket_write(stream: u64, cancel: u64, data: [u8], ms: u32) -> bool needs { Wire } {
+    if ms == 0 { return false }
+    Wire.set_timeout(Wire.socket(stream), (ms + 999) / 1000)
+    Wire.write(Wire.output(stream), data, 0, cancel, 0) != 0
+}
+
+// Drain already decrypted bytes before waiting on the underlying socket.
+// The same cancellable interrupts DNS, handshake, reads and writes.
+priv fn socket_read(stream: u64, cancel: u64, mut data: [u8], ms: u32) -> i32 needs { Wire, std.sys.Clock } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), ms.to_u64())
+    let input = Wire.input(stream)
+    // GSocket also applies the inherited connect timeout to timed_wait.
+    // Don't cut a healthy 24-second SSE idle window down to six seconds.
+    let socket = Wire.socket(stream)
+    Wire.set_timeout(socket, (ms + 999) / 1000)
+    loop {
+        let error = [0u64; 1]
+        let n = Wire.read(input, mut data, cancel, mut error)
+        if n >= 0 { return n.to_i32() }
+        if error[0] == 0 { return -1 }
+        let blocked = Wire.matches(error[0], Wire.io_domain(), 27) // G_IO_ERROR_WOULD_BLOCK
+        Wire.free(error[0])
+        if blocked == 0 { return -1 }
+        let left = remaining_ms(deadline)
+        if left == 0 { return -2 }
+        if Wire.wait(socket, 1, left.to_i64() * 1000, cancel, 0) == 0 {
+            if cancel != 0 && Wire.cancelled(cancel) != 0 { return -1 }
+            return -2
+        }
+    }
+}
+
+priv fn socket_close(stream: u64) needs { Wire } { Wire.unref(stream) }

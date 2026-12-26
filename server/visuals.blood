@@ -1,12 +1,28 @@
 namespace bloodlet
 
-fn phase(t: f64, start: f64, end: f64) -> f64 {
+@export("bl_progress")
+pub fn progress(now: u64, start: u64, end: u64) -> u64 {
+    if now <= start || end <= start { return 0 }
+    if now >= end { return 10000 }
+    let elapsed = now - start
+    if elapsed > 1844674407370955 {
+        return (elapsed.to_f64() * 10000.0 / (end - start).to_f64()).to_u64()
+    }
+    elapsed * 10000 / (end - start)
+}
+
+test "waveform progress clamps at a boundary and handles large station ticks" {
+    assert progress(7, 7, 7) == 0 && progress(10, 7, 9) == 10000
+    assert progress(4000000000000000, 0, 8000000000000000) == 5000
+}
+
+priv fn phase(t: f64, start: f64, end: f64) -> f64 {
     if t <= start { return 0.0 }
     if t >= end { return 1.0 }
     (t - start) / (end - start)
 }
 
-fn smooth(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+priv fn smooth(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
 
 // SVG coordinates in the drop's 60 x 60 viewBox. Hold the interrupted fill
 // level across reversals. The return value requests another animation frame.
@@ -90,7 +106,7 @@ pub fn waveform(levels: [f64], width: u32, height: u32, position: u32, mut out: 
     for level in levels { if level > peak { peak = level } }
     out[0] = if step * 0.59 < 3.0 { step * 0.59 } else { 3.0 }
     out[1] = std.f64.floor(cursor + 0.5) - 1.0
-    for i in 0u64..count {
+    for i in 0..count {
         let x = step * (i.to_f64() + 0.5)
         let v = if levels.len() > 0 {
             let level = levels[(2 * i + 1) * levels.len() / (2 * count)]

@@ -4,7 +4,7 @@ import {readFile, writeFile, mkdtemp, rm} from "node:fs/promises";
 import {execFileSync} from "node:child_process";
 import {randomBytes} from "node:crypto";
 import {fixture, start} from "../tools/local.mjs";
-import {publisher} from "../tools/publish.mjs";
+import {publisher} from "../tools/native.mjs";
 
 let server;
 const api = "/api/stations/after-hours";

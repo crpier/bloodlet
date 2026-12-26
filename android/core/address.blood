@@ -1,0 +1,92 @@
+namespace bloodlet
+
+// Keep the original API's bare-host shorthand. Split the raw address
+// before IDNA conversion; a converted name cannot supply a scheme, port,
+// path or user info. The saved origin also authenticates the Keystore blob.
+priv struct MobileAddress {
+    priv secure: bool
+    priv name: str
+    priv port: u32
+}
+
+priv fn mobile_address(text: str) -> Option<MobileAddress> {
+    let input = text.trim()
+    if input.is_empty() || input.len() > 8192 { return .None }
+    let start = 0u64
+    let secure = true
+    let i = input.find("://") ?? input.len()
+    if i < input.len() {
+        let scheme = std.text.ascii_lower_str(input[0..i].clone())
+        if scheme != "https" && scheme != "http" { return .None }
+        secure = scheme == "https"
+        start = i + 3
+    }
+    let end = input.len()
+    if input.ends_with("/") { end -= 1 }
+    if start >= end { return .None }
+    let authority = input[start..end]
+    let bracketed = authority.starts_with("[")
+    let closing = if bracketed { authority.find("]") ?? return .None } else { 0u64 }
+    let split = authority.len()
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if b <= 32 || b == 127 { return .None }
+        match b {
+            35 | 37 | 47 | 63 | 64 | 92 => return .None,
+            91 if i != 0 => return .None,
+            93 if !bracketed || i != closing => return .None,
+            58 if !bracketed || i > closing => {
+                if split != authority.len() { return .None }
+                split = i
+            },
+            _ => {},
+        }
+    }
+    if split == 0 || (bracketed && split != closing + 1) { return .None }
+    let port = if secure { 443u32 } else { 80u32 }
+    if split != authority.len() {
+        let n = 0u32
+        for i in split + 1..authority.len() {
+            let b = authority.byte(i)
+            if b < 48 || b > 57 { return .None }
+            n = n * 10 + (b - 48).to_u32()
+            if n > 65535 { return .None }
+        }
+        if n == 0 { return .None }
+        port = n
+    }
+    .Some(MobileAddress { secure, port, name: authority[0..split].clone() })
+}
+
+priv fn mobile_origin(address: MobileAddress, ascii: str) -> str {
+    let host = std.text.ascii_lower_str(ascii)
+    if host.is_empty() || host.len() > 255 || host.starts_with("[") != address.name.starts_with("[") { return "" }
+    if host.contains(":") && !host.starts_with("[") { return "" }
+    let local = host == "127.0.0.1" || host == "[::1]"
+    if valid_origin(if address.secure { 1 } else { 2 }, if local { 1 } else { 0 }, 1, 0) == 0 { return "" }
+    let origin = if address.secure { "https://$host" } else { "http://$host" }
+    let default_port = if address.secure { 443u32 } else { 80u32 }
+    if address.port != default_port { origin.push(":${address.port}") }
+    if endpoint_address(origin, "").is_none() { return "" }
+    origin
+}
+
+test "Android origin uses only the validated host and omits the default port" {
+    let .Some(a) = mobile_address(" HTTPS://Bibliothèque.EXAMPLE:0443/ ") else {
+        assert false
+        return
+    }
+    assert a.name == "Bibliothèque.EXAMPLE" && a.secure && a.port == 443
+    assert mobile_origin(a, "XN--BIBLIOTHQUE-59A.EXAMPLE") == "https://xn--bibliothque-59a.example"
+    assert mobile_origin(a, "station.example:8443").is_empty()
+    let .Some(b) = mobile_address("http://[::1]:8000") else {
+        assert false
+        return
+    }
+    assert mobile_origin(b, b.name) == "http://[::1]:8000"
+    assert mobile_origin(b, "[::2]").is_empty()
+    for bad in ["https://", "https://foo:", "foo:0", "foo:65536", "host:+80", "aa@foo", "a%40b",
+                "ftp://foo", "foo/?x", "foo#bar", "[::1]host", "host/path", "a:80:99"] {
+        assert mobile_address(bad).is_none()
+    }
+}

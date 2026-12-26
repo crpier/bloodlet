@@ -2,30 +2,24 @@ namespace directory
 
 // Project ui.web's accessibility labels into native browser controls.
 // The host supplies only station names that the HTTP API authorized.
-struct Model { stations: Vec<str>, playing: bool, muted: bool }
+priv struct Model { priv stations: Vec<str>, priv playing: bool, priv muted: bool }
 @derive(Copy)
-enum Action { Tune(u64), Play, Volume }
-
-fn transport(playing: bool) -> str {
-    if playing { "Tune out" } else { "Tune in" }
-}
+priv enum Action { Tune(u32), Play, Volume }
 
 test "transport action describes the next operation" {
     assert transport(false) == "Tune in"
     assert transport(true) == "Tune out"
 }
 
-fn draw(model: Model, mut v: ui.View<Action>) {
+priv fn draw(model: Model, mut v: ui.View<Action>) {
     v.col("radio", ui.Box {}) { mut v =>
         v.button("play", transport(model.playing), .Play)
         v.button("mute", if model.muted { "Unmute" } else { "Mute" }, .Volume)
-        for i in 0u64..model.stations.len() {
-            v.button("station-$i", model.stations[i], .Tune(i))
-        }
+        station_buttons(mut v, model.stations, 0, 0, |handle| Action.Tune(handle))
     }
 }
 
-fn on(mut _model: Model, move _action: Action, move cmds: ui.Cmds<Action>) -> ui.Cmds<Action> {
+priv fn on(mut _model: Model, move _action: Action, move cmds: ui.Cmds<Action>) -> ui.Cmds<Action> {
     cmds
 }
 

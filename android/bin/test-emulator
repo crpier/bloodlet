@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -26,14 +27,27 @@ def shell(*args):
 
 
 def screen():
-    raw = adb("exec-out", "uiautomator", "dump", "/dev/tty")
-    return list(ET.fromstring(raw.split(b"</hierarchy>")[0] + b"</hierarchy>").iter("node"))
+    # During a cold launch uiautomator can report a null accessibility
+    # root. Retry the dump only; a valid tree still has to pass every check.
+    for _ in range(3):
+        raw = adb("exec-out", "uiautomator", "dump", "/dev/tty")
+        start = raw.find(b"<hierarchy")
+        if start >= 0 and b"</hierarchy>" in raw:
+            xml = raw[start:].split(b"</hierarchy>")[0] + b"</hierarchy>"
+            return list(ET.fromstring(xml).iter("node"))
+    raise AssertionError("uiautomator did not return a complete hierarchy")
 
 
-def find(name):
-    for node in screen():
-        if name in (node.get("text"), node.get("content-desc")):
-            return node
+def find(name, *, clickable=False):
+    # A cold Vulkan surface may replace the login surface before publishing
+    # its accessibility nodes. Wait for the requested control before tapping.
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        for node in screen():
+            if clickable and node.get("clickable") != "true":
+                continue
+            if name in (node.get("text"), node.get("content-desc")):
+                return node
     raise AssertionError(f"Missing control: {name}")
 
 
@@ -74,6 +88,29 @@ def swipe(x1, y1, x2, y2):
           str(int(x2*width)), str(int(y2*height)), "350")
 
 
+def rotate_player():
+    rotation = shell("wm", "user-rotation").split()
+    try:
+        shell("wm", "user-rotation", "lock", "1")
+        # A landscape phone has a short viewport. Reach history by scrolling
+        # the player itself, with the station drawer closed.
+        find("Stations: North")
+        width, height = struct.unpack(">II", adb("exec-out", "screencap", "-p")[16:24])
+        assert width > height, (width, height)
+        for _ in range(4):
+            shell("input", "swipe", str(width//2), str(height*9//10),
+                  str(width//2), str(height//3), "420")
+            if any("Recently played" in (n.get("text"), n.get("content-desc")) for n in screen()):
+                break
+        shot("landscape")
+        find("Recently played")
+    finally:
+        shell("wm", "user-rotation", *rotation)
+    find("Stations: North")
+    assert find("Tune out").get("clickable") == "true"
+    shot("restored")
+
+
 def launch():
     shell("am", "start", "-W", "-a", "android.intent.action.MAIN",
           "-c", "android.intent.category.LAUNCHER", "-n", package + "/.MainActivity")
@@ -87,14 +124,27 @@ def restart():
 def sign_in(remember=True):
     nodes = screen()
     fields = [n for n in nodes if n.get("class") == "android.widget.EditText"]
-    assert len(fields) == 2 and fields[1].get("password") == "true"
-    checkbox = next(n for n in nodes if n.get("text") == "Stay signed in")
+    assert len(fields) == 2
+    checkbox = next(n for n in nodes if "Stay signed in" in (n.get("text"), n.get("content-desc")))
     assert checkbox.get("checked") == "true"
     if not remember:
+        tap("Show")
+        tap("Hide")
         tap(checkbox)
+        assert find("Stay signed in").get("checked") == "false"
     tap(fields[0])
+    # BloodView attaches the Android editor on the next presented frame.
+    # Injecting keys before it has focus can send them to the window instead.
+    assert any(n.get("class") == "android.widget.EditText" and n.get("focused") == "true"
+               for n in screen())
     shell("input", "text", config["user"])
-    tap(fields[1])
+    nodes = screen()
+    assert any(n.get("text") == config["user"] for n in nodes)
+    if remember:
+        shell("input", "keyevent", "ENTER")  # IME Next
+    else:
+        tap([n for n in nodes if n.get("class") == "android.widget.EditText"][1])
+    assert any(n.get("password") == "true" for n in screen())
     shell("input", "text", config["pass"])
     shell("input", "keyevent", "ENTER")
     find("Stations: North")
@@ -114,6 +164,8 @@ try:
     config = json.loads(fixture.stdout.readline())
     launch()
     tap("https://radio.example.org")
+    assert any(n.get("class") == "android.widget.EditText" and n.get("focused") == "true"
+               for n in screen())
     shell("input", "text", config["origin"])
     shell("input", "keyevent", "ENTER")
     if guest:
@@ -129,6 +181,12 @@ try:
         assert not sessions()
         print("PASS: guest autoplay and disconnect")
         sys.exit(0)
+    if "--opt-out" in sys.argv:
+        sign_in(remember=False)
+        restart()
+        find("Connect")
+        print("PASS: declined credential storage")
+        sys.exit(0)
     sign_in()
     restart()
     expect("north")
@@ -137,6 +195,10 @@ try:
     find("Up next")
     shot("player")
     original = sessions()[0]["stream"]
+    if "--rotate" in sys.argv:
+        rotate_player()
+        assert sessions()[0]["stream"] == original
+        print("PASS: landscape history, restored controls and uninterrupted playback")
     swipe(.12, .48, .82, .48)
     find("Close stations")
     pid = shell("pidof", package)
@@ -159,18 +221,33 @@ try:
     find("Close stations")
     swipe(.43, .81, .43, .21)
     find("Summit")
-    assert "Legacy" not in [n.get("text") for n in screen()]
+    assert not any("Legacy" in (n.get("text"), n.get("content-desc")) for n in screen())
     swipe(.78, .5, .15, .5)
     find("Stations: North")
     swipe(.18, .46, .78, .46)
-    swipe(.36, .18, .36, .86)
+    find("Close stations")
+    # Fling distance depends on the emulator's frame rate. Wait for the
+    # target row to be visible before using the next accessibility dump.
+    for _ in range(3):
+        swipe(.36, .18, .36, .86)
+        if any("North" in (node.get("text"), node.get("content-desc")) for node in screen()):
+            break
     find("North")
     assert sessions()[0]["stream"] == original
     tap("South")
     find("Stations: South")
     find("Tune in")
     tap("Stations: South")
-    find("Playing")
+    # A partially clipped row can still expose its full-row button while
+    # the small indicator at its center is above the viewport. Scroll to
+    # the top before checking that the dot belongs to North, not South.
+    find("Close stations")
+    swipe(.36, .22, .36, .80)
+    north = find("North", clickable=True)
+    dot = find("Playing")
+    _, top, _, bottom = map(int, re.findall(r"\d+", north.get("bounds")))
+    _, y1, _, y2 = map(int, re.findall(r"\d+", dot.get("bounds")))
+    assert top <= y1 < y2 <= bottom, (north.attrib, dot.attrib)
     shot("preview-sidebar")
     tap("Close stations")
     find("Stations: South")
@@ -243,6 +320,7 @@ try:
     print("PASS: cold and warm autoplay, uninterrupted preview, offline retry, last station, sign-out and opt-out")
 except Exception:
     shot("test-failure")
+    print(adb("logcat", "-d", "-s", "BloodletAudio:D", "BloodletArt:D").decode()[-1800:])
     raise
 finally:
     shell("am", "force-stop", package)

@@ -1,0 +1,244 @@
+namespace bloodlet
+
+// Keep quarantines by object key. Different files can contain the same
+// MPEG frames; exclude all references to a failed object on this station.
+@derive(std.Json)
+priv struct Availability {
+    priv keys: Vec<str>
+    priv fallback: str = ""
+    priv bad: Vec<str>
+    priv storageDown: bool
+}
+
+@derive(std.Json)
+priv struct SourcesInUse {
+    priv health: str
+    priv active: Vec<u64>
+    // First primary to check when R2 recovers. -1 means no candidate.
+    priv probe: i64
+}
+
+priv fn select_sources(input: Availability) -> SourcesInUse {
+    let blocked = std.BTreeSet.new<str>()
+    for key in input.bad { blocked.insert(key.clone()) }
+    let active: Vec<u64> = []
+    let probe = -1i64
+    for i in 0..input.keys.len() {
+        if blocked.contains(input.keys[i]) { continue }
+        if probe < 0 { probe = i.to_i64() }
+        if !input.storageDown { active.push(i) }
+    }
+    let health = if !active.is_empty() {
+        if input.bad.is_empty() { "healthy" } else { "degraded" }
+    } else if !input.fallback.is_empty() && !blocked.contains(input.fallback) {
+        "fallback"
+    } else {
+        "offline"
+    }
+    SourcesInUse { health, active, probe }
+}
+
+@derive(std.Json)
+priv struct StationState {
+    priv id: str
+    priv name: str
+    priv history: u64
+    priv brp: bool = false
+    priv sources: Availability
+    priv changed: u64
+    priv reason: str
+}
+
+@derive(std.Json)
+priv struct StationInfo {
+    priv id: str
+    priv name: str
+    priv history: u64
+    priv brp: bool
+    priv stream: str
+    priv trackCount: u64
+    priv health: str
+}
+
+@derive(std.Json)
+priv struct Diagnostics {
+    priv changed: u64
+    priv reason: str
+    priv reindex: u64
+}
+
+@derive(std.Json)
+priv struct StationView {
+    priv info: StationInfo
+    priv diagnostics: Diagnostics
+    priv active: Vec<u64>
+    priv probe: i64
+    priv checks: Vec<i64>
+}
+
+// One handle per quarantined object, in quarantine order. The fallback
+// follows the primary tracks. A retired object needs no R2 request.
+priv fn recovery_checks(input: Availability) -> Vec<i64> {
+    let checks: Vec<i64> = []
+    if input.bad.is_empty() { return checks }
+    let handles = std.BTreeMap.new<str, i64>()
+    if !input.fallback.is_empty() { handles.insert(input.fallback.clone(), input.keys.len().to_i64()) }
+    for i in 0..input.keys.len() {
+        let index = input.keys.len() - 1 - i
+        handles.insert(input.keys[index].clone(), index.to_i64())
+    }
+    for key in input.bad { checks.push(handles.get_cloned(key) ?? -1) }
+    checks
+}
+
+// Build the public directory entry and private diagnostics at the same
+// time as the active rotation. A fallback never increases the primary count.
+priv fn station_view(state: StationState) -> StationView {
+    let selected = select_sources(state.sources)
+    let count = state.sources.keys.len()
+    let reason = if state.reason.is_empty() && count == 0 { "Empty primary rotation" }
+                 else { state.reason.clone() }
+    StationView {
+        info: StationInfo {
+            id: state.id.clone(), name: state.name.clone(), history: state.history,
+            brp: state.brp, stream: "/${state.id}.mp3", trackCount: count, health: selected.health,
+        },
+        diagnostics: Diagnostics { changed: state.changed, reason, reindex: state.sources.bad.len() },
+        active: selected.active, probe: selected.probe, checks: recovery_checks(state.sources),
+    }
+}
+
+@derive(std.Json)
+priv struct Fault {
+    priv key: str
+    priv id: str
+    priv start: u64
+    priv at: u64
+    priv outage: bool
+    priv storageDown: bool
+    priv bad: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Quarantine {
+    priv bad: Vec<str>
+    priv storageDown: bool
+    priv cut: u64
+    priv reason: str
+}
+
+priv fn isolate(f: Fault) -> Option<Quarantine> {
+    if f.bad.contains(f.key) || (f.outage && f.storageDown) { return .None }
+    let bad = f.bad.clone()
+    // A storage failure doesn't mean the current file needs to be reindexed.
+    let reason = if f.outage {
+        "Storage unavailable"
+    } else {
+        bad.push(f.key.clone())
+        "Recording ${f.id} unavailable; verify or reindex"
+    }
+    .Some(Quarantine {
+        bad, storageDown: f.storageDown || f.outage, reason,
+        cut: std.num.max(f.at, f.start),
+    })
+}
+
+priv fn probe_due(bad: u32, outage: u32, force: u32, last: u64, now: u64) -> u32 {
+    if bad == 0 && outage == 0 { return 0 }
+    if force == 0 && (now < last || now - last < 5000) { return 0 }
+    if outage != 0 { 2 } else { 1 }
+}
+
+@derive(std.Json)
+priv struct ProbeResults {
+    priv storageDown: bool
+    priv primaryReady: bool
+    priv bad: Vec<str>
+    priv recovered: Vec<str>
+    priv reason: str
+    priv now: u64
+    priv playingUntil: u64
+}
+
+priv fn recovery(p: ProbeResults) -> Option<Quarantine> {
+    if p.storageDown && !p.primaryReady { return .None }
+    let good = std.BTreeSet.new<str>()
+    for key in p.recovered { good.insert(key.clone()) }
+    let bad: Vec<str> = []
+    for key in p.bad {
+        if !good.contains(key) { bad.push(key.clone()) }
+    }
+    if !p.storageDown && bad.len() == p.bad.len() { return .None }
+    let reason = if bad.is_empty() { "" } else { p.reason.clone() }
+    .Some(Quarantine {
+        storageDown: false, bad, reason, cut: std.num.max(p.now, p.playingUntil),
+    })
+}
+
+priv fn last_promised(tick: u64, through: u64) -> u64 {
+    if through <= tick { tick } else { through - 1 }
+}
+
+// Return 1 to revoke immediately, 2 to request a fresh clock and 0 to
+// keep the connection. Removal of an account must not make it a guest.
+priv fn recheck(allowed: u32, signed: u32, enabled: u32, publication: u32, brp: u32) -> u32 {
+    if allowed == 0 || (signed != 0 && enabled == 0) { return 1 }
+    if publication != 0 && brp != 0 { 2 } else { 0 }
+}
+
+test "quarantine follows object keys, avoids duplicates and preserves a mirrored backup" {
+    let input = Availability { keys: ["a", "b", "a"], fallback: "c", bad: [], storageDown: false }
+    assert select_sources(input).health == "healthy"
+    let f = Fault { key: "a", id: "track", start: 10, at: 5, outage: false, storageDown: false, bad: [] }
+    let .Some(edit) = isolate(f) else {
+        assert false
+        return
+    }
+    assert edit.cut == 10 && !edit.storageDown && edit.bad.len() == 1
+    input.bad = edit.bad.clone()
+    f.bad = edit.bad.clone()
+    assert isolate(f).is_none()
+    let selected = select_sources(input)
+    assert selected.health == "degraded" && selected.active.len() == 1 && selected.active[0] == 1
+    input.storageDown = true
+    assert select_sources(input).health == "fallback" && select_sources(input).probe == 1
+    input.bad.push("c")
+    assert select_sources(input).health == "offline"
+    input.bad.push("retired")
+    assert recovery_checks(input) == [0i64, 3, -1]
+    assert probe_due(2, 1, 1, 1000, 1001) == 2 && probe_due(2, 1, 0, 1000, 999) == 0
+    assert probe_due(1, 0, 0, 1000, 5999) == 0 && probe_due(1, 0, 1, 1000, 5999) == 1
+}
+
+test "access loss precedes rotation and reserved end ticks are exclusive" {
+    assert recheck(1, 1, 0, 1, 1) == 1 && recheck(0, 0, 0, 1, 1) == 1
+    assert recheck(1, 0, 0, 1, 1) == 2 && recheck(1, 1, 1, 1, 0) == 0
+    assert last_promised(90, 100) == 99 && last_promised(100, 0) == 100
+}
+
+test "a fallback-only station keeps its diagnostics private and recovery respects a running play" {
+    let view = station_view(StationState {
+        id: "one", name: "One", history: 3, changed: 100, reason: "",
+        sources: Availability { keys: [], fallback: "mirror", bad: [], storageDown: false },
+    })
+    assert view.info.trackCount == 0 && view.info.health == "fallback"
+    assert view.diagnostics.reason == "Empty primary rotation" && !std.json.encode(view.info).contains("reason")
+    let p = ProbeResults {
+        storageDown: true, primaryReady: false, bad: ["a", "b"], recovered: ["a"],
+        now: 100, playingUntil: 130, reason: "missing",
+    }
+    assert recovery(p).is_none()
+    p.primaryReady = true
+    let .Some(edit) = recovery(p) else {
+        assert false
+        return
+    }
+    assert edit.bad.len() == 1 && edit.bad[0] == "b" && edit.cut == 130
+    p.recovered.push("b")
+    p.playingUntil = 0
+    let .Some(online) = recovery(p) else {
+        assert false
+        return
+    }
+    assert online.reason.is_empty() && online.cut == 100
+}

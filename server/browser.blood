@@ -1,0 +1,464 @@
+namespace bloodlet
+
+// WebCodecs returns one planar AudioData per packet. Keep decoder progress
+// separate from the receiver's committed position; an interrupted block
+// cannot advance the timeline. The host owns the actual AudioBuffer.
+@derive(Copy)
+@repr(C)
+pub struct WebDecoder {
+    pub packets: u32 = 0
+    pub copied: u32 = 0
+    pub bytes: u32 = 400
+    pub frames: u32 = 960
+    pub channels: u32 = 2
+    pub rate: u32 = 48000
+    pub micros: u32 = 20000
+    pub reserved: u32 = 0
+    pub timestamp: f64 = 0.0
+}
+
+@export("bl_web_decoder_size")
+pub fn web_decoder_size() -> u32 { std.mem.size_of<WebDecoder>().to_u32() }
+
+@export("bl_web_length")
+pub fn web_length(n: f64) -> u32 {
+    if !(n >= 400.0 && n <= 60000.0) || std.f64.floor(n) != n || n.to_u32() % 400 != 0 { return 0 }
+    n.to_u32()
+}
+
+@export("bl_web_block")
+pub fn web_block(mut d: WebDecoder, mut r: Receiver, cue: [u8], length: u64, configured: u32) -> u32 {
+    let action = reserve_block(mut r, cue, length)
+    if action == 0 { return 0 }
+    d = WebDecoder { packets: (length / 400).to_u32() }
+    d.timestamp = r.first.to_f64() * d.micros.to_f64()
+    if configured == 0 { 2 } else { action }
+}
+
+// Return the destination offset in each channel. Ignore presentation
+// timestamps here: some decoders rebase them when a new track starts.
+@export("bl_web_frame")
+pub fn web_frame(mut d: WebDecoder, frames: u32, channels: u32, rate: u32) -> i32 {
+    if d.copied >= d.packets || frames != d.frames || channels != d.channels || rate != d.rate { return -1 }
+    let offset = d.copied * d.frames
+    d.copied += 1
+    offset.to_i32()
+}
+
+@export("bl_web_finish")
+pub fn web_finish(mut d: WebDecoder, mut r: Receiver, now: f64, device: f64, latency: f64) -> i32 {
+    if d.packets == 0 || d.copied != d.packets { return -1 }
+    let samples = d.copied * d.frames * d.channels
+    d.packets = 0
+    finish_block(mut r, samples, now, device, latency)
+}
+
+test "WebCodecs frames fill one stereo block and only a complete decode advances the timeline" {
+    let r = Receiver { probes: 1, revision: 1, until: 500000 }
+    let d = WebDecoder {}
+    let query = [0u8; 64]
+    let cue = r#"{"rev":1,"start":100000,"samples":180000,"skip":312,"first":0,"count":2,"bytes":400}"#
+    assert web_length(399.0) == 0 && web_length(400.1) == 0 && web_length(60001.0) == 0
+    assert web_length(800.0) == 800 && web_length(60000.0) == 60000
+    assert request_query(mut r, 100000, mut query) == 0
+    assert web_block(mut d, mut r, cue, 800, 1) == 2 && d.packets == 2
+    assert web_frame(mut d, 960, 2, 44100) == -1 && web_frame(mut d, 960, 1, 48000) == -1
+    assert web_frame(mut d, 960, 2, 48000) == 0
+    assert web_finish(mut d, mut r, 100001.0, 0.0, 0.0) == -1 && r.next == 0
+    assert web_frame(mut d, 960, 2, 48000) == 960 && web_frame(mut d, 960, 2, 48000) == -1
+    assert web_finish(mut d, mut r, 100001.0, 0.0, 0.0) == 1 && r.next == 101608
+    assert web_finish(mut d, mut r, 100001.0, 0.0, 0.0) == -1
+}
+
+// Keep paths and element names alongside the SVG template. Rendering the
+// geometry here leaves the browser with a small attribute update loop; it
+// never has to interpret individual indices in the native drop frame.
+@derive(std.Json)
+priv struct SvgChange { priv selector: str, priv attribute: str, priv value: str }
+
+@derive(std.Json)
+priv struct DropView {
+    priv fill: f64
+    priv again: bool
+    priv changes: Vec<SvgChange> = []
+}
+
+priv fn attribute(mut v: DropView, selector: str, name: str, value: str) {
+    v.changes.push(SvgChange { selector: selector.clone(), attribute: name.clone(), value: value.clone() })
+}
+
+priv fn opacity(value: f64) -> str {
+    if value == 0.0 { "0" } else if value == 1.0 { "1" } else { "$value" }
+}
+
+priv fn drop_view(p: [f64], again: bool) -> DropView {
+    let v = DropView { fill: p[0], again }
+    let water = "M-2 ${p[1]} C15 ${p[2]} 42 ${p[3]} 62 ${p[4]}V65H-2Z"
+    attribute(mut v, ".water", "d", water)
+    attribute(mut v, ".meter", "opacity", opacity(p[5]))
+    attribute(mut v, ".disc", "transform", "translate(30 30) scale(${p[6]}) translate(-30 -30)")
+    attribute(mut v, ".echo", "r", "${p[7]}")
+    attribute(mut v, ".echo", "opacity", opacity(p[8]))
+    let neck = ""
+    if p[9] != p[18] {
+        neck = "M${p[9]} 58 Q${p[9]} 58.6 ${p[10]} 59.7 C${p[11]} 61 ${p[12]} ${p[13]} 30 ${p[14]}"
+        neck.push(" C${p[15]} ${p[13]} ${p[16]} 61 ${p[17]} 59.7 Q${p[18]} 58.6 ${p[18]} 58Z")
+    }
+    attribute(mut v, ".neck", "d", neck)
+    let bead = ""
+    if p[19] > 0.0 {
+        bead = "M30 ${p[21]} C30 ${p[22]} ${p[24]} ${p[23]} ${p[24]} ${p[20]}"
+        bead.push(" a${p[19]} ${p[19]} 0 0 1 ${p[26]} 0 C${p[25]} ${p[23]} 30 ${p[22]} 30 ${p[21]}Z")
+    }
+    attribute(mut v, ".bead", "d", bead)
+    attribute(mut v, ".splash", "opacity", opacity(p[27]))
+    if p[27] > 0.0 {
+        attribute(mut v, ".splash ellipse", "rx", "${p[28]}")
+        attribute(mut v, ".splash ellipse", "ry", "${p[29]}")
+        attribute(mut v, ".splash ellipse", "stroke-width", "${p[30]}")
+        for i in 0..3 {
+            let dot = ".splash circle:nth-of-type(${i + 1})"
+            attribute(mut v, dot, "cx", "${p[31 + 2 * i]}")
+            attribute(mut v, dot, "cy", "${p[32 + 2 * i]}")
+        }
+    }
+    v
+}
+
+@export("bl_web_drop")
+pub fn web_drop(on: u32, elapsed: f64, from: f64, animate: u32, mut out: [u8]) -> i32 {
+    let p = [0.0f64; 37]
+    let again = drop_frame(on, elapsed, from, animate, mut p)
+    write_projection(std.json.encode(drop_view(p, again != 0)), mut out)
+}
+
+test "drop commands preserve the last fill on a reversal and skip motion when disabled" {
+    let out = [0u8; 4096]
+    let n = web_drop(0, 900.0, 1.0, 1, mut out)
+    assert n > 0
+    let frame = std.json.decode_bytes<DropView>(out[0..n.to_u64()])?
+    assert frame.again && frame.changes.len() == 17 && frame.changes[0].value.starts_with("M-2 ")
+    let stopped = web_drop(1, 0.0, 0.25, 0, mut out)
+    let end = std.json.decode_bytes<DropView>(out[0..stopped.to_u64()])?
+    assert !end.again && end.fill == 1.0 && end.changes.len() == 8
+    assert end.changes[1].value == "1" && end.changes[7].value == "0"
+    let start = web_drop(1, 0.0, 0.25, 1, mut out)
+    assert std.json.decode_bytes<DropView>(out[0..start.to_u64()])?.fill == 0.25
+}
+
+// Receive history moves, station clicks and media commands in one turn.
+// The browser may already have started MP3 in the initial click handler.
+// Keep that stream even if an Opus capability probe has since succeeded.
+@export("bl_web_drive")
+pub fn web_drive(mut s: Listener, action: u32, handle: u32, stations: [u8],
+                 capable: u32, native: u32) -> u32 {
+    drive_browser(mut s, action, handle, stations, capable, native)
+}
+
+priv fn drive_browser(mut s: Listener, action: u32, handle: u32, stations: [u8], capable: u32, native: u32) -> u32 {
+    if stations.len() != s.stations.to_u64() || handle > s.stations { return 0 }
+    let effects = drive(mut s, action, handle)
+    if effects & 8 == 0 { return effects }
+    let paired = stations[s.playing.to_u64() - 1] != 0
+    let mode = connect_audio(mut s, if paired && capable != 0 && native == 0 { 3 } else { 1 })
+    if mode == 2 { effects | 32 } else { effects }
+}
+
+// Project one navigation or media action after web_drive. Hosts retain
+// the DOM and audio objects. Media commands: 0 leave alone, 1 pause,
+// 2 park the MP3 media session, 3 start native playback, 4 start BRP.
+@export("bl_web_view")
+pub fn web_view(s: Listener, effects: u32, displayed: u32, playing: u32, native: u32, leaving: u32,
+                mut out: [u32]) {
+    browser_commands(s, effects, displayed, playing, native, leaving, mut out)
+}
+
+priv fn browser_commands(s: Listener, effects: u32, displayed: u32, playing: u32, native: u32, leaving: u32,
+                     mut out: [u32]) {
+    if out.len() != 8 { return }
+    let replaced = effects & 2 != 0
+    out[0] = s.shown
+    out[1] = s.playing
+    out[2] = s.deck
+    out[3] = s.tuned
+    out[4] = s.preview
+    out[5] = if displayed != s.shown { 1 } else { 0 }
+    out[6] = if replaced && playing != 0 { 1 } else { 0 }
+    out[7] = if !replaced { 0 } else if effects & 8 == 0 {
+        if native != 0 && leaving == 0 { 2 } else { 1 }
+    } else if effects & 32 != 0 { 4 } else { 3 }
+}
+
+// The first click may arrive before Wasm is available. Once the browser
+// has acquired the gesture, resolve the URL against the authorized pages.
+// Return the visit action and handle together. A directory move must never
+// play the first station merely because it was highlighted previously.
+@export("bl_visit")
+pub fn web_visit(path: [u8], handle: u32, selected: u32) -> i64 {
+    let url = std.text.from_utf8_slice(path) ?? return -1
+    if url == "/" || url == "/login" { return 4 }
+    if handle == 0 || !url.starts_with("/play/") || !slug(url[6..url.len()], 128) { return -1 }
+    handle.to_i64() * 16 + (if selected != 0 { 5 } else { 4 })
+}
+
+// Events from a retired native play promise may arrive during a new BRP
+// connection. Keep a single owner of the retry timer. Rejected play() on
+// a broken network is followed by the media element's own error event.
+// -4 ignore, -3 clear status, -2 ended, -1 stop, otherwise retry in ms.
+@export("bl_web_native")
+pub fn web_native(mut s: Listener, serial: u32, event: u32, network: u32) -> i32 {
+    native_result(mut s, serial, event, network)
+}
+
+priv fn native_result(mut s: Listener, serial: u32, event: u32, network: u32) -> i32 {
+    if s.transport != 1 || s.serial != serial || s.playing == 0 { return -4 }
+    match event {
+        0 => if audio_ready(mut s, serial) != 0 { -3 } else { -4 },
+        1 => if network != 0 { -4 } else { -1 },
+        2 => -2,
+        3 => interrupt_audio(mut s, serial, if network != 0 { 0 } else { 1 }, 0, 0.0),
+        _ => -4,
+    }
+}
+
+test "browser history never autoplays and stale native failures cannot stop a new station" {
+    assert web_visit("/", 0, 1) == 4 && web_visit("/play/one", 1, 0) == 20
+    assert web_visit("/play/one", 1, 1) == 21 && web_visit("/play/one", 0, 1) == -1
+    assert web_visit("/play/a/b", 1, 1) == -1 && web_visit("/admin", 0, 0) == -1
+    let s = Listener { stations: 2 }
+    let _start = web_drive(mut s, 5, 1, [0u8, 1], 1, 0)
+    let serial = s.serial
+    assert web_native(mut s, serial, 1, 1) == -4
+    assert web_native(mut s, serial, 0, 0) == -3 && s.audible == 1
+    assert web_native(mut s, serial, 3, 1) >= 0
+    assert web_native(mut s, serial, 1, 0) == -4
+    let _preview = web_drive(mut s, 4, 2, [0u8, 1], 1, 0)
+    let _switch = web_drive(mut s, 0, 0, [0u8, 1], 1, 0)
+    let current = s.serial
+    assert s.transport == 2 && web_native(mut s, current, 2, 0) == -4
+}
+
+// Local coordinates are CSS pixels. A short viewport can force the
+// popover above its anchor, but never outside the top or left margin.
+@export("bl_web_menu")
+pub fn web_menu(right: f64, top: f64, bottom: f64, width: f64, height: f64, viewport: f64,
+                mut out: [f64]) {
+    if out.len() != 2 { return }
+    out[0] = std.num.max(8.0, right - width)
+    out[1] = if bottom + height + 12.0 < viewport { bottom + 8.0 } else { std.num.max(8.0, top - height - 8.0) }
+}
+
+// Schedule messages may race the initial snapshot. A tick correction
+// updates the clock and neighbors without rebuilding the current sleeve
+// or posting duplicate OS metadata. Returning to a cached station always
+// repaints the deck, even if its feed hasn't changed.
+@export("bl_web_redraw")
+pub fn web_redraw(s: Listener, handle: u32, start: u64, previous: u64, same: u32, empty: u32) -> u32 {
+    redraw_targets(s, handle, start, previous, same, empty)
+}
+
+priv fn redraw_targets(s: Listener, handle: u32, start: u64, previous: u64, same: u32, empty: u32) -> u32 {
+    let targets = feed_action(s, handle, 200)
+    if targets <= 0 { return 0 }
+    let changed = same == 0 || start != previous
+    let effects = targets.to_u32() & 1
+    if changed && targets & 2 != 0 { effects |= 2 }
+    if effects & 1 != 0 && (changed || empty != 0) { effects |= 4 }
+    effects
+}
+
+// Only the audible BRP station uses the receiver clock. Preview timing
+// comes from the displayed feed. A hidden or docked player needs no frame.
+@export("bl_web_tick")
+pub fn web_tick(s: Listener, local: f64, offset: f64, receiver: f64) -> i64 {
+    if s.deck != 1 { return -1 }
+    let tick = if s.tuned != 0 && s.transport == 2 && receiver > 0.0 { receiver } else { local + offset }
+    if !(tick >= 0.0 && tick <= 9007199254740991.0) { return -1 }
+    std.f64.floor(tick + 0.5).to_i64()
+}
+
+test "browser renders a preview against its feed and parks only an existing native session" {
+    let s = Listener { stations: 2 }
+    let stations = [1u8, 0]
+    let plan = [0u32; 8]
+    let start = web_drive(mut s, 5, 1, stations, 1, 0)
+    web_view(s, start, 0, 0, 0, 0, mut plan)
+    assert plan[7] == 4 && plan[6] == 0 && web_tick(s, 100.0, 20.0, 987.0) == 987
+    let preview = web_drive(mut s, 5, 2, stations, 1, 0)
+    web_view(s, preview, 1, 1, 0, 0, mut plan)
+    assert plan == [2u32, 1, 1, 0, 1, 1, 0, 0]
+    assert web_tick(s, 100.0, 20.0, 987.0) == 120
+    assert web_redraw(s, 1, 5, 4, 1, 0) == 2 && web_redraw(s, 2, 5, 5, 1, 0) == 1
+    assert web_redraw(s, 2, 5, 5, 1, 1) == 5 && web_redraw(s, 2, 5, 5, 0, 0) == 5
+    let swap = web_drive(mut s, 0, 0, stations, 1, 0)
+    web_view(s, swap, 2, 1, 0, 0, mut plan)
+    assert plan[7] == 3 && plan[6] == 1
+    let _dock = web_drive(mut s, 4, 0, stations, 1, 0)
+    assert web_tick(s, 100.0, 20.0, 987.0) == -1
+    let pause = web_drive(mut s, 1, 0, stations, 1, 0)
+    web_view(s, pause, 2, 2, 1, 0, mut plan)
+    assert plan[7] == 2
+    web_view(s, pause, 2, 2, 1, 1, mut plan)
+    assert plan[7] == 1
+}
+
+test "a pending browser gesture owns the first stream, a preview waits for explicit tune" {
+    let s = Listener { stations: 3 }
+    let stations = [1u8, 1, 0]
+    assert web_drive(mut s, 5, 1, stations, 1, 1) == 11 && s.transport == 1
+    let serial = s.serial
+    assert web_drive(mut s, 5, 2, stations, 1, 0) == 1 && s.serial == serial
+    assert web_drive(mut s, 0, 0, stations, 1, 0) == 59 && s.transport == 2
+    assert audio_ready(mut s, serial) == 0
+    assert web_drive(mut s, 4, 0, stations, 1, 0) == 1 && s.deck == 2
+    assert web_drive(mut s, 4, 3, stations, 1, 0) == 1 && s.playing == 2
+    assert web_drive(mut s, 0, 0, stations, 1, 0) == 27 && s.transport == 1
+}
+
+// Generate navigation targets from authorized IDs. No supplied absolute
+// URL can become a stream, playlist, metadata request or history entry.
+@derive(std.Json)
+priv struct WebStation {
+    priv id: str
+    priv name: str
+    priv stream: str
+    priv brp: bool
+    priv handle: u32
+    priv page: str
+    priv playlist: str
+    priv api: str
+    priv listening: str
+    priv back: str
+    priv snapshot: str
+    priv events: str
+}
+
+@export("bl_web_directory")
+pub fn web_directory(bytes: [u8], mut out: [u8]) -> i32 {
+    let .Some(stations) = web_stations(bytes) else { return 0 }
+    write_projection(std.json.encode(stations), mut out)
+}
+
+priv fn web_stations(bytes: [u8]) -> Option<Vec<WebStation>> {
+    if bytes.len() > 524288 || !document(bytes) { return .None }
+    let .Some(rows) = listing_rows(bytes, false) ?? .None else { return .None }
+    let stations: Vec<WebStation> = []
+    for row in rows {
+        let handle = stations.len().to_u32() + 1
+        stations.push(WebStation {
+            id: row.id.clone(), name: row.name.clone(), stream: row.stream.clone(), brp: row.brp, handle,
+            page: "/play/${row.id}", playlist: "${row.stream}.m3u", api: "/api/stations/${row.id}",
+            listening: "Listening to ${row.name}", back: "Return to ${row.name}",
+            snapshot: "/api/stations/${row.id}/now?schedule=1", events: "/api/stations/${row.id}/events",
+        })
+    }
+    .Some(stations)
+}
+
+// The browser retains the actual DOM nodes. Keys include visible metadata
+// so a corrected title or cover can replace a row without a clock change.
+@derive(std.Json)
+priv struct WebTrack {
+    priv title: str
+    priv artist: str
+    priv album: str
+    priv label: str
+    priv subtitle: str
+    priv tooltip: str
+    priv artwork: str
+    priv print: i32
+    priv tone: u32
+    priv dense: bool
+    priv key: str
+    priv duration: u64
+}
+
+priv fn web_track(song: Song) -> WebTrack {
+    let label = if song.album.is_empty() { song.title.clone() } else { song.album.clone() }
+    let subtitle = if song.artist.is_empty() { song.album.clone() } else { song.artist.clone() }
+    let tooltip = ""
+    let fields: Vec<str> = [song.title.clone(), song.artist.clone(), song.album.clone()]
+    for text in fields {
+        if text.is_empty() { continue }
+        if !tooltip.is_empty() { tooltip.push(" · ") }
+        tooltip.push(text)
+    }
+    let print = if song.artwork.is_empty() && !song.peaks.is_empty() {
+        landscape_index(song.title, (song.index & 4294967295).to_u32()).to_i32()
+    } else { -1 }
+    fields.push(song.id.clone())
+    fields.push(song.artwork.clone())
+    fields.push("$print")
+    let key = std.json.encode(fields)
+    WebTrack {
+        title: song.title.clone(), artist: song.artist.clone(), album: song.album.clone(),
+        tone: sleeve_color(label), dense: dense_label(label), label, subtitle, tooltip,
+        artwork: song.artwork.clone(), print, key, duration: song.duration,
+    }
+}
+
+@derive(std.Json)
+priv struct WebPlay { priv start: u64, priv track: WebTrack }
+
+priv fn web_plays(list: Vec<Occurrence>) -> Vec<WebPlay> {
+    let rows: Vec<WebPlay> = []
+    for play in list { rows.push(WebPlay { start: play.start, track: web_track(play.track) }) }
+    rows
+}
+
+@derive(std.Json)
+priv struct WebSchedule {
+    priv station: str
+    priv tick: u64
+    priv start: u64
+    priv end: u64
+    priv refresh: u64
+    priv track: WebTrack
+    priv levels: Vec<f64>
+    priv upcoming: Vec<WebPlay>
+    priv recent: Vec<WebPlay>
+}
+
+@export("bl_web_schedule")
+pub fn web_schedule(bytes: [u8], station: [u8], last: u64, mut out: [u8]) -> i32 {
+    if station.len() > 128 { return 0 }
+    let id = std.text.from_utf8_slice(station) ?? ""
+    let .Some(view) = browser_record(bytes, id, last) else { return 0 }
+    write_projection(std.json.encode(view), mut out)
+}
+
+priv fn browser_record(bytes: [u8], id: str, last: u64) -> Option<WebSchedule> {
+    if bytes.len() > 262144 || !document(bytes) { return .None }
+    let .Some(row) = read_schedule(bytes, id, last) ?? .None else { return .None }
+    // Keep setTimeout inside its signed 32-bit range even for a long show.
+    let wait = (row.end - row.tick + 47) / 48 + 100
+    let view = WebSchedule {
+        station: id.clone(), tick: row.tick, start: row.start, end: row.end,
+        refresh: std.num.clamp(wait, 500u64, 2147483647u64),
+        track: web_track(row.track), levels: row.levels,
+        upcoming: web_plays(row.upcoming), recent: web_plays(row.recent),
+    }
+    .Some(view)
+}
+
+// Title fitting uses actual browser font metrics after each layout. Stop at
+// a readable size, then let the heading wrap.
+@export("bl_title_size")
+pub fn title_size(size: f64, floor: f64, excess: f64, lines: f64) -> f64 {
+    if size <= floor || (excess <= 1.0 && lines <= 1.0) { return size }
+    std.num.max(floor, size - std.num.max(2.0f64, std.f64.ceil(excess / 3.0)))
+}
+
+test "browser cards and rows use the validated cover, current labels and a bounded refresh" {
+    let input = r#"{"station":"one","start":1,"tick":2,"end":48002,"track":{"title":"First Light","artist":"A","album":"B","peaks":[1],"artwork":"https://example.org/a"},"recent":[{"track":{"title":"T","album":"Record"}}]}"#
+    let out = [0u8; 4096]
+    let size = web_schedule(input, "one", 0, mut out)
+    assert size > 0
+    let view = std.json.decode_bytes<WebSchedule>(out[0..size.to_u64()])?
+    assert view.track.print == 4 && view.track.artwork.is_empty() && view.refresh == 1100
+    assert view.track.label == "B" && view.track.tooltip == "First Light · A · B"
+    assert view.recent[0].track.subtitle == "Record" && view.recent[0].track.print == -1
+    assert web_schedule(input, "one", 3, mut out) == 0
+    assert web_schedule(input, "two", 0, mut out) == 0
+    assert title_size(26.0, 22.0, 18.0, 0.0) == 22.0
+}

@@ -6,40 +6,45 @@ namespace bloodlet
 @derive(Copy)
 @repr(C)
 pub struct Listener {
-    shown: u32 = 0
-    playing: u32 = 0
-    deck: u32 = 0 // 0 hidden, 1 full, 2 docked
-    tuned: u32 = 0
-    preview: u32 = 0
-    volume: u32 = 65
-    unmuted: u32 = 65
-    previous: u32 = 0
-    stations: u32
+    pub shown: u32 = 0
+    pub playing: u32 = 0
+    pub deck: u32 = 0 // 0 hidden, 1 full, 2 docked
+    pub tuned: u32 = 0
+    pub preview: u32 = 0
+    pub volume: u32 = 65
+    pub unmuted: u32 = 65
+    pub previous: u32 = 0
+    pub stations: u32
+    // Keep the presentation prefix stable for browser tabs. The remaining
+    // fields describe the lifetime of the audible connection, never a preview.
+    pub transport: u32 = 0
+    pub preferred: u32 = 0
+    pub attempts: u32 = 0
+    pub started: u32 = 0
+    pub audible: u32 = 0
+    pub blocked: u32 = 0
+    pub serial: u32 = 0
 }
 
-@export("bl_listener_size")
 pub fn listener_size() -> u32 { std.mem.size_of<Listener>().to_u32() }
 
-@export("bl_listener_init")
 pub fn listener_init(mut s: Listener, count: u32, volume: u32, unmuted: u32) {
     s = Listener { stations: count }
     if unmuted > 0 && unmuted <= 100 { s.unmuted = unmuted }
     listener_volume(mut s, volume)
 }
 
-@export("bl_volume")
 pub fn listener_volume(mut s: Listener, value: u32) {
     if value > 100 { return }
     s.volume = value
     if value > 0 { s.unmuted = value }
 }
 
-@export("bl_mute")
 pub fn listener_mute(mut s: Listener) {
     s.volume = if s.volume == 0 { s.unmuted } else { 0 }
 }
 
-fn present(mut s: Listener) {
+priv fn present(mut s: Listener) {
     if s.playing != 0 {
         s.previous = s.playing
         if s.deck != 1 {
@@ -51,7 +56,6 @@ fn present(mut s: Listener) {
     s.preview = if s.playing != 0 && s.playing != s.shown { 1 } else { 0 }
 }
 
-@export("bl_route")
 pub fn listener_route(mut s: Listener, target: u32, selected: u32) {
     if target > s.stations { return }
     if target == 0 {
@@ -66,7 +70,6 @@ pub fn listener_route(mut s: Listener, target: u32, selected: u32) {
 
 // The drop acts on the displayed station. Media keys always control the
 // audible station, even while the screen is showing a different schedule.
-@export("bl_transport")
 pub fn listener_transport(mut s: Listener, action: u32) {
     let resume = if s.previous != 0 { s.previous } else { s.shown }
     s.playing = match action {

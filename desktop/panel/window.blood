@@ -1,0 +1,290 @@
+namespace directory
+
+// The UI owns its window, layout and input loop. Ask the existing desktop
+// listener for changes after draining input. Zero bytes means no redraw.
+priv extern service Desktop {
+    fn update(action: u32, value: u32, mut bytes: [u8]) -> i32 = "bl_panel_update"
+    fn account(action: u32, field: [u8], password: [u8], remember: u32) = "bl_panel_account"
+    fn cover(key: [u8], mut pixels: [u8]) -> i32 = "bl_panel_cover"
+    fn window() -> i32 = "bl_panel_window"
+    fn tick() -> u64 = "bl_panel_tick"
+}
+
+pub fn Appearance.scheme(a: Appearance) -> ui.tokens.Theme { if a.light { .Light } else { .Dark } }
+
+pub fn Appearance.stations(a: Appearance) -> StationColors {
+    StationColors {
+        text: a.foreground, side: a.shade(5), hover: a.shade(12), active: a.shade(16),
+        highlight: a.shade(21), dot: if a.light { 0xb83225 } else { 0xff695d },
+        radius: std.num.clamp(a.radius, 10u32, 16u32).to_f32(),
+    }
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    priv appearance: Appearance = Appearance {}
+    priv rounding: u32 = 0
+    priv stations: Vec<str> = []
+    priv shown: u32 = 0
+    priv playing: u32 = 0
+    priv volume: u32 = 0
+    priv notice: str = ""
+    priv server: str = ""
+    priv challenge: str = ""
+    priv busy: bool = false
+    priv startup: u32 = 2
+    priv optional: bool = false
+    priv signedIn: bool = false
+    priv temporary: bool = false
+    priv demo: bool = false
+    priv data: Schedule = Schedule {}
+}
+
+priv enum Input {
+    Help, Hide, Quit,
+    Select(u32), Transport(u32), Volume(f32), Account(u32),
+    Server(ui.FieldChange), User(ui.FieldChange), Password(ui.FieldChange), Reveal(bool), Remember(bool)
+}
+@derive(Copy)
+priv struct Command { priv code: u32, priv value: u32 = 0 }
+priv struct Model {
+    priv state: Snapshot
+    priv grace: u64 = 0
+    priv help: bool = false
+    priv queue: Vec<Command> = []
+    priv account: Account = Account {}
+    priv covers: Vec<Cover> = []
+    priv motion: Motion = Motion {}
+    priv timeline: Timeline = Timeline {}
+}
+
+priv fn on(mut m: Model, move action: Input, move commands: ui.Cmds<Input>) -> ui.Cmds<Input> {
+    match move action {
+        .Help => m.help = !m.help
+        .Hide => m.queue.push(Command { code: 21 })
+        .Quit => m.queue.push(Command { code: 22 })
+        .Server(edit) => { let _ = m.account.server.apply_change(edit) }
+        .User(edit) => { let _ = m.account.user.apply_change(edit) }
+        .Password(edit) => edit_password(mut m.account, move edit)
+        .Reveal(b) => {
+            m.account.reveal = b
+            let login = ui.key("radio").child("player").child("login")
+            commands.focus(login.child(if b { "password" } else { "masked" }))
+        }
+        .Remember(b) => m.account.remember = b
+        .Select(i) => m.queue.push(Command { code: 5, value: i })
+        .Volume(f) => m.queue.push(Command { code: 14, value: f.to_u32() })
+        .Transport(code) => m.queue.push(Command { code })
+        .Account(code) => m.queue.push(Command { code: 20, value: code })
+    }
+    commands
+}
+
+// Keep textures by path so the next song can move into the main slot
+// without a second decode. Release old textures before uploading new ones.
+priv fn sync_covers(mut window: ui.Window, mut model: Model, mut pixels: [u8])
+    needs { ui.WindowHost, Desktop } {
+    let wanted = model.state.data.covers
+    let kept: Vec<Cover> = []
+    for cover in model.covers {
+        if wanted.contains(cover.key) { kept.push(Cover { key: cover.key.clone(), image: cover.image }) }
+        else { window.release_image(cover.image) }
+    }
+    for key in wanted {
+        if kept.len() == 7 { break }
+        let cached = for cover in kept {
+            if cover.key == key { break true }
+        } else { false }
+        if cached { continue }
+        let ready = Desktop.cover(key, mut pixels)
+        if ready == 0 { continue }
+        let image = if ready > 0 { window.upload_image(pixels, 384, 384) } else { ui.ImageId.none() }
+        kept.push(Cover { key: key.clone(), image })
+    }
+    model.covers = move kept
+}
+
+priv fn deck(mut v: ui.View<Input>, m: Model) {
+    let s = m.state
+    let a = s.appearance
+    let song = s.data.track
+    let width = std.num.max(4.0f32, v.width() - 284.0)
+    v.row("record", ui.Box { gap: 22.0, align: .Center }) { mut v =>
+        sleeve(mut v, m.covers, song, if width < 540.0 { 112.0 } else { 148.0 })
+        v.col("title", ui.Box { gap: 9.0 }) { mut v =>
+            caption(mut v, s.stations[s.shown.to_u64() - 1], 17.0, a.red())
+            caption(mut v, if song.title.is_empty() { a.tr("Loading station…") } else { song.title.clone() },
+                if width < 540.0 { 24.0 } else { 31.0 }, a.foreground)
+            caption(mut v, song.artist, 17.0, a.foreground)
+            if !song.album.is_empty() { caption(mut v, song.album, 15.0, a.shade(75)) }
+        }
+    }
+    wave(mut v, width, m.timeline.bars, m.timeline.count, a)
+    v.row("transport", ui.Box { gap: 18.0, align: .Center }) { mut v =>
+        drop(mut v, m.motion, a)
+        if !m.timeline.duration.is_empty() {
+            caption(mut v, "${m.timeline.elapsed}   /   ${m.timeline.duration}", 13.0, a.shade(75))
+        }
+        v.rect("gap", ui.Box { w: .Fill })
+        ui.kit.slider(mut v, "volume", a.tr("Adjust volume"), s.volume.to_f32(),
+            ui.kit.SliderSpec { max: 100.0, step: 1.0, width: if width < 540.0 { 120.0 } else { 180.0 } }, a.scheme(), |value| Input.Volume(value))
+        caption(mut v, "${s.volume}%", 14.0, a.foreground)
+    }
+    v.row("schedule", ui.Box { gap: 26.0 }) { mut v =>
+        list(mut v, "upcoming", "Up next", s.data.upcoming, m.covers, a)
+        list(mut v, "recent", "Recently played", s.data.recent, m.covers, a)
+    }
+}
+
+priv fn draw(m: Model, mut v: ui.View<Input>) {
+    let s = m.state
+    let a = s.appearance
+    let colors = a.stations()
+    let base = v.style(ui.Style { bg: .Some(ink(a.background)) })
+    let side = v.style(ui.Style { bg: .Some(ink(colors.side)) })
+    let selected = v.style(ui.Style { bg: .Some(ink(colors.active)), radius: colors.radius,
+        color: .Some(ink(a.foreground)), hover_bg: .Some(ink(colors.highlight)), pad: ui.Insets.xy(14.0, 9.0) })
+    let form = s.shown == 0 || !s.challenge.is_empty()
+    v.key(.Char { ch: 113 }, ui.Mods { cmd: true }, .Quit)
+    v.key(.Char { ch: 119 }, ui.Mods { cmd: true }, .Hide)
+    if s.startup != 2 {
+        v.col("startup", ui.Box { h: .Fill, style: base, pad: ui.Insets.all(32.0) }) { mut v =>
+            caption(mut v, a.tr("Connecting…"), 18.0, a.foreground)
+        }
+        return
+    }
+    if !form {
+        v.key(.F { n: 1 }, ui.Mods {}, .Help)
+        v.key(.Char { ch: 63 }, ui.Mods { shift: true }, .Help)
+        v.key(.Char { ch: 63 }, ui.Mods {}, .Help)
+        if m.help { v.key(.Escape, ui.Mods {}, .Help) }
+    }
+    if !form && !m.help {
+        v.key(.Char { ch: 113 }, ui.Mods {}, .Quit)
+        v.key(.Space, ui.Mods {}, .Transport(0))
+        v.key(.Up, ui.Mods {}, .Transport(10))
+        v.key(.Down, ui.Mods {}, .Transport(11))
+        v.key(.Left, ui.Mods {}, .Transport(12))
+        v.key(.Right, ui.Mods {}, .Transport(13))
+    }
+    v.row("radio", ui.Box { h: .Fill, style: base }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, style: side, pad: ui.Insets.all(16.0), gap: 18.0 }) { mut v =>
+            caption(mut v, "bloodlet", 24.0, a.red())
+            v.scroll("stations", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
+                if !form {
+                    station_buttons(mut v, s.stations, s.shown, s.playing, |handle| Input.Select(handle), colors)
+                }
+            }
+            if !s.busy && s.challenge.is_empty() {
+                if !form { v.button_styled("help", a.tr("Keyboard shortcuts"), selected, .Help) }
+                if s.optional && !s.signedIn { v.button_styled("signin", a.tr("Sign in"), selected, .Account(3)) }
+                if s.shown != 0 && !s.demo {
+                    v.button_styled("leave", a.tr(if s.signedIn { "Sign out" } else { "Disconnect" }), selected, .Account(5))
+                }
+            }
+        }
+        v.scroll("player", ui.Box { h: .Fill, pad: ui.Insets.all(32.0), gap: 18.0 }) { mut v =>
+            if !s.notice.is_empty() { caption(mut v, a.tr(s.notice), 15.0, a.red()) }
+            if form { login(mut v, s, m.account) }
+            else if !form && m.help {
+                caption(mut v, a.tr("Keyboard shortcuts"), 24.0, a.foreground)
+                for (keys, title) in [("Space", "Tune in or out"), ("↑  ↓", "Preview stations"),
+                    ("←  →", "Adjust volume"), ("Ctrl+W", "Minimize"), ("? · F1", "Keyboard shortcuts"), ("Q · Ctrl+Q", "Quit")] {
+                    v.row(keys, ui.Box { gap: 20.0 }) { mut v =>
+                        caption(mut v, keys, 16.0, a.red())
+                        caption(mut v, a.tr(title), 16.0, a.foreground)
+                    }
+                }
+                v.button_styled("back", a.tr("Back"), selected, .Help)
+            }
+            else if !form && s.shown.to_u64() <= s.stations.len() { deck(mut v, m) }
+        }
+    }
+}
+
+priv fn run_panel(path: str) -> i32 needs { Desktop, Visual, ui.WindowHost } {
+    let capture = !path.is_empty()
+    let mode: ui.SurfaceMode = if capture { .Headless { scale: .Scale1x } } else { .Standard { min_w_pt: 740.0, min_h_pt: 530.0 } }
+    let window = ui.Window.open(900.0, 600.0, "Bloodlet", .Dark, mode)
+    if !window.is_open() { return -1 }
+    defer window.close()
+    let scene = ui.Scene.new<Input>(900.0, 600.0)
+    let model = Model { state: Snapshot {} }
+    let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 64]
+    let bytes = Vec.filled<u8>(1048576, 0)
+    let pixels = Vec.filled<u8>(384 * 384 * 4, 0)
+    let first = true
+    let active = false
+    while true {
+        let hide = false
+        for action in model.queue {
+            if action.code == 22 { return 1 }
+            if action.code == 21 { hide = true }
+            else if action.code == 20 { submit(mut model.account, action.value) }
+            else { let _ = Desktop.update(action.code, action.value, mut bytes) }
+        }
+        model.queue.clear()
+        let n = Desktop.update(100, 0, mut bytes)
+        let request = Desktop.window()
+        if request == 3 { return 1 }
+        // The listener survives a tray hide. Closing normally still quits.
+        if hide && request == 0 { let _ = Desktop.update(101, 0, mut bytes) }
+        if request == 1 {
+            window.set_visible(true)
+            scene.invalidate()
+        }
+        if n < 0 || n.to_u64() > bytes.len() { return -2 }
+        if n > 0 {
+            let light = model.state.appearance.light
+            model.state = try { std.json.decode_bytes<Snapshot>(bytes[0..n.to_u64()])? } catch {
+                std.json.Bad { .. } => return -3,
+            }
+            model.state.appearance.radius = model.state.rounding
+            if light != model.state.appearance.light { let _ = window.set_theme(model.state.appearance.scheme()) }
+            if model.state.shown == 0 || !model.state.challenge.is_empty() { model.help = false }
+            if first { model.account.server.set(model.state.server) }
+            if model.state.challenge.is_empty() {
+                forget(mut model.account)
+                model.account.user = ui.TextField {}
+                model.account.remember = false
+            }
+            local_times(mut model.state.data.upcoming)
+            local_times(mut model.state.data.recent)
+            sync_covers(mut window, mut model, mut pixels)
+        }
+        // A clock tick changes only progress and labels. Keep the directory,
+        // translated text and textures intact between metadata changes.
+        let tick = Desktop.tick()
+        if tick != 0 || n > 0 {
+            model.timeline.refresh(model.state.data, tick)
+            scene.invalidate()
+        }
+        if model.state.startup == 1 {
+            let now = ui.WindowHost.now_ns()
+            if model.grace == 0 { model.grace = now + 1000000000 }
+            if now >= model.grace {
+                model.state.startup = 2
+                scene.invalidate()
+            }
+        }
+        let tuned = model.state.shown != 0 && model.state.shown == model.state.playing
+        if model.motion.running { scene.invalidate() }
+        advance(mut model.motion, tuned, ui.WindowHost.now_ns())
+        first = false
+        let kind = scene.step_host_with(model, mut window, draw)
+        let next = model.motion.running || scene.wants_frame()
+        if !(kind is .Idle) || window.has_pending_submit() || (active && !next) {
+            let _shown = window.present(mut scene, kind, next)
+            active = next
+        }
+        if capture { return if window.screenshot(path) { 1 } else { -4 } }
+        if !window.poll_inputs_with(16, mut events, mut scene, mut model, ui.OutlineText {}, draw, on) { return 1 }
+    }
+    1
+}
+
+@export("bl_panel")
+pub fn show_panel(path: [u8]) -> i32 {
+    let file = std.text.from_utf8_slice(path) ?? ""
+    provide { Desktop, Visual, ui.WindowHost } { run_panel(file) }
+}

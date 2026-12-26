@@ -223,8 +223,8 @@ devices before promising savings to listeners.
 
 ## Reproduce
 
-From `brp/lab`, a separate Blood package. Requires current
-Blood, `wasm-ld` (or Rust's bundled linker), Node, npm, uv and libopus.
+From `brp/lab`, a separate Blood package. Requires Blood 0.0.23,
+`wasm-ld` (or Rust's bundled linker), Node, npm, uv and libopus.
 The Worker uses local bindings only. The optional quality test also
 requires FFmpeg with libmp3lame and a local FLAC library.
 
@@ -245,7 +245,7 @@ uv run --no-project --with visqol-python==3.8.0 python -B quality.py "/path/to/m
 python -B media.py
 ```
 
-Tested with Blood 0.0.20, Node 26.13.1, Miniflare 4.20260730.0, Python
+The original trials used Blood 0.0.20, Node 26.13.1, Miniflare 4.20260730.0, Python
 3.14/3.15 and FFmpeg n9.1 with libmp3lame. Each trial builds a fresh
 Wasm module, binds an ephemeral loopback port and removes its generated
 fixtures. Only the optional quality and codec screens read the supplied library.

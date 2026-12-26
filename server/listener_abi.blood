@@ -1,0 +1,140 @@
+namespace bloodlet
+
+// Keep the Wasm and native receiver ABI stable for earlier clients.
+// The state machine itself is ordinary Blood, callable from each platform.
+
+@export("bl_discovery")
+pub fn export_discovery(status: u32, guest: u32, basic: u32) -> u32 {
+    discovery(status, guest, basic)
+}
+
+@export("bl_restore_login")
+pub fn export_restore_login(same_origin: u32, saved: u32, challenge: u32, optional: u32) -> u32 {
+    restore_login(same_origin, saved, challenge, optional)
+}
+
+@export("bl_initial")
+pub fn export_initial_station(mut s: Listener, saved: u32, autoplay: u32) {
+    initial_station(mut s, saved, autoplay)
+}
+
+@export("bl_reopen")
+pub fn export_reopen(s: Listener, interrupted: u32, blocked: u32) -> u32 {
+    reopen(s, interrupted, blocked)
+}
+
+@export("bl_recover")
+pub fn export_recover(transport: u32, reason: u32, offline: u32,
+               started: u32, attempt: u32, jitter: f64) -> i32 {
+    recover(transport, reason, offline, started, attempt, jitter)
+}
+
+@export("bl_event")
+pub fn export_player_event(mut s: Listener, action: u32, value: u32) -> u32 {
+    player_event(mut s, action, value)
+}
+
+@export("bl_drive")
+pub fn export_drive(mut s: Listener, action: u32, value: u32) -> u32 {
+    drive(mut s, action, value)
+}
+
+@export("bl_key")
+pub fn export_key_action(bytes: [u8]) -> i32 {
+    key_action(bytes)
+}
+
+@export("bl_connect")
+pub fn export_connect_audio(mut s: Listener, capabilities: u32) -> u32 {
+    connect_audio(mut s, capabilities)
+}
+
+@export("bl_serial")
+pub fn export_connection_serial(s: Listener) -> u32 {
+    connection_serial(s)
+}
+
+@export("bl_playback")
+pub fn export_playback_state(s: Listener) -> u32 {
+    playback_state(s)
+}
+
+@export("bl_pending")
+pub fn export_pending_open(s: Listener, serial: u32) -> u32 {
+    pending_open(s, serial)
+}
+
+@export("bl_ready")
+pub fn export_audio_ready(mut s: Listener, serial: u32) -> u32 {
+    audio_ready(mut s, serial)
+}
+
+@export("bl_lost")
+pub fn export_audio_lost(mut s: Listener, serial: u32, reason: u32, offline: u32, jitter: f64) -> i32 {
+    audio_lost(mut s, serial, reason, offline, jitter)
+}
+
+@export("bl_interrupt")
+pub fn export_interrupt_audio(mut s: Listener, serial: u32, facts: u32, offline: u32, jitter: f64) -> i32 {
+    interrupt_audio(mut s, serial, facts, offline, jitter)
+}
+
+@export("bl_watch")
+pub fn export_watch_handles(s: Listener, suspended: u32) -> u64 {
+    watch_handles(s, suspended)
+}
+
+@export("bl_subscriptions")
+pub fn export_subscriptions(s: Listener, suspended: u32, first: u32, second: u32, mut out: [u32]) {
+    subscriptions(s, suspended, first, second, mut out)
+}
+
+@export("bl_feed_action")
+pub fn export_feed_action(s: Listener, handle: u32, status: u32) -> i32 {
+    feed_action(s, handle, status)
+}
+
+@export("bl_origin")
+pub fn export_valid_origin(scheme: u32, loopback: u32, root: u32, extra: u32) -> u32 {
+    valid_origin(scheme, loopback, root, extra)
+}
+
+@export("bl_optional_login")
+pub fn export_optional_login(bytes: [u8]) -> u32 {
+    optional_login(bytes)
+}
+
+@export("bl_arrival")
+pub fn export_directory_arrival(bytes: [u8], options: [u8], status: i32, mut out: [u8]) -> i32 {
+    directory_arrival(bytes, options, status, mut out)
+}
+
+@export("bl_listener_size")
+pub fn export_listener_size() -> u32 {
+    listener_size()
+}
+
+@export("bl_listener_init")
+pub fn export_listener_init(mut s: Listener, count: u32, volume: u32, unmuted: u32) {
+    listener_init(mut s, count, volume, unmuted)
+}
+
+@export("bl_volume")
+pub fn export_listener_volume(mut s: Listener, value: u32) {
+    listener_volume(mut s, value)
+}
+
+@export("bl_mute")
+pub fn export_listener_mute(mut s: Listener) {
+    listener_mute(mut s)
+}
+
+@export("bl_route")
+pub fn export_listener_route(mut s: Listener, target: u32, selected: u32) {
+    listener_route(mut s, target, selected)
+}
+
+@export("bl_transport")
+pub fn export_listener_transport(mut s: Listener, action: u32) {
+    listener_transport(mut s, action)
+}

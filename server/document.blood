@@ -1,0 +1,369 @@
+namespace bloodlet
+
+// Each browser document retains one authorized directory and at most
+// two schedules. EventSource objects stay in the host; a generation
+// identifies both the source and its parallel initial HTTP request.
+priv struct BrowserFeed {
+    priv generation: u32
+    priv warning: str = ""
+    priv offset: f64 = 0.0
+    priv data: Option<WebSchedule> = .None
+}
+
+priv struct Browser {
+    priv direct: str = ""
+    priv labels: ControlLabels = ControlLabels {}
+    priv pages: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    priv stations: Vec<WebStation>
+    priv protocols: Vec<u8>
+    priv feeds: Map<u32, BrowserFeed> = Map.new()
+    priv sequence: u32 = 0
+    priv status: str = ""
+    priv output: str = ""
+}
+
+@derive(std.Json)
+priv struct ControlLabels {
+    priv play: str = "Tune in"
+    priv pause: str = "Tune out"
+    priv mute: str = "Mute"
+    priv unmute: str = "Unmute"
+}
+
+@derive(std.Json)
+priv struct FeedJob {
+    priv handle: u32
+    priv generation: u32
+    priv snapshot: str
+    priv events: str
+}
+
+// Patches are restricted to text, visibility and specific controls. Raw
+// station metadata never becomes HTML, a selector or an attribute name.
+@derive(std.Json)
+priv struct WebDisplay {
+    priv text: Map<str, str> = Map.new()
+    priv hidden: Map<str, bool> = Map.new()
+    priv title: str = ""
+    priv station: Option<WebStation> = .None
+    priv transport: Option<WebTransport> = .None
+    priv volume: Option<WebVolume> = .None
+    priv media: Option<MediaLabel> = .None
+    priv remove: Vec<u32> = []
+    priv open: Vec<FeedJob> = []
+    priv clear: bool = false
+    priv replace: bool = false
+    priv timeline: bool = false
+    priv record: Option<WebSchedule> = .None
+    priv offset: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct WebTransport {
+    priv playing: u32
+    priv tuned: bool
+    priv compact: bool
+    priv retire: bool
+    priv command: u32
+    priv preview: bool
+    priv page: str = ""
+    priv listening: str = ""
+}
+
+@derive(std.Json)
+priv struct WebVolume {
+    priv value: u32
+    priv unmuted: u32
+    priv level: str
+    priv gain: f64
+    priv save: bool
+}
+
+priv fn browser(move stations: Vec<WebStation>) -> Browser {
+    let protocols: Vec<u8> = []
+    for row in stations { protocols.push(if row.brp { 1 } else { 0 }) }
+    let b = Browser { stations, protocols }
+    for row in b.stations { b.pages.insert(row.page.clone(), row.handle) }
+    b
+}
+
+@overflow(wrap)
+priv fn browser_watch(mut b: Browser, s: Listener, mut view: WebDisplay) {
+    let ids = b.feeds.keys_view()
+    let first = if ids.len() > 0 { ids[0] } else { 0u32 }
+    let second = if ids.len() > 1 { ids[1] } else { 0u32 }
+    let jobs = [0u32; 4]
+    subscriptions(s, 0, first, second, mut jobs)
+    for i in 0..2 {
+        let id = jobs[i]
+        if id == 0 { continue }
+        let _ = b.feeds.remove(id)
+        view.remove.push(id)
+    }
+    for i in 2u64..4 {
+        let id = jobs[i]
+        if id == 0 { continue }
+        let row = b.stations[id.to_u64() - 1]
+        b.sequence += 1
+        if b.sequence == 0 { b.sequence = 1 }
+        b.feeds.insert(id, BrowserFeed { generation: b.sequence })
+        view.open.push(FeedJob { handle: id, generation: b.sequence, snapshot: row.snapshot.clone(), events: row.events.clone() })
+    }
+}
+
+priv fn browser_status(b: Browser, s: Listener, mut view: WebDisplay) {
+    let message = b.status.clone()
+    if message.is_empty() {
+        if b.feeds.get_view(s.shown) is .Some(feed) { message = feed.warning.clone() }
+    }
+    view.text.insert("status", message)
+}
+
+priv fn browser_media(b: Browser, s: Listener, mut view: WebDisplay) {
+    if s.playing == 0 { return }
+    let row = b.stations[s.playing.to_u64() - 1]
+    let label = MediaLabel { station: row.name.clone() }
+    if b.feeds.get_view(s.playing) is .Some(feed) {
+        if feed.data is .Some(data) {
+            label.title = data.track.title.clone()
+            label.artist = data.track.artist.clone()
+        }
+    }
+    media_label(mut label)
+    view.media = .Some(label)
+}
+
+priv fn browser_title(b: Browser, s: Listener) -> str {
+    if s.deck == 0 { return "Stations · Bloodlet" }
+    let .Some(feed) = b.feeds.get_view(s.shown) else { return "" }
+    let .Some(data) = feed.data else { return "" }
+    let name = b.stations[s.shown.to_u64() - 1].name
+    "${data.track.title} · $name · Bloodlet"
+}
+
+priv fn browser_schedule(b: Browser, s: Listener, mut view: WebDisplay, replace: bool) {
+    let .Some(feed) = b.feeds.get_view(s.shown) else { return }
+    let .Some(data) = feed.data else {
+        view.clear = true
+        view.hidden.insert("no-recent", true)
+        for id in ["title", "artist", "album", "duration", "elapsed"] { view.text.insert(id.clone(), "") }
+        return
+    }
+    if replace {
+        view.text.insert("title", data.track.title.clone())
+        view.text.insert("artist", data.track.artist.clone())
+        view.text.insert("album", data.track.album.clone())
+    }
+    view.text.insert("duration", time_label(data.track.duration, 0, data.track.duration))
+    view.hidden.insert("no-recent", !data.recent.is_empty())
+    view.replace = replace
+    view.timeline = true
+}
+
+priv fn navigate_web(mut b: Browser, mut s: Listener, action: u32, handle: u32, flags: u32) -> WebDisplay {
+    let view = WebDisplay {}
+    let previous = s.shown
+    let playing = s.playing
+    let effects = drive_browser(mut s, action, handle, b.protocols, flags & 1, flags & 2)
+    let result = [0u32; 8]
+    browser_commands(s, effects, previous, playing, flags & 4, flags & 8, mut result)
+    let command = result[7]
+    let transport = WebTransport { playing: s.playing, tuned: s.tuned != 0, compact: s.deck == 2,
+        retire: result[6] != 0, command, preview: s.preview != 0 }
+    if s.playing != 0 {
+        let row = b.stations[s.playing.to_u64() - 1]
+        transport.page = row.page.clone()
+        transport.listening = row.listening.clone()
+    }
+    view.transport = .Some(transport)
+    view.hidden.insert("listening", s.preview == 0)
+    view.hidden.insert(".schedule", s.deck != 1)
+    view.hidden.insert(".deck", s.deck == 0)
+    browser_watch(mut b, s, mut view)
+    if result[5] != 0 && s.shown != 0 {
+        let station = b.stations[s.shown.to_u64() - 1]
+        view.text.insert("station-name", station.name.clone())
+        view.station = .Some(station.clone())
+        browser_schedule(b, s, mut view, true)
+    }
+    if command != 0 || (s.playing == 0 && previous != s.shown) { b.status = "" }
+    if command >= 3 { browser_media(b, s, mut view) }
+    browser_status(b, s, mut view)
+    view.title = browser_title(b, s)
+    view
+}
+
+priv fn receive_web(mut b: Browser, s: Listener, event: u32, id: u32, generation: u32,
+               local: f64, bytes: [u8]) -> WebDisplay {
+    let view = WebDisplay {}
+    let .Some(feed) = b.feeds.remove(id) else { return view }
+    let changes = 0u32
+    if generation == feed.generation {
+        if event == 20 {
+            let last = match feed.data { .Some(old) => old.tick, .None => 0u64 }
+            let station = b.stations[id.to_u64() - 1]
+            if browser_record(bytes, station.id, last) is .Some(data) {
+                let same = false
+                if feed.data is .Some(old) { same = old.start == data.start && old.track.key == data.track.key }
+                changes = redraw_targets(s, id, data.start, data.start, if same { 1 } else { 0 }, 0)
+                feed.warning = ""
+                feed.offset = data.tick.to_f64() - local
+                feed.data = .Some(data)
+            }
+        } else if event == 21 {
+            feed.warning = "Reconnecting to station updates…"
+        } else if s.shown == id && feed.data.is_none() {
+            feed.warning = "Station unavailable. Retry shortly."
+            view.text.insert("title", "Offline")
+        }
+    }
+    b.feeds.insert(id, feed)
+    if changes & 1 != 0 {
+        browser_schedule(b, s, mut view, changes & 4 != 0)
+        view.title = browser_title(b, s)
+    }
+    if changes & 2 != 0 { browser_media(b, s, mut view) }
+    browser_status(b, s, mut view)
+    view
+}
+
+priv fn web_event(mut b: Browser, mut s: Listener, event: u32, id: u32, flags: u32,
+             local: f64, bytes: [u8]) -> WebDisplay {
+    if event <= 5 { return navigate_web(mut b, mut s, event, id, flags) }
+    if event >= 20 && event <= 22 { return receive_web(mut b, s, event, id, flags, local, bytes) }
+    let view = WebDisplay {}
+    match event {
+        13 | 14 | 15 => {
+            if event != 13 { let _ = player_event(mut s, event, id) }
+            view.volume = .Some(WebVolume { value: s.volume, unmuted: s.unmuted, gain: s.volume.to_f64() / 100.0,
+                level: "${s.volume}%", save: event != 13 })
+            view.text.insert("level", "${s.volume}%")
+        },
+        23 => {
+            b.status = std.text.from_utf8_slice(bytes) ?? ""
+            browser_status(b, s, mut view)
+        },
+        _ => (),
+    }
+    view
+}
+
+// Parse the raw HTTP directory once. Full station records, derived paths
+// and protocol flags stay here instead of round-tripping through JavaScript.
+@export("bl_web_start")
+pub fn web_start(bytes: [u8]) -> u64 {
+    let .Some(rows) = web_stations(bytes) else { return 0 }
+    std.hot.box_new<Browser>(browser(move rows))
+}
+
+@derive(std.Json)
+priv struct SelectorOption {
+    priv name: str
+    priv id: str
+}
+
+// A direct link can be the listener's only accessible station. Ask the
+// server for it once and match the response to the original validated ID.
+priv fn selected_options(mut b: Browser, mut s: Listener, volume: u32, unmuted: u32, input: [u8]) -> str {
+    if b.direct.is_empty() {
+        let id = std.text.from_utf8_slice(input) ?? return ""
+        if !slug(id, 128) { return "" }
+        if !b.pages.contains("/play/$id") {
+            b.direct = move id
+            return std.json.encode("/api/stations/${b.direct}")
+        }
+    } else {
+        if input.len() > 65536 || !document(input) { return "" }
+        let text = std.text.from_utf8_slice(input) ?? return ""
+        let .Some(rows) = web_stations("[$text]") else { return "" }
+        if rows.len() != 1 || rows[0].id != b.direct { return "" }
+        let row = rows.pop() ?? return ""
+        row.handle = b.stations.len().to_u32() + 1
+        b.pages.insert(row.page.clone(), row.handle)
+        b.protocols.push(if row.brp { 1 } else { 0 })
+        b.stations.push(move row)
+        b.direct = ""
+    }
+    let options = Vec.with_capacity<SelectorOption>(b.stations.len())
+    for row in b.stations {
+        options.push(SelectorOption { name: row.name.clone(), id: row.id.clone() })
+    }
+    listener_init(mut s, options.len().to_u32(), volume, unmuted)
+    std.json.encode(options)
+}
+
+@export("bl_web_options")
+pub fn web_options(handle: u64, mut s: Listener, volume: u32, unmuted: u32, input: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(handle) else { return 0 }
+    defer std.hot.box_put<Browser>(handle, move b)
+    b.output = selected_options(mut b, mut s, volume, unmuted, input)
+    b.output.len().to_u32()
+}
+
+// Keep the original API available to a page that already loaded its host.
+@export("bl_web_mount")
+pub fn web_mount(bytes: [u8]) -> u64 {
+    if bytes.len() > 4194304 { return 0 }
+    let rows = std.json.decode_bytes<Vec<WebStation>>(bytes) ?? return 0
+    for i in 0..rows.len() {
+        if rows[i].handle.to_u64() != i + 1 || !slug(rows[i].id, 128) { return 0 }
+    }
+    std.hot.box_new<Browser>(browser(move rows))
+}
+
+@export("bl_web_step")
+pub fn web_step(handle: u64, mut s: Listener, event: u32, id: u32, flags: u32, local: f64, bytes: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(handle) else { return 0 }
+    let view = web_event(mut b, mut s, event, id, flags, local, bytes)
+    // Only the original JS host consumes a full schedule and clock offset.
+    if view.timeline {
+        if b.feeds.get_view(s.shown) is .Some(feed) {
+            view.offset = feed.offset
+            view.record = feed.data.clone()
+        }
+    }
+    b.output = std.json.encode(view)
+    let n = b.output.len().to_u32()
+    std.hot.box_put<Browser>(handle, move b)
+    n
+}
+
+@export("bl_web_take")
+pub fn web_take(handle: u64, mut out: [u8]) -> i32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(handle) else { return 0 }
+    let n = write_projection(b.output, mut out)
+    b.output = ""
+    std.hot.box_put<Browser>(handle, move b)
+    n
+}
+
+test "direct links check the hidden station ID before adding a selector or initializing playback" {
+    let b = browser([])
+    let s = Listener { stations: 0 }
+    assert selected_options(mut b, mut s, 40, 50, "../admin").is_empty()
+    assert selected_options(mut b, mut s, 40, 50, "hidden") == "\"/api/stations/hidden\""
+    assert selected_options(mut b, mut s, 40, 50, r#"{"id":"other"}"#).is_empty()
+    assert b.stations.is_empty() && s.stations == 0
+    let options = selected_options(mut b, mut s, 40, 50, r#"{"id":"hidden","name":"Zoë","brp":true}"#)
+    assert options.contains("Zoë") && !options.contains("brp")
+    assert s.stations == 1 && s.volume == 40 && b.protocols[0] == 1
+    assert selected_options(mut b, mut s, 40, 50, "hidden") == options && b.stations.len() == 1
+}
+
+test "browser feed generations reject an old HTTP snapshot after leaving and returning" {
+    let data = [0u8; 2048]
+    let n = web_directory(r#"[{"id":"one","name":"One"},{"id":"two","name":"Two"}]"#, mut data)
+    assert n > 0
+    let rows = std.json.decode_bytes<Vec<WebStation>>(data[0..n.to_u64()])?
+    let b = browser(move rows)
+    let s = Listener { stations: 2 }
+    let initial = navigate_web(mut b, mut s, 4, 1, 0)
+    let generation = initial.open[0].generation
+    let _ = navigate_web(mut b, mut s, 4, 2, 0)
+    let moved = navigate_web(mut b, mut s, 4, 1, 0)
+    assert moved.open[0].generation != generation
+    let old = receive_web(mut b, s, 22, 1, generation, 0.0, "")
+    assert !old.text.contains("title")
+    let current = receive_web(mut b, s, 22, 1, moved.open[0].generation, 0.0, "")
+    assert current.text.get("title")? == "Offline"
+}

@@ -7,16 +7,37 @@ blood=${BLOOD:-"$HOME/.blood/bin/blood"}
 server=${BLOODLET_SOURCE:-"../server"}
 libs=$PWD/build/libs/arm64-v8a
 mkdir -p "$libs" build/{core,deps,notices}
-cp "$server"/{clock,receiver,listener,visuals}.blood ../brp/ring.blood core/*.blood build/core/
-cp ../brp/package.blood.in build/core/package.blood
+# Blood 0.0.23 requires raw JNI access in a local workspace. Stage only
+# the pinned upstream binding, with its own FFI allowlist and no tests.
+(cd core/jvm && "$blood" pkg fetch)
+cache=${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}/v1/pkgs
+jni=$cache/$(awk -F'"' '/hash:/{sub("blake3:","",$2);print $2}' core/jvm/package.lock)
+for target in build/core build/arm; do
+    mkdir -p "$target"/{app,jni}
+    rm -f "$target"/{package.blood,package.lock,trust.blood}
+    rm -f "$target/app/listener_abi.blood"
+    cp "$server"/{clock,receiver,wire,metadata,client,engine,listener,visuals,origin}.blood \
+        ../brp/{ring,opus,network,exchange,listener_http}.blood ../native/{cache,attempt}.blood core/*.blood core/jvm/*.blood "$target/app/"
+    cp "$server/package.lock" "$target/"
+    cp -f "$jni/jni.blood" "$target/jni/"
+    sed '/    batches:/,$c\}' "$jni/package.blood" > "$target/jni/package.blood"
+    {
+        echo 'Workspace { toolchain: "0.0.23", members: ["app","jni"]'
+        sed -n '/^    grants:/,/^    ]/p' ../brp/native.package.blood.in
+        echo '}'
+    } > "$target/workspace.blood"
+    link=""
+    if [[ $target == build/arm ]]; then
+        link='common: Link { libs: ["opus", "m"], lib_dirs: ["opus"] }'
+    fi
+    sed -e '/toolchain:/d' -e '/^    grants:/,/^    ]/d' -e '/^    deps: \[/a\        Dep { name: "jni", allow_ffi: true }' \
+        -e 's/@LINUX_FFI@/, "Java_*"/' -e "s/@ANDROID_LINK@/$link/" \
+        ../brp/native.package.blood.in > "$target/app/package.blood"
+done
+cp ../brp/ring_tests.blood build/core/app/
 cp ../LICENSE build/notices/bloodlet.txt
 cp ../desktop/LICENSE build/notices/desktop.txt
-(
-    cd build/core
-    "$blood" check
-    "$blood" test
-    "$blood" build bloodlet --release --emit cdylib --emit-header radio.h --target android-arm64 -o "$libs/libradio.so"
-)
+cp ../native/BLOOD-LICENSE.txt build/notices/blood.txt
 
 archive=build/deps/opus-1.5.2.tar.gz
 if [[ ! -f $archive ]]; then
@@ -34,6 +55,17 @@ cmake -S build/deps/opus-1.5.2 -B build/opus -G Ninja \
     -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF
 cmake --build build/opus --target opus --parallel 8
 cc="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+(
+    cd build/core
+    "$blood" pkg fetch
+    "$blood" check
+    "$blood" test app
+    mkdir -p ../arm/app/opus
+    cd ../arm
+    cp ../opus/libopus.a app/opus/
+    "$blood" pkg fetch
+    "$blood" build bloodlet --release --emit cdylib --emit-header ../core/radio.h --target android-arm64 -o "$libs/libradio.so"
+)
 "$cc" -std=c17 -O2 -Wall -Wextra -Wno-unused-parameter -Werror -fPIC -shared \
-    -Ibuild/core -Ibuild/deps/opus-1.5.2/include core/bridge.c build/opus/libopus.a \
+    -Ibuild/core core/bridge.c \
     -L"$libs" -lradio -lm -Wl,-z,defs,-z,max-page-size=16384,--exclude-libs,ALL -o "$libs/libreceiver.so"

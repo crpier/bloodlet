@@ -134,7 +134,7 @@ not silently re-encode or promise gapless transitions on every player.
    verification memory under concurrency. Measure the cost of enforcing
    session limits, revocation and statistics. If the proposed bindings
    cannot enforce immediate revocation, revisit the design before launch.
-3. The application builds on Blood 0.0.22. Blood/Wasm runs in local
+3. The application builds on Blood 0.0.23. Blood/Wasm runs in local
    workerd and Chromium. The browser builds `ui.web` from the official
    release. Its Wasm projection is tested separately from the native shell.
    Recheck the latest Blood release

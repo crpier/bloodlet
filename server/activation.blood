@@ -1,0 +1,237 @@
+namespace bloodlet
+
+// Select the source of each part of the next snapshot before the first
+// asynchronous storage operation. A rollback recovers the previous programs
+// and disables, but keeps current login edits and cumulative counters.
+@derive(std.Json)
+priv struct OperatorRequest { priv path: str, priv method: str, priv active: bool, priv changing: bool }
+
+@derive(std.Json)
+priv struct OperatorPlan {
+    priv action: str = "missing"
+    priv previous: bool = false
+    priv snapshot: bool = false
+    priv importState: bool = false
+}
+
+priv fn operator_plan(r: OperatorRequest) -> OperatorPlan {
+    if r.method == "GET" {
+        if r.path == "/internal/status" { return OperatorPlan { action: "status" } }
+        if r.active && r.path == "/internal/backup" { return OperatorPlan { action: "backup" } }
+        return OperatorPlan {}
+    }
+    if r.method != "POST" { return OperatorPlan {} }
+    let plan = match r.path {
+        "/internal/activate" => OperatorPlan { action: "change" },
+        "/internal/restore" => OperatorPlan { action: "change", snapshot: true, importState: true },
+        "/internal/rollback" => OperatorPlan { action: "change", snapshot: true, previous: true },
+        _ => return OperatorPlan {},
+    }
+    if r.changing { OperatorPlan { action: "busy" } } else { plan }
+}
+
+@export("bl_operator")
+pub fn operator_json(bytes: [u8], mut out: [u8]) -> i32 {
+    let r = try { std.json.decode_bytes<OperatorRequest>(bytes)? } catch { std.json.Bad { .. } => return 0 }
+    write_projection(std.json.encode(operator_plan(r)), mut out)
+}
+
+test "only a restore imports credentials and counters, and reads stay available during publication" {
+    let r = OperatorRequest { path: "/internal/restore", method: "POST", active: false, changing: false }
+    let restore = operator_plan(r)
+    assert restore.snapshot && restore.importState && !restore.previous
+    r.path = "/internal/rollback"
+    let rollback = operator_plan(r)
+    assert rollback.previous && rollback.snapshot && !rollback.importState
+    r.path = "/internal/activate"
+    assert !operator_plan(r).snapshot && operator_plan(r).action == "change"
+    r.changing = true
+    assert operator_plan(r).action == "busy"
+    r.method = "GET"
+    assert operator_plan(r).action == "missing"
+    r.path = "/internal/backup"
+    assert operator_plan(r).action == "missing"
+    r.active = true
+    assert operator_plan(r).action == "backup"
+    r.path = "/internal/status"
+    assert operator_plan(r).action == "status"
+}
+
+// A release can be uploaded independently of the bundled publisher. Check
+// the published graph before resolving a single catalog or mirroring audio.
+// The Worker supplies only public identities and role bindings here.
+@derive(std.Json)
+priv struct PublishedStation {
+    priv id: str
+    priv name: str
+    priv key: str
+    priv access: str
+    priv listed: bool
+    priv history: u64
+    priv limit: u64
+}
+
+@derive(std.Json)
+priv struct Member {
+    priv name: str
+    priv groups: Vec<str>
+    priv limit: u64
+}
+
+@derive(std.Json)
+priv struct ReleaseGraph {
+    priv version: u64
+    priv stations: Vec<PublishedStation>
+    priv users: Vec<Member>
+    priv roles: Vec<Role>
+    priv grants: Vec<Grant>
+    priv settings: Settings
+    priv privateOnly: bool
+    // Missing for publication. Backups must match by position as well as ID.
+    priv channels: Option<Vec<str>> = .None
+}
+
+priv fn check_graph(graph: ReleaseGraph) fails { InvalidConfig } {
+    if graph.version != 1 || graph.stations.is_empty() {
+        fail InvalidConfig { message: "Invalid release" }
+    }
+    check_settings(graph.settings)?
+    let ids = std.BTreeSet.new<str>()
+    let public_access = false
+    for s in graph.stations {
+        register_id(mut ids, s.id, "station")?
+        if !object_key(s.key, "catalog") { fail InvalidConfig { message: "Invalid catalog key" } }
+        let station = Station {
+            id: s.id.clone(), name: s.name.clone(), access: s.access.clone(), listed: s.listed,
+            limit: s.limit, history: s.history, epoch_ms: 0,
+        }
+        check_station(station, 0)?
+        if s.access == "public" { public_access = true }
+    }
+    if graph.privateOnly && (public_access || graph.users.is_empty()) {
+        fail InvalidConfig { message: "This deployment requires authenticated stations" }
+    }
+    let people = std.BTreeSet.new<str>()
+    for u in graph.users { check_user(mut people, u.name, u.limit, u.groups)? }
+    check_grants(graph.roles, graph.grants, people, ids)?
+    if graph.channels is .Some(channels) {
+        if channels.len() != graph.stations.len() { fail InvalidConfig { message: "Invalid backup" } }
+        for i in 0..channels.len() {
+            if channels[i] != graph.stations[i].id { fail InvalidConfig { message: "Invalid station snapshot" } }
+        }
+    }
+}
+
+@export("bl_release")
+pub fn release_json(bytes: [u8], mut out: [u8]) -> i32 {
+    let result = try {
+        let graph = std.json.decode_bytes<ReleaseGraph>(bytes)?
+        check_graph(graph)?
+        ""
+    } catch {
+        std.json.Bad { .. } => "Invalid release",
+        InvalidConfig { message } => message,
+    }
+    write_projection(std.json.encode(result), mut out)
+}
+
+@derive(std.Json)
+priv struct Alias { priv id: str, priv login: str }
+
+@derive(std.Json)
+priv struct SavedCount { priv station: str, priv bytes: u64, priv tuneIns: u64 }
+
+@derive(std.Json)
+priv struct AccountState {
+    priv users: Vec<str>
+    priv disabled: Vec<str>
+    priv aliases: Vec<Alias>
+    priv counters: Vec<SavedCount>
+    priv restoring: bool
+}
+
+@derive(std.Json)
+priv struct AccountPlan {
+    priv disabled: Vec<str>
+    priv keep: Vec<u64>
+}
+
+// An ordinary publish or rollback keeps edits for surviving account IDs.
+// A restore uses the exported overrides. Return indices into the host's
+// credential array so neither salts nor hashes have to enter Wasm.
+priv fn reconcile(input: AccountState) -> AccountPlan fails { InvalidConfig } {
+    let members = std.BTreeSet.new<str>()
+    for name in input.users { members.insert(name.clone()) }
+    let plan = AccountPlan { disabled: [], keep: [] }
+    let disabled = std.BTreeSet.new<str>()
+    for id in input.disabled {
+        if members.contains(id) && disabled.insert(id.clone()) { plan.disabled.push(id.clone()) }
+    }
+    let aliases = std.BTreeMap.new<str, str>()
+    for i in 0..input.aliases.len() {
+        let alias = input.aliases[i]
+        if !members.contains(alias.id) {
+            if input.restoring { fail InvalidConfig { message: "Unknown account override" } }
+            continue
+        }
+        if !valid_login(alias.login) || aliases.contains(alias.id) {
+            fail InvalidConfig { message: "Invalid account override" }
+        }
+        aliases.insert(alias.id.clone(), alias.login.clone())
+        plan.keep.push(i)
+    }
+    let logins = std.BTreeSet.new<str>()
+    for id in input.users {
+        let name = aliases.get_cloned(id) ?? id.clone()
+        if !logins.insert(name) { fail InvalidConfig { message: "Duplicate login name" } }
+    }
+    // Retired stations still contribute to the cumulative totals.
+    let counted = std.BTreeSet.new<str>()
+    for row in input.counters {
+        if !slug(row.station, 63) || !counted.insert(row.station.clone()) ||
+            row.bytes > 9007199254740991 || row.tuneIns > 9007199254740991 {
+            fail InvalidConfig { message: "Invalid counters" }
+        }
+    }
+    plan
+}
+
+@export("bl_reconcile")
+pub fn reconcile_json(bytes: [u8], mut out: [u8]) -> i32 {
+    let plan = try {
+        let input = std.json.decode_bytes<AccountState>(bytes)?
+        reconcile(input)?
+    } catch {
+        std.json.Bad { .. } => return write_projection(std.json.encode("Invalid backup"), mut out),
+        InvalidConfig { message } => return write_projection(std.json.encode(message), mut out),
+    }
+    write_projection(std.json.encode(plan), mut out)
+}
+
+test "republication preserves surviving account edits and checks login collisions" {
+    let state = AccountState {
+        users: ["one", "two"], disabled: ["old", "two"], restoring: false,
+        aliases: [Alias { id: "old", login: "old" }, Alias { id: "one", login: "One" }],
+        counters: [SavedCount { station: "retired", bytes: 42, tuneIns: 1 }],
+    }
+    let plan = reconcile(state)?
+    assert plan.keep.len() == 1 && plan.keep[0] == 1
+    assert plan.disabled.len() == 1 && plan.disabled[0] == "two"
+    state.restoring = true
+    assert try {
+        reconcile(state)?
+        false
+    } catch { InvalidConfig { .. } => true }
+    state.restoring = false
+    state.aliases[1].login = "two"
+    assert try {
+        reconcile(state)?
+        false
+    } catch { InvalidConfig { .. } => true }
+    state.aliases.clear()
+    state.counters[0].bytes = 9007199254740992
+    assert try {
+        reconcile(state)?
+        false
+    } catch { InvalidConfig { .. } => true }
+}

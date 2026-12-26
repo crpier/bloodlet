@@ -1,0 +1,23 @@
+Package {
+    toolchain: "0.0.23"
+    name: "directory"
+    caps: []
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: ["JNI_OnLoad", "blood_android_*", "bl_panel_*", "bl_drop", "bl_waveform", "bl_progress", "bl_stamp"]
+        common: Link {
+            c_sources: [
+                "android/host/native_activity.c", "android/host/vulkan_android.c",
+                "android/host/vulkan_text_android.c", "android/host/text_android.c",
+                "android/host/text_atlas_android.c", "actions.c",
+            ]
+            include_dirs: ["android"]
+            c_flags: ["-std=c23", "-DBLOOD_ANDROID_VIEW"]
+            libs: ["android", "log", "m", "dl", "radio"]
+            lib_dirs: ["lib"]
+        }
+    }
+}

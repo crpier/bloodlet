@@ -1,0 +1,128 @@
+namespace bloodlet
+
+// Only the main context touches the decoder. Device callbacks see the
+// delivery ring and counters, never a borrow of the attempt or codec.
+priv struct LinuxPlayback {
+    priv attempt: Attempt = Attempt {}
+    priv brp: bool
+    priv decoder: u64 = 0
+    priv tail: u64 = 0
+    priv opus: Vec<u8> = []
+    priv pcm: Vec<f32> = []
+}
+
+priv struct StreamPlan {
+    priv offset: f64 = 0.0
+    priv failure: i32 = -1
+    priv ready: u32 = 0
+    priv request: u32 = 0
+    priv delay: u32 = 0
+    priv query: [u8; 64] = [0u8; 64]
+    priv session: [u8; 128] = [0u8; 128]
+    priv length: u32 = 0
+}
+
+priv fn stream_error(brp: bool, joining: bool, code: u32) -> i32 {
+    if !brp && code == 200 { return 16 }
+    if code == 429 { return 8 }
+    classify_failure(bit(joining), code).to_i32()
+}
+
+priv fn stream_new(brp: u32) -> u64 needs { Mpeg } {
+    let s = LinuxPlayback { brp: brp != 0 }
+    if !s.brp {
+        s.decoder = mp3_open()
+        if s.decoder == 0 { return 0 }
+    }
+    std.hot.box_new<LinuxPlayback>(move s)
+}
+
+priv fn stream_close(handle: u64) needs { Mpeg } {
+    let .Some(s) = std.hot.try_box_take<LinuxPlayback>(handle) else { return }
+    if s.decoder != 0 { mp3_close(s.decoder) }
+    std.hot.box_put<LinuxPlayback>(handle, move s)
+    std.hot.box_drop<LinuxPlayback>(handle)
+}
+
+// Events: initial/refresh grant, read timer, music response, MP3 chunk,
+// transport close. Only a first grant, read timer or completed music block
+// can start a GET. A refresh leaves a sleeping timer alone.
+priv fn stream_event(handle: u64, event: u32, code: u32, offset: f64, revision: u64, until: u64,
+                    header: [u8], data: [u8], d: Device, now: u64, mut plan: StreamPlan) needs { Pipe, Mpeg, Opus } {
+    plan = StreamPlan { failure: 0 }
+    let .Some(s) = std.hot.try_box_take<LinuxPlayback>(handle) else { return }
+    defer std.hot.box_put<LinuxPlayback>(handle, move s)
+    if s.attempt.retired != 0 { return }
+    if event == 4 || (event == 2 && code != 200) {
+        plan.failure = stream_error(s.brp, event == 4 && s.brp && s.attempt.clock.session_len == 0, code)
+        s.attempt.retired = 1
+        return
+    }
+    if !s.brp {
+        if event != 3 { return }
+        let tail = [s.tail]
+        let n = mp3_feed(s.decoder, d, data, mut tail, now)
+        s.tail = tail[0]
+        if n == -2 {
+            plan.failure = 2
+            return
+        }
+        let ready = accepted_block(mut s.attempt, n)
+        if ready < 0 { return }
+        plan.ready = ready.to_u32()
+        plan.failure = -1
+        return
+    }
+    if event == 0 {
+        let granted = attempt_grant(mut s.attempt, offset, revision, until, header)
+        if granted < 0 { return }
+        if granted == 0 {
+            plan.offset = offset
+            plan.failure = -1
+            return
+        }
+    } else if event == 2 {
+        if s.opus.is_empty() {
+            let size = opus_size()
+            if size <= 0 {
+                plan.failure = 2
+                return
+            }
+            s.opus = Vec.filled<u8>(size.to_u64(), 0)
+            s.pcm = Vec.filled<f32>(150 * 1920, 0.0)
+        }
+        let decoded = attempt_decode(mut s.attempt, mut s.opus, header, data, mut s.pcm)
+        if decoded < 0 {
+            plan.failure = 2
+            return
+        }
+        if decoded == 0 { return }
+        let ready = {
+            Pipe.lock(d.thread)
+            defer Pipe.unlock(d.thread)
+            let sink = std.hot.box_take<Speaker>(d.owner)
+            defer std.hot.box_put<Speaker>(d.owner, move sink)
+            let latency = sink.latency
+            attempt_submit(mut s.attempt, mut sink.delivery, mut sink.ring, s.pcm, now, 0, latency)
+        }
+        if ready < 0 { return }
+        plan.ready = ready.to_u32()
+    } else if event != 1 { return }
+    let delay = attempt_read(mut s.attempt, now)
+    if delay < 0 { return }
+    plan.failure = -1
+    plan.offset = s.attempt.clock.offset
+    plan.request = 1
+    plan.delay = delay.to_u32()
+    if delay == 0 {
+        plan.query = s.attempt.query
+        plan.length = copy_session(s.attempt.clock, mut plan.session)
+    }
+}
+
+test "MP3 EOF and listener denial must not be handled as transient losses" {
+    assert stream_error(false, false, 200) == 16 && stream_error(true, false, 200) == 0
+    assert stream_error(true, true, 404) == 2 && stream_error(true, false, 404) == 0
+    assert stream_error(true, true, 429) == 8 && stream_error(false, false, 401) == 1
+    assert stream_error(true, false, 4003) == 1
+}

@@ -1,4 +1,4 @@
-import {Station,type Track,type Plan,type Catalog} from "./station";
+import {Station,Ledger,clock,model,type Track,type Plan,type Catalog} from "./station";
 import type {Release,Credential} from "./access";
 
 export type Snapshot={
@@ -52,13 +52,13 @@ export class Database {
   write(name:string,value:unknown) {
     this.storage.transactionSync(()=>this.put(name,value));
   }
-  activate(next:Snapshot,previous:Snapshot|undefined,channels:Station[],totals?:Map<string,Totals>) {
+  activate(next:Snapshot,previous:Snapshot|undefined,mirrors:string[],totals?:Map<string,Totals>) {
     this.storage.transactionSync(()=>{
       if (previous) this.put("previous",previous);
       this.put("active",next);
       this.sql.exec("DELETE FROM console_sessions");
       if (totals) this.put("totals",[...totals]);
-      this.prune(channels);
+      this.prune(mirrors);
     });
   }
 
@@ -85,17 +85,17 @@ export class Database {
         key,offset+written).toArray()[0];
       if (!row) throw Error("Fallback unavailable");
       const bytes=new Uint8Array(row.data as ArrayBuffer);
-      const start=offset+written-Number(row.n);
-      if (start>=bytes.length) throw Error("Short fallback");
-      const part=bytes.subarray(start,start+length-written);
+      const span=clock.bl_mirror_span(BigInt(offset+written),length-written,BigInt(Number(row.n)),bytes.length);
+      if (!span) throw Error("Short fallback");
+      const start=Number(span>>32n);
+      const part=bytes.subarray(start,start+Number(span&0xffffffffn));
       result.set(part,written);
       written+=part.length;
     }
     return result;
   }
-  private prune(stations:Station[]) {
-    const keep=new Set(stations.flatMap(s=>s.catalog.fallback?
-      [s.catalog.fallback.key,s.catalog.fallback.indexKey]:[]));
+  private prune(mirrors:string[]) {
+    const keep=new Set(mirrors);
     for (const {key} of this.sql.exec("SELECT DISTINCT key FROM backup_audio").toArray())
       if (!keep.has(String(key))) this.sql.exec("DELETE FROM backup_audio WHERE key=?",key);
   }
@@ -120,82 +120,54 @@ export async function playable(bucket:R2Bucket,track:Track) {
   } catch { return false; }
 }
 
-// Attaching display metadata or aligned Opus copies preserves the clock.
-const timeline=(catalog:Catalog)=>JSON.stringify(catalog,(key,value)=>
-  ["art","opus","brp","waveform"].includes(key)?undefined:value);
-
 export async function prepare(bucket:R2Bucket,db:Database,revision:string,previous:Map<string,Station>,
-    horizon:(id:string)=>number,restore?:Snapshot) {
+    ledger:Ledger,privateOnly:boolean,restore?:Snapshot) {
   if (!/^release\/[a-f0-9]{64}$/.test(revision)) throw Error("Invalid revision");
   const release=await material<Release>(bucket,revision);
-  if (release.version!==1 || !release.stations.length || restore && restore.version!==1) throw Error("Invalid release");
-  if (restore && (!Array.isArray(restore.disabled) || restore.disabled.some(n=>typeof n!=="string") ||
-      restore.channels.length!==release.stations.length)) throw Error("Invalid backup");
-  const seen=new Map<string,number|undefined>();
-  const pending:{key:string;size?:number}[]=[];
-  const verify=async (t:Track)=>{
-    for (const [key,size] of [[t.key,t.size],[t.indexKey,(t.frames+1)*4],[t.art?.key,undefined],
-      [t.opus,Math.ceil((t.duration+312)/960)*400]] as const) {
-      if (!key) continue;
-      if (seen.has(key)) {
-        if (seen.get(key)!==size) throw Error("Conflicting object sizes");
-        continue;
-      }
-      seen.set(key,size);
-      pending.push({key,size});
-    }
-  };
+  if (restore && (restore.version!==1 || !Array.isArray(restore.channels))) throw Error("Invalid backup");
+  const {version,stations,settings,roles,grants}=release;
+  const error=model<string>(clock.bl_release,{version,stations,settings,roles,grants,privateOnly,
+    users:release.users.map(({name,groups,limit})=>({name,groups,limit})),
+    channels:restore?.channels.map(c=>c.plan?c.catalog.id:"")});
+  if (error) throw Error(error);
+  type Check={key:string;size:number};
+  type Group={objects:Check[];mirrors:string[];same:boolean};
+  const groups:Group[]=[];
   const catalogs:Catalog[]=[];
   for (const spec of release.stations) {
     const catalog=await material<Catalog>(bucket,spec.key);
-    if (catalog.id!==spec.id || (!catalog.tracks.length && !catalog.fallback)) throw Error("Invalid station");
-    if (catalog.brp && catalog.tracks.concat(catalog.fallback??[]).some(t=>
-      !/^opus\/[a-f0-9]{64}$/.test(t.opus??""))) throw Error("Missing Opus companion");
-    for (const track of catalog.tracks) await verify(track);
-    if (catalog.fallback) {
-      await verify(catalog.fallback);
-    }
-    if (restore) {
-      const saved=restore.channels[catalogs.length];
-      const {plan}=saved;
-      if (saved.catalog.id!==spec.id || !Number.isSafeInteger(plan.epoch) || plan.epoch<0 ||
-          !Array.isArray(plan.bad) || !Array.isArray(plan.prior)) throw Error("Invalid station snapshot");
-      for (const p of plan.prior) {
-        if (!Number.isSafeInteger(p.start) || !Number.isSafeInteger(p.end) || p.start>=p.end)
-          throw Error("Invalid history");
-        await verify(p.track);
-      }
-    }
+    const saved=restore?.channels[catalogs.length];
+    const old=restore?undefined:previous.get(spec.id);
+    const unchanged=old?.spec.key===spec.key;
+    const group=model<string|Group>(clock.bl_catalog,{
+      id:spec.id,catalog,plan:saved?.plan,now:Date.now()*48,unchanged,
+      previous:unchanged?undefined:old?.catalog
+    },512*(1+catalog.tracks.length));
+    if (typeof group==="string") throw Error(group);
+    groups.push(group);
     catalogs.push(catalog);
   }
+  const plan=model<string|{pending:Check[];mirrors:string[];workers:number}>(clock.bl_inventory,groups,
+    groups.reduce((bytes,g)=>bytes+112*g.objects.length,256));
+  if (typeof plan==="string") throw Error(plan);
+  const {pending,mirrors,workers}=plan;
   // Use up to six simultaneous R2 operations. Drain all checks before
   // returning an error so a retry never competes with the previous batch.
   let failure:unknown;
-  await Promise.all(Array.from({length:6},async()=>{
+  await Promise.all(Array.from({length:workers},async()=>{
     while (!failure && pending.length) {
       const {key,size}=pending.pop()!;
       try {
-        if (!matches(await bucket.head(key),key,size))
+        if (!matches(await bucket.head(key),key,size||undefined))
           throw Error(`Missing or invalid ${key.split("/")[0]} object`);
       } catch (e) {failure=e;}
     }
   }));
   if (failure) throw failure;
-  for (const {fallback} of catalogs) if (fallback) {
-    await db.mirror(bucket,fallback.key);
-    await db.mirror(bucket,fallback.indexKey);
-  }
-  const tick=Date.now()*48;
-  const channels=catalogs.map((catalog,i)=>{
-    const spec=release.stations[i],old=previous.get(spec.id);
-    if (restore) return new Station(spec,catalog,restore.channels[i].plan);
-    if (!old || !old.period) return new Station(spec,catalog);
-    if (old.spec.key===spec.key || timeline(old.catalog)===timeline(catalog))
-      return new Station(spec,catalog,old.plan);
-    const a=old.tracks[0],b=catalog.tracks[0]??catalog.fallback!;
-    if (a.rate!==b.rate || a.channels!==b.channels) throw Error("Incompatible station format change");
-    // Finish the last track whose audio has already entered a listener's buffer.
-    return old.change(spec,catalog,old.at(Math.max(tick,horizon(spec.id)-1)).end);
-  });
-  return {release,channels};
+  for (const key of mirrors) await db.mirror(bucket,key);
+  // Stage synchronously after the last R2 await. The coordinator samples
+  // the latest committed play while building each candidate.
+  const channels=()=>catalogs.map((catalog,i)=>new Station(ledger,release.stations[i],catalog,
+    restore?.channels[i].plan,previous.get(catalog.id),groups[i].same));
+  return {release,channels,mirrors};
 }

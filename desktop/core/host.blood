@@ -1,0 +1,236 @@
+namespace bloodlet
+
+priv const RESTORE_TIMER: u32 = 8
+priv const KILL_TIMER: u32 = 9
+
+priv struct PanelHost {
+    priv state: Renderer = Renderer {}
+    priv link: PanelLink = PanelLink {}
+    priv source: u32 = 0
+    priv pid: i32 = 0
+    priv capture: str = ""
+    priv available: bool = false
+    priv radius: u32 = 0
+    priv waiting: bool = false
+}
+
+priv fn retire_panel(mut a: Runtime) needs { Dispatch, Linux } {
+    if a.panel.source == 0 { return }
+    let _ = Dispatch.remove(a.panel.source)
+    a.panel.source = 0
+    let _ = Linux.shutdown(a.panel.link.parent, 2)
+    arm(mut a, KILL_TIMER, 2000)
+}
+
+priv fn notify_panel(mut a: Runtime, event: u32, size: i32 = 0, tick: u64 = 0)
+    needs { Dispatch, Linux, LocalChannel } {
+    if a.panel.source != 0 && link_send(a.panel.link, event, size, tick) == 0 { retire_panel(mut a) }
+}
+
+priv fn changed_panel(mut a: Runtime) needs { Dispatch, Linux, LocalChannel } {
+    if renderer_event(mut a.panel.state, 9, false, false) != 0 { notify_panel(mut a, 1) }
+}
+
+priv fn window_event(mut a: Runtime, event: u32)
+    needs { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg } {
+    let closing = a.panel.pid != 0 && a.panel.source == 0
+    let available = a.panel.available
+    let flags = renderer_event(mut a.panel.state, event, available, closing)
+    if flags & 16 != 0 { Linux.warn(c"Bloodlet: could not run the window") }
+    if flags & 12 != 0 { perform(mut a, 13, flags & 4) }
+    if flags & 1 != 0 { retire_panel(mut a) }
+    if flags & 2 != 0 { notify_panel(mut a, 2) }
+}
+
+priv fn panel_timer(mut a: Runtime, kind: u32) needs { Linux } {
+    if kind == RESTORE_TIMER { a.panel.waiting = false }
+    if kind == KILL_TIMER && a.panel.pid > 0 { let _ = Linux.kill(a.panel.pid, 9) }
+}
+
+priv fn start_panel(mut a: Runtime) -> bool needs { Linux, Dispatch, LocalChannel, std.mem.Arena } {
+    let capture = std.ffi.CStr.from_str(a.panel.capture) ?? return false
+    if link_open(mut a.panel.link) == 0 { return false }
+    let pid = Linux.spawn(a.panel.link.child, a.panel.link.memory, capture)
+    release_link(mut a.panel.link, pid > 0)
+    if pid <= 0 { return false }
+    a.panel.pid = pid
+    let _ = renderer_event(mut a.panel.state, 5, false, false)
+    a.panel.source = Linux.watch(a.panel.link.parent, 25, a.workers.callbacks.panel, a.owner)
+    let _ = Linux.child(pid, a.workers.callbacks.child, a.owner)
+    true
+}
+
+// Never block the playback loop waiting for a child. Exit/reopen becomes
+// eligible only after its watch has released the old mapping and PID.
+@export("bl_child_exit")
+pub fn child_exit(pid: i32, status: i32, owner: u64) {
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else { return }
+    defer std.hot.box_put<Runtime>(owner, move a)
+    if pid != a.panel.pid { return }
+    provide { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg } {
+        disarm(mut a, KILL_TIMER)
+        if a.panel.source != 0 { let _ = Dispatch.remove(a.panel.source) }
+        a.panel.source = 0
+        release_link(mut a.panel.link, false)
+        Linux.reap(pid)
+        a.panel.pid = 0
+        window_event(mut a, if status == 0 { 6 } else { 7 })
+    }
+}
+
+priv fn send_snapshot(mut a: Runtime) needs { Linux, Dispatch, LocalChannel } {
+    let size = 0i32
+    if renderer_snapshot(mut a.panel.state, a.state.startup) != 0 {
+        let body = window_projection(a.desktop, a.panel.state.startup != 0, a.panel.radius, a.style.appearance)
+        if body.len() <= 1048576 {
+            let _ = Linux.copy(a.panel.link.data, body)
+            a.panel.state.presented = 1
+            size = body.len().to_i32()
+        } else { size = -1 }
+    }
+    let offset = if a.state.use_clock != 0 && a.stream.audio != 0 { a.stream.offset } else { a.state.offset }
+    let tick = std.num.max(0i64, boottime().to_i64() + offset)
+    notify_panel(mut a, 0, size, tick.to_u64())
+}
+
+priv fn send_cover(mut a: Runtime, key: [u8]) needs { Linux, Dispatch, LocalChannel } {
+    let path = std.text.from_utf8_slice(key) ?? ""
+    let size = 0i32
+    if a.images.get_view(path) is .Some(image) {
+        if image.is_empty() || image.len() > PANEL_LIMIT { size = -1 }
+        else {
+            let _ = Linux.copy(a.panel.link.data, image.view_of())
+            size = image.len().to_i32()
+        }
+    }
+    notify_panel(mut a, 0, size)
+}
+
+@export("bl_panel_input")
+pub fn panel_input(fd: i32, mask: u32, owner: u64) -> i32 {
+    let _ = mask
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else { return 0 }
+    defer std.hot.box_put<Runtime>(owner, move a)
+    if a.panel.link.parent != fd { return 0 }
+    provide { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg } {
+        let packet = [0u8; 32784]
+        let req = PanelRequest {}
+        let kind = link_read(a.panel.link, mut req, mut packet)
+        let end = 16 + req.length.to_u64()
+        match kind {
+            0 => (),
+            1 => send_snapshot(mut a),
+            2 => send_cover(mut a, packet[16..end]),
+            3 if req.value <= 2147483647 => perform(mut a, 10, req.action, req.value.to_i32()),
+            4 if req.action >= 1 && req.action <= 5 => {
+                let password = std.text.from_utf8_slice(packet[end..end + req.password.to_u64()]) ?? ""
+                perform(mut a, req.action, req.value, 0, packet[16..end], password)
+                LocalChannel.clear(mut packet)
+            },
+            5 => window_event(mut a, 4),
+            _ => {
+                LocalChannel.clear(mut packet)
+                retire_panel(mut a)
+            },
+        }
+        bit(a.panel.source != 0).to_i32()
+    }
+}
+
+@export("bl_runtime_new")
+pub fn runtime_new(callbacks: Callbacks, file: Option<std.ffi.CStr>, capture: std.ffi.CStr) -> u64 {
+    let path = match file {
+        .Some(name) => name.to_str() ?? "",
+        .None => {
+            let base = provide { Environment } { Environment.config().to_str() ?? return 0 }
+            "$base/bloodlet/listener.ini"
+        },
+    }
+    let prefs = Preferences {}
+    provide { std.sys.Host } {
+        if !path.is_empty() { prefs = preferences(std.sys.Fs.read_text(path) ?? "") }
+    }
+    let player = Listener { stations: 0 }
+    listener_init(mut player, 0, prefs.volume, prefs.unmuted)
+    let desktop = Desktop { prefs, player, temporary: path.is_empty(), path }
+    let workers = Workers { callbacks: callbacks.clone() }
+    let handle = std.hot.box_new<Runtime>(Runtime { desktop, workers })
+    let a = std.hot.box_take<Runtime>(handle)
+    a.owner = handle
+    a.panel.capture = capture.to_str() ?? ""
+    publish_state(a.desktop, mut a.state)
+    std.hot.box_put<Runtime>(handle, move a)
+    handle
+}
+
+@export("bl_runtime_close")
+pub fn runtime_close(owner: u64) {
+    let .Some(a) = std.hot.try_box_into_inner<Runtime>(owner) else { return }
+    provide { Dispatch, Wire, Linux, Environment, Pipe, Mpeg } {
+        clear_watches(mut a.style)
+        if a.style.source != 0 { let _ = Dispatch.remove(a.style.source) }
+        if a.style.connection != 0 { Wire.unref(a.style.connection) }
+        if a.style.query != 0 {
+            Linux.terminate(a.style.query)
+            Wire.unref(a.style.query)
+        }
+        stop_stream(mut a)
+        clear_account(mut a)
+        cancel_job(a.directory)
+        cancel_job(a.secret)
+        for id in a.timers.keys_view() { let _ = Dispatch.remove(a.timers.get(id) ?? 0) }
+        finish_workers(a.workers)
+    }
+}
+
+@export("bl_runtime_bus")
+pub fn runtime_bus(owner: u64, bus: u64, available: u32) {
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else { return }
+    a.bus = bus
+    a.panel.available = available != 0
+    provide { Linux, std.mem.Arena } { sync_media(a) }
+    std.hot.box_put<Runtime>(owner, move a)
+}
+
+@export("bl_runtime_event")
+pub fn runtime_event(owner: u64, kind: u32, value: u32, code: i32, field: [u8], password: [u8], number: f64) {
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else { return }
+    provide { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg } {
+        match kind {
+            20 => {
+                let date = Linux.date(2025, 1, 1, 14, 0, 0.0)
+                if date != 0 {
+                    perform(mut a, 20, 0, 0, "", "", 0.0, Linux.unix(date).to_u64() * 48000)
+                    Linux.free(date)
+                }
+            },
+            21 => window_event(mut a, value),
+            23 => {
+                a.panel.state.startup = a.state.restoring
+                a.panel.waiting = a.state.restoring != 0
+                if a.panel.waiting { arm(mut a, RESTORE_TIMER, 1000) }
+            },
+            0 | 1 | 2 | 3 | 4 | 5 | 10 | 11 | 12 | 13 =>
+                perform(mut a, kind, value, code, field, std.text.from_utf8_slice(password) ?? "", number),
+            _ => (),
+        }
+    }
+    std.hot.box_put<Runtime>(owner, move a)
+}
+
+@export("bl_runtime_next")
+pub fn runtime_next(owner: u64) -> i32 {
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else { return 1 }
+    defer std.hot.box_put<Runtime>(owner, move a)
+    provide { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg } {
+        loop {
+            let next = renderer_next(a.panel.state, bit(a.panel.pid != 0), bit(a.panel.waiting), a.state.startup)
+            if next == 0 { return a.panel.state.result }
+            if next != 2 { return -1 }
+            a.panel.waiting = false
+            disarm(mut a, RESTORE_TIMER)
+            if start_panel(mut a) { return -1 }
+            window_event(mut a, 8)
+        }
+    }
+}

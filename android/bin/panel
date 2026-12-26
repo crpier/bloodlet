@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export ANDROID_HOME=${ANDROID_HOME:-"$HOME/.local/share/android"}
+export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-"$ANDROID_HOME/ndk/27.1.12297006"}
+blood=${BLOOD:-"$HOME/.blood/bin/blood"}
+out=$PWD/build/panel
+app=$out/app
+mkdir -p "$app"/{android,mac,lib} "$out/libs/arm64-v8a" "$out/scene/app"
+cp panel/{*.blood,package.lock,actions.c} ../native/player.blood ../server/interface/controls.blood "$app/"
+cp build/libs/arm64-v8a/libradio.so "$app/lib/"
+cp build/core/radio.h "$app/"
+# Exercise the exact scene on the build host without the Android C host.
+cp "$app"/{mobile,screens,mobile_tests,player,controls}.blood "$out/scene/app/"
+stage=$PWD/../native/stage.cmake
+cd "$app"
+"$blood" pkg fetch
+cmake "-Dout=$out/scene" -P "$stage"
+(cd "$out/scene" && "$blood" test app/mobile_tests.blood --release)
+pkg() {
+    awk -v name="\"$1\"" '$1 == "name:" {found = $2 == name} found && $1 == "hash:" {
+         gsub(/"|blake3:/,"",$2); print $2; exit
+    }' package.lock
+}
+cache=${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}/v1/pkgs
+ui=$cache/$(pkg ui)
+android=$cache/$(pkg ui.android)
+# Package cache files are read-only. Replace only the staged copies.
+for tree in android/host "$out/java"; do
+    if [[ -d $tree ]]; then chmod -R u+w "$tree"; rm -rf "$tree"; fi
+done
+cp -f "$ui"/{ui_host_abi.h,ui_host_abi_gen.h,ui_clips.h,ui_icons.h} .
+cp -f "$ui/mac/ui_types.h" mac/
+cp -rf "$android"/{AndroidApp.h,host} android/
+cp -r "$android/java" "$out/"
+# Blood checks SDK_INT before calling these helpers. Keep those
+# checks visible to Android lint inside the staged methods as well.
+view=$out/java/org/bloodlang/ui/BloodView.java
+# The host already guards Preview construction at 34 and the frame-rate
+# hint at 36. Expose both facts to lint using the app's newer compile SDK.
+sed -i -e '/private final class Preview implements/i\    @android.annotation.TargetApi(34)' \
+    -e 's/? 2 : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT/? Surface.FRAME_RATE_COMPATIBILITY_AT_LEAST : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT/' "$view"
+sed -i -E '/private void (observeAnimations\(\)|putEdges\(ByteBuffer data, WindowInsets current\)|put\(ByteBuffer data, Insets insets\)) \{/a\        if (Build.VERSION.SDK_INT < 30) return;' "$view"
+# The only text fields are the origin, username and password. Disable
+# suggestions and IME learning even during password reveal.
+editor=$out/java/org/bloodlang/ui/BloodEditor.java
+sed -i -e 's/TYPE_TEXT_FLAG_AUTO_CORRECT/TYPE_TEXT_FLAG_NO_SUGGESTIONS/' \
+    -e 's/setImeOptions(actions\[action\]/setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | actions[action]/' "$editor"
+"$blood" build directory --release --emit cdylib --target android-arm64 -o "$out/libs/arm64-v8a/libpanel.so"

@@ -1,0 +1,70 @@
+namespace bloodlet
+
+// Build the document from trusted fragments. Insert the rendered cards
+// last so station titles cannot be interpreted as template markers.
+priv fn page_head(title: str) -> str {
+    let head = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+"#
+    head.push("  <title>$title</title>\n")
+    head
+}
+
+priv fn login_page(message: str) -> str {
+    let html = page_head("Admin sign in · Bloodlet")
+    html.push(r#"  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/admin/player.css">
+</head>
+<body>
+  <header><a class="brand" href="/">bloodlet</a><a href="/">Stations</a></header>
+  <main>
+    <form class="credentials" action="/admin/session" method="post">
+      <h1>Admin sign in</h1>
+      <p>Your listener stays signed in separately.</p>
+      <label>Username<input name="username" autocomplete="username" required autofocus maxlength="128"></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="1024"></label>
+      <p role="alert"><!--message--></p>
+      <button type="submit">Sign in</button>
+    </form>
+  </main>
+</body>
+</html>"#.replace("<!--message-->", escaped(message)))
+    html
+}
+
+priv fn application_page(admin: bool, player: bool, sign_in: bool, cards: str) -> str {
+    let title = if admin { "On air · Bloodlet" } else if player { "Bloodlet · Radio" } else { "Stations · Bloodlet" }
+    let base = if admin { "/admin" } else { "" }
+    let html = page_head(title)
+    html.push(r##"  <meta name="theme-color" content="#111214">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 42'%3E%3Cpath fill='%23ff715d' d='M18 1C14 9 2 17 2 26a16 16 0 0 0 32 0C34 17 22 9 18 1Z'/%3E%3Cpath stroke='%23101012' stroke-width='3' stroke-linecap='round' d='M9 25v3m6-9v14m6-17v13m6-6v4'/%3E%3C/svg%3E">
+"##)
+    html.push("  <link rel=\"stylesheet\" href=\"$base/player.css\">\n")
+    html.push("  <script type=\"module\" src=\"$base/player.js\"></script>\n</head>\n<body>\n  <div id=\"app\">")
+    let link = if sign_in { r#"<a href="/login">Sign in</a>"# } else { "" }
+    html.push(site_header().replace("<!--account-->", link))
+    if admin { html.push(console_form()) }
+    html.push("</header>\n<main>\n")
+    if admin {
+        html.push(console_layout())
+    } else {
+        html.push(cards)
+        html.push(player_layout())
+    }
+    html.push("</main></div>\n")
+    if !admin { html.push("  <audio preload=\"none\"></audio>\n") }
+    html.push("</body>\n</html>")
+    html
+}
+
+test "listener and administration pages deliver only their own controls" {
+    let listener = application_page(false, false, true, "cards")
+    assert listener.contains("/login") && listener.contains("<audio") && !listener.contains("/admin")
+    let admin = application_page(true, false, false, "")
+    assert admin.contains("/admin/player.js") && admin.contains("/admin/logout") && !admin.contains("<audio")
+    let form = login_page("<b>")
+    assert !form.contains("<script") && form.contains("&lt;b&gt;")
+}

@@ -1,0 +1,82 @@
+namespace bloodlet
+
+// Each catalog has already passed check_catalog, including any retained
+// occurrences. A shared audio object may also be another station's backup.
+// Check it once and copy it to SQLite once, regardless of encounter order.
+@derive(std.Json)
+priv struct InventoryInput {
+    priv objects: Vec<ObjectCheck>
+    priv mirrors: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Inventory {
+    priv pending: Vec<ObjectCheck> = []
+    priv mirrors: Vec<str> = []
+    priv workers: u32 = 0
+}
+
+priv fn inventory(groups: Vec<InventoryInput>) -> Inventory fails { InvalidConfig } {
+    let result = Inventory {}
+    let sizes = std.BTreeMap.new<str, u64>()
+    let mirror = std.BTreeSet.new<str>()
+    for group in groups {
+        for item in group.objects {
+            if sizes.get_cloned(item.key) is .Some(size) {
+                if size != item.size { fail InvalidConfig { message: "Conflicting object sizes" } }
+                continue
+            }
+            sizes.insert(item.key.clone(), item.size)
+            result.pending.push(item.clone())
+        }
+        for key in group.mirrors {
+            if (!object_key(key, "mp3") && !object_key(key, "index")) || !sizes.contains(key) {
+                fail InvalidConfig { message: "Invalid fallback reference" }
+            }
+            if mirror.insert(key.clone()) { result.mirrors.push(key.clone()) }
+        }
+    }
+    result.workers = std.num.min(result.pending.len(), 6u64).to_u32()
+    result
+}
+
+@export("bl_inventory")
+pub fn inventory_json(bytes: [u8], mut out: [u8]) -> i32 {
+    let result = try {
+        let groups = std.json.decode_bytes<Vec<InventoryInput>>(bytes)?
+        inventory(groups)?
+    } catch {
+        std.json.Bad { .. } => return 0,
+        InvalidConfig { message } => return write_projection(std.json.encode(message), mut out),
+    }
+    write_projection(std.json.encode(result), mut out)
+}
+
+// The SQLite row preceding an arbitrary byte offset can be partial.
+// Never issue a second query at the same offset after a short read.
+@export("bl_mirror_span")
+pub fn mirror_span(offset: u64, remaining: u32, row: u64, size: u32) -> u64 {
+    if remaining == 0 || offset < row || size == 0 || size > 65536 { return 0 }
+    let start = offset - row
+    if start >= size.to_u64() { return 0 }
+    let take = std.num.min(remaining.to_u64(), size.to_u64() - start)
+    start * 4294967296 + take
+}
+
+test "a repeated mirror needs one copy and conflicting sizes fail before any R2 reads" {
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let key = "mp3/$hash"
+    let first = InventoryInput { objects: [ObjectCheck { key: key.clone(), size: 345 }], mirrors: [] }
+    let second = first.clone()
+    second.mirrors.push(key)
+    let plan = inventory([first.clone(), second.clone(), second.clone()])?
+    assert plan.mirrors.len() == 1 && plan.pending.len() == 1 && plan.workers == 1
+    second.objects[0].size += 1
+    assert try {
+        inventory([first, second])?
+        false
+    } catch { InvalidConfig { .. } => true }
+    assert mirror_span(99, 32, 90, 20) == 9 * 4294967296 + 11
+    assert mirror_span(100, 8, 100, 1000) == 8
+    assert mirror_span(100, 8, 101, 1000) == 0 && mirror_span(100, 8, 0, 100) == 0
+}

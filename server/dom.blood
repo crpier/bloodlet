@@ -1,0 +1,362 @@
+namespace bloodlet
+
+// A patch only names elements in the shipped document. All user-supplied
+// strings are data: no markup, selector construction or executable handlers.
+@derive(std.Json)
+priv struct Dom {
+    priv text: Map<str, str> = Map.new()
+    priv hidden: Map<str, bool> = Map.new()
+    priv disabled: Map<str, bool> = Map.new()
+    priv values: Map<str, str> = Map.new()
+    priv attrs: Vec<DomAttribute> = []
+    priv classes: Vec<DomClass> = []
+    priv lists: Vec<DomList> = []
+    priv title: str = ""
+    priv dialog: str = ""
+}
+
+@derive(std.Json)
+priv struct DomAttribute { priv id: str, priv name: str, priv value: str }
+
+@derive(std.Json)
+priv struct DomClass { priv id: str, priv name: str, priv active: bool }
+
+@derive(std.Json)
+priv struct DomList { priv id: str, priv rows: Vec<DomRow> = [] }
+
+@derive(std.Json)
+priv struct DomRow {
+    priv title: str
+    priv detail: str
+    @std.Json(omit_empty)
+    priv tooltip: str = ""
+    priv changed: u64 = 0
+    @std.Json(omit_empty)
+    priv buttons: Vec<DomButton> = []
+    @std.Json(omit_empty)
+    priv key: str = ""
+    priv time: u64 = 0
+    @std.Json(omit_empty)
+    priv sleeve: Option<Sleeve> = .None
+}
+
+@derive(std.Json)
+priv struct DomButton { priv handle: u32, priv text: str }
+
+@derive(std.Json)
+priv struct Sleeve {
+    priv artwork: str
+    priv print: i32
+    priv tone: u32
+    priv wash: str
+    priv style: str
+    priv label: str
+    priv artist: str
+}
+
+priv fn sleeve(track: WebTrack) -> Sleeve {
+    let hues = [12u32, 195, 338, 258, 160, 29, 216, 315]
+    let tone = track.tone % 8
+    Sleeve {
+        artwork: track.artwork.clone(), print: track.print, tone, wash: "hsl(${hues[tone.to_u64()]} 55% 48%)",
+        style: if track.dense { "print dense" } else { "print" }, label: track.label.clone(), artist: track.artist.clone(),
+    }
+}
+
+priv fn dom_attr(mut d: Dom, id: str, name: str, value: str) {
+    d.attrs.push(DomAttribute { id: id.clone(), name: name.clone(), value: value.clone() })
+}
+
+priv fn dom_class(mut d: Dom, id: str, name: str, active: bool) {
+    d.classes.push(DomClass { id: id.clone(), name: name.clone(), active })
+}
+
+priv fn dom_plays(id: str, plays: Vec<WebPlay>) -> DomList {
+    let list = DomList { id: id.clone() }
+    for row in plays {
+        let track = row.track
+        list.rows.push(DomRow {
+            key: "${row.start}:${track.key}", time: row.start / 48, title: track.title.clone(),
+            detail: track.subtitle.clone(), tooltip: track.tooltip.clone(), sleeve: .Some(sleeve(track)),
+        })
+    }
+    list
+}
+
+@derive(std.Json)
+priv struct DeckUpdate {
+    priv dom: Dom = Dom {}
+    priv remove: Vec<u32> = []
+    priv open: Vec<FeedJob> = []
+    priv clear: bool = false
+    priv fit: bool = false
+    priv media: Option<MediaLabel> = .None
+    priv volume: Option<WebVolume> = .None
+    priv cover: Option<Sleeve> = .None
+    priv viewer: Option<Sleeve> = .None
+    priv timeline: bool = false
+    priv stream: str = ""
+    priv audio: Option<AudioCommand> = .None
+    priv drop: Option<bool> = .None
+    priv animate: bool = false
+    priv mark: str = ""
+    priv unmark: str = ""
+    priv replacePath: str = ""
+}
+
+@derive(std.Json)
+priv struct AudioCommand {
+    priv kind: str
+    priv serial: u32
+    priv retire: bool = false
+    priv station: str = ""
+    priv stream: str = ""
+    priv wait: i32 = 0
+}
+
+priv fn audio_command(b: Browser, s: Listener, kind: str, retire: bool) -> AudioCommand {
+    let command = AudioCommand { kind: kind.clone(), serial: s.serial, retire }
+    if s.playing != 0 {
+        let row = b.stations[s.playing.to_u64() - 1]
+        command.station = row.id.clone()
+        command.stream = row.stream.clone()
+    }
+    command
+}
+
+priv fn deck_transport(mut out: DeckUpdate, b: Browser, s: Listener, before: Listener, t: WebTransport) {
+    dom_class(mut out.dom, ".deck", "compact", t.compact)
+    if before.tuned != s.tuned {
+        out.drop = .Some(t.tuned)
+        out.animate = t.command != 0
+    }
+    dom_class(mut out.dom, "play", "active", t.tuned)
+    dom_attr(mut out.dom, "play", "aria-label", if t.tuned { b.labels.pause.clone() } else { b.labels.play.clone() })
+    if t.preview {
+        dom_attr(mut out.dom, "listening", "href", t.page)
+        out.dom.text.insert("#listening span", t.listening.clone())
+    }
+    if before.playing != s.playing {
+        if before.playing != 0 { out.unmark = b.stations[before.playing.to_u64() - 1].page.clone() }
+        out.mark = t.page.clone()
+    }
+    let mode = match t.command {
+        1 => "pause",
+        2 => "park",
+        3 => "native",
+        4 => "brp",
+        _ => return,
+    }
+    out.audio = .Some(audio_command(b, s, mode, t.retire))
+}
+
+priv fn deck_station(mut out: DeckUpdate, station: WebStation) {
+    out.stream = station.stream.clone()
+    out.dom.values.insert("station", station.id.clone())
+    out.dom.text.insert("#return-player span", station.name.clone())
+    dom_attr(mut out.dom, "return-player", "href", station.page)
+    dom_attr(mut out.dom, "return-player", "aria-label", station.back)
+    dom_attr(mut out.dom, "playlist", "href", station.playlist)
+}
+
+priv fn deck_pending(mut out: DeckUpdate, s: Listener, station: WebStation, grid: Grid, now: f64) {
+    out.clear = true
+    out.dom.disabled.insert("enlarge", true)
+    out.dom.lists.push(DomList { id: "tracks" })
+    out.dom.lists.push(DomList { id: "upcoming" })
+    out.dom.text.insert("title", "Loading station…")
+    let .Some(index) = grid.positions.get_cloned(station.id) else { return }
+    let card = grid.cards[index]
+    if !card.online || card.deadline <= now { return }
+    let .Some(track) = card.preview else { return }
+    out.dom.text.insert("title", track.title.clone())
+    out.dom.text.insert("artist", track.artist.clone())
+    out.dom.text.insert("album", track.album.clone())
+    out.cover = .Some(sleeve(track))
+    if s.deck != 0 { out.dom.title = "${track.title} · ${station.name} · Bloodlet" }
+}
+
+priv fn deck_update(b: Browser, s: Listener, before: Listener, move view: WebDisplay, grid: Grid, now: f64) -> DeckUpdate {
+    let out = DeckUpdate {
+        dom: Dom { title: view.title, text: view.text, hidden: view.hidden },
+        remove: view.remove, open: view.open, media: view.media,
+    }
+    if view.station is .Some(station) {
+        deck_station(mut out, station)
+        if view.clear { deck_pending(mut out, s, station, grid, now) }
+    }
+    if view.transport is .Some(t) { deck_transport(mut out, b, s, before, t) }
+    if view.volume is .Some(level) {
+        out.dom.values.insert("volume", "${level.value}")
+        dom_class(mut out.dom, "mute", "muted", level.value == 0)
+        dom_attr(mut out.dom, "mute", "aria-label", if level.value == 0 { b.labels.unmute.clone() } else { b.labels.mute.clone() })
+        out.volume = .Some(level)
+    }
+    if view.timeline {
+        let .Some(feed) = b.feeds.get_view(s.shown) else { return out }
+        let .Some(row) = feed.data else { return out }
+        out.dom.disabled.insert("enlarge", false)
+        out.dom.lists.push(dom_plays("upcoming", row.upcoming))
+        out.dom.lists.push(dom_plays("tracks", row.recent))
+        if view.replace {
+            out.fit = true
+            out.cover = .Some(sleeve(row.track))
+        }
+        out.timeline = true
+    }
+    out
+}
+
+priv fn deck_viewer(b: Browser, s: Listener) -> DeckUpdate {
+    let out = DeckUpdate {}
+    let .Some(feed) = b.feeds.get_view(s.shown) else { return out }
+    let .Some(row) = feed.data else { return out }
+    out.viewer = .Some(sleeve(row.track))
+    out.dom.text.insert("art-label", row.track.label.clone())
+    out.dom.text.insert("art-artist", row.track.artist.clone())
+    out.dom.dialog = "show"
+    out
+}
+
+// 30 playing, 31 rejected play promise, 32 EOF, 33 media error,
+// 34 retry timer, 35 unavailable BRP device, 36 completed BRP attempt.
+// On 36 the receiver has already resolved simultaneous failure causes.
+priv fn deck_audio(mut b: Browser, mut s: Listener, grid: Grid, event: u32, serial: u32, flags: u32) -> DeckUpdate {
+    let before = s
+    let out = DeckUpdate {}
+    if event == 34 {
+        if s.transport == 1 && pending_open(s, serial) != 0 {
+            out.audio = .Some(audio_command(b, s, "native", false))
+        }
+        return out
+    }
+    let result = match event {
+        35 => interrupt_audio(mut s, serial, 2, 0, 0.0),
+        36 => if flags & 2 != 0 && s.transport == 1 { -2i32 } else { -1i32 },
+        _ => native_result(mut s, serial, event - 30, flags & 1),
+    }
+    if result == -4 { return out }
+    if result == -2 && event >= 35 {
+        out.audio = .Some(audio_command(b, s, "native", true))
+        return out
+    }
+    if result >= 0 {
+        let retry = audio_command(b, s, "retry", false)
+        retry.wait = result
+        out.audio = .Some(retry)
+        b.status = "Rejoining live…"
+    } else if result == -3 {
+        b.status = ""
+    } else {
+        let view = navigate_web(mut b, mut s, 1, 0, flags & 4)
+        out = deck_update(b, s, before, move view, grid, 0.0)
+        b.status = match event {
+            31 => "Couldn’t start playback. Tune in to try again.",
+            32 => "Stream ended. Tune in to rejoin.",
+            35 | 36 => "Disconnected. Tune in to rejoin.",
+            _ => "Stream interrupted. Try again.",
+        }
+    }
+    let warning = WebDisplay {}
+    browser_status(b, s, mut warning)
+    out.dom.text.insert("status", warning.text.get("status") ?? "")
+    out
+}
+
+priv fn deck_event(mut b: Browser, mut s: Listener, grid: Grid, event: u32, id: u32, flags: u32,
+                   now: f64, bytes: [u8]) -> Option<DeckUpdate> {
+    if event == 24 { return .Some(deck_viewer(b, s)) }
+    if event >= 30 && event <= 36 { return .Some(deck_audio(mut b, mut s, grid, event, id, flags)) }
+    let before = s
+    let action = event
+    let handle = id
+    if event == 25 {
+        let page = std.text.from_utf8_slice(bytes) ?? return .None
+        handle = if page == "/" || page == "/login" { 0 } else { b.pages.get_cloned(page) ?? return .None }
+        action = if handle != 0 && id != 0 { 5 } else { 4 }
+    }
+    if event == 26 {
+        b.labels = std.json.decode_bytes<ControlLabels>(bytes) ?? return .None
+        action = 13
+    }
+    // A selector change replaces the current history entry. Like a card
+    // click, it previews another station when a stream is already playing.
+    if event == 27 {
+        if id == 0 || id.to_u64() > b.stations.len() { return .None }
+        action = 5
+    }
+    let view = web_event(mut b, mut s, action, handle, flags, now * 48.0, bytes)
+    let out = deck_update(b, s, before, move view, grid, now)
+    if event == 26 {
+        let single = b.stations.len() == 1
+        out.dom.disabled.insert("station", single)
+        dom_attr(mut out.dom, "station-name", "aria-hidden", if single { "false" } else { "true" })
+    }
+    if event == 27 { out.replacePath = b.stations[id.to_u64() - 1].page.clone() }
+    if event == 25 || event == 27 {
+        out.dom.dialog = "close"
+        out.fit = true
+    }
+    .Some(out)
+}
+
+// Sample the currently displayed feed directly. A clock refresh cannot
+// leave old levels paired with a new start tick. The host reuses both
+// output buffers, with the label length in byte zero of the first.
+@export("bl_deck_wave")
+pub fn deck_wave(handle: u64, s: Listener, local: f64, receiver: f64, width: u32, height: u32,
+                 mut label: [u8], mut bars: [f64]) -> i32 {
+    if s.deck != 1 || label.len() < 24 { return -1 }
+    let .Some(b) = std.hot.try_box_take<Browser>(handle) else { return -1 }
+    defer std.hot.box_put<Browser>(handle, move b)
+    let .Some(feed) = b.feeds.get_view(s.shown) else { return -1 }
+    let .Some(row) = feed.data else { return -1 }
+    let tick = web_tick(s, local, feed.offset, receiver)
+    if tick < 0 { return -1 }
+    let time = time_label(tick.to_u64(), row.start, row.end)
+    if time.len() >= label.len() { return -1 }
+    label[0] = time.len().to_u8()
+    for i in 0..time.len() { label[i + 1] = time.byte(i) }
+    let position = progress(tick.to_u64(), row.start, row.end)
+    waveform(row.levels, width, height, position.to_u32(), mut bars).to_i32()
+}
+
+@export("bl_deck")
+pub fn deck_step(handle: u64, mut s: Listener, directory: u64, event: u32, id: u32, flags: u32,
+                 now: f64, bytes: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<Browser>(handle) else { return 0 }
+    defer std.hot.box_put<Browser>(handle, move b)
+    let .Some(grid) = std.hot.try_box_take<Grid>(directory) else { return 0 }
+    defer std.hot.box_put<Grid>(directory, move grid)
+    let .Some(update) = deck_event(mut b, mut s, grid, event, id, flags, now, bytes) else { return 0 }
+    b.output = std.json.encode(update)
+    b.output.len().to_u32()
+}
+
+test "deck borrows the current card until its deadline and rejects callbacks from retired audio" {
+    let data = [0u8; 2048]
+    let n = web_directory(r#"[{"id":"one","name":"One"},{"id":"two","name":"Two"}]"#, mut data)
+    let b = browser(std.json.decode_bytes<Vec<WebStation>>(data[0..n.to_u64()])?)
+    let s = Listener { stations: 2 }
+    let .Some(grid) = initial_grid(r#"[{"id":"one","name":"One","title":"A","refresh":80}]"#, 1.0) else {
+        assert false
+        return
+    }
+    let open = deck_event(mut b, mut s, grid, 25, 1, 0, 50.0, "/play/one").unwrap_or(DeckUpdate {})
+    assert open.cover.is_some() && open.dom.text.get("title")? == "A" && open.mark == "/play/one"
+    let serial = s.serial
+    let preview = deck_event(mut b, mut s, grid, 27, 2, 0, 51.0, "").unwrap_or(DeckUpdate {})
+    assert preview.replacePath == "/play/two" && s.shown == 2 && s.playing == 1 && s.serial == serial
+    assert deck_event(mut b, mut s, grid, 27, 0, 0, 52.0, "").is_none()
+    assert deck_event(mut b, mut s, grid, 27, 3, 0, 53.0, "").is_none()
+    let _back = deck_event(mut b, mut s, grid, 27, 1, 0, 54.0, "")
+    let retry = deck_audio(mut b, mut s, grid, 33, serial, 1)
+    assert retry.audio.is_some() && s.serial != serial
+    let again = s.serial
+    let _stop = deck_event(mut b, mut s, grid, 1, 0, 0, 60.0, "")
+    assert deck_audio(mut b, mut s, grid, 34, again, 0).audio.is_none()
+    let _move = deck_event(mut b, mut s, grid, 25, 0, 0, 100.0, "/play/two")
+    let old = deck_event(mut b, mut s, grid, 25, 0, 0, 110.0, "/play/one").unwrap_or(DeckUpdate {})
+    assert old.cover.is_none() && old.dom.text.get("title")? == "Loading station…"
+    assert deck_event(mut b, mut s, grid, 25, 1, 0, 120.0, "/play/other").is_none()
+}

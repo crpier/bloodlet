@@ -12,6 +12,10 @@ pub fn ticks(samples: u64, hz: u64) -> u64 {
 
 @export("bl_cycle")
 pub fn cycle(now: u64, epoch: u64, period: u64) -> u64 {
+    cycle_start(now, epoch, period)
+}
+
+priv fn cycle_start(now: u64, epoch: u64, period: u64) -> u64 {
     if now < epoch || period == 0 { return epoch }
     now - (now - epoch) % period
 }
@@ -19,6 +23,10 @@ pub fn cycle(now: u64, epoch: u64, period: u64) -> u64 {
 // `ends` is the strictly increasing vector of exclusive track ends.
 @export("bl_track")
 pub fn track_at(elapsed: u64, ends: [u64]) -> u64 {
+    track_position(elapsed, ends)
+}
+
+priv fn track_position(elapsed: u64, ends: [u64]) -> u64 {
     let lo = 0u64
     let hi = ends.len()
     while lo < hi {
@@ -29,13 +37,19 @@ pub fn track_at(elapsed: u64, ends: [u64]) -> u64 {
 }
 
 @export("bl_mp3_frame")
-pub fn mp3_frame(elapsed: u64, hz: u64) -> u64 {
+pub fn wasm_mp3_frame(elapsed: u64, hz: u64) -> u64 { mp3_frame(elapsed, hz) }
+
+priv fn mp3_frame(elapsed: u64, hz: u64) -> u64 {
     let frame = elapsed * hz / (48000 * 1152)
     if ticks((frame + 1) * 1152, hz) <= elapsed { frame + 1 } else { frame }
 }
 
 @export("bl_opus_first")
 pub fn opus_first(elapsed: u64, skip: u64, warm: u64) -> u64 {
+    packet_index(elapsed, skip, warm)
+}
+
+priv fn packet_index(elapsed: u64, skip: u64, warm: u64) -> u64 {
     let packet = (elapsed + skip) / 960
     if warm == 0 { return packet }
     if packet < 8 { 0 } else { packet - 8 }
@@ -43,9 +57,13 @@ pub fn opus_first(elapsed: u64, skip: u64, warm: u64) -> u64 {
 
 // Fisher-Yates over tracks or whole album groups. Reconstruct any cycle
 // directly, without replaying prior cycles or depending on isolate state.
-@overflow(wrap)
 @export("bl_shuffle")
 pub fn shuffle(mut order: [u64], seed: u64, cycle_number: u64) {
+    shuffle_order(mut order, seed, cycle_number)
+}
+
+@overflow(wrap)
+priv fn shuffle_order(mut order: [u64], seed: u64, cycle_number: u64) {
     let state = seed + cycle_number * 0x9e3779b97f4a7c15u64
     let size = order.len()
     while size > 1 {
@@ -64,6 +82,10 @@ pub fn shuffle(mut order: [u64], seed: u64, cycle_number: u64) {
 // Access codes: 0 restricted, 1 signed in, 2 public. Unknown codes deny.
 @export("bl_listen")
 pub fn listen(access: u64, signed_in: u64, grant: u64) -> u64 {
+    can_listen(access, signed_in, grant)
+}
+
+priv fn can_listen(access: u64, signed_in: u64, grant: u64) -> u64 {
     if access == 2 { return 1 }
     if signed_in == 1 && (access == 1 || (access == 0 && grant == 1)) { return 1 }
     0
@@ -74,10 +96,10 @@ test "deterministic permutation and station access" {
     let b = [0u64, 1u64, 2u64, 3u64, 4u64]
     shuffle(mut a, 17, 10000000)
     shuffle(mut b, 17, 10000000)
-    for i in 0u64..5 {
+    for i in 0..5 {
         assert a[i] == b[i]
         assert a[i] < 5
-        for j in 0u64..i { assert a[i] != a[j] }
+        for j in 0..i { assert a[i] != a[j] }
     }
     assert listen(0, 1, 0) == 0
     assert listen(0, 1, 1) == 1

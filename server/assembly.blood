@@ -1,0 +1,132 @@
+namespace bloodlet
+
+// Native publisher only. Each account gets a fresh 16-byte salt from the
+// OS and a password from its configured environment variable. The original
+// Worker hashes with the 32 ASCII hex characters, not the decoded salt.
+@derive(std.Json)
+priv struct AccountInput {
+    priv user: User
+    priv salt: str
+    priv password: str
+}
+
+@derive(std.Json)
+priv struct PublishedUser {
+    priv name: str
+    priv groups: Vec<str>
+    priv limit: u64
+    priv salt: str
+    priv hash: str
+}
+
+priv fn publish_accounts(bytes: [u8]) -> Vec<PublishedUser> fails { InvalidConfig } {
+    let rows = try { std.json.decode_bytes<Vec<AccountInput>>(bytes)? } catch {
+        std.json.Bad { .. } => fail InvalidConfig { message: "Invalid publisher account input" },
+    }
+    derive_accounts(rows)?
+}
+
+priv fn derive_accounts(rows: Vec<AccountInput>) -> Vec<PublishedUser> fails { InvalidConfig } {
+    let users: Vec<PublishedUser> = []
+    for row in rows {
+        let u = row.user
+        if row.password.is_empty() || row.password.len() > 1024 {
+            fail InvalidConfig { message: "Set ${u.secret} for ${u.name}" }
+        }
+        if row.salt.len() != 32 || !std.enc.is_lower_hex(row.salt) {
+            fail InvalidConfig { message: "Invalid publisher salt" }
+        }
+        let tag = try { std.crypto.argon2id(row.password, row.salt, 19456, 2, 1, 32)? } catch {
+            _ => fail InvalidConfig { message: "Could not derive account verifier" },
+        }
+        users.push(PublishedUser {
+            name: u.name.clone(), groups: u.groups.clone(), limit: u.limit,
+            salt: row.salt.clone(), hash: std.text.to_hex(tag),
+        })
+    }
+    users
+}
+
+// A recording can appear on several stations. Copy sparse and unknown tag
+// values byte-for-byte, applying artwork and protocol choices only to the
+// individual occurrence. Prepared rotations already have those choices.
+priv fn assemble_track(mut text: std.bytes.Bytes, track: std.json.Cursor, brp: bool,
+                  default_art: Option<ImageObject>) fails { std.json.Bad } {
+    let fields = track
+    let has_art = false
+    let comma = false
+    text.push_byte(123)
+    while true {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        if key == "opus" && !brp { continue }
+        if key == "art" {
+            if field.value.raw()? == b"null" { continue }
+            has_art = true
+        }
+        if comma { text.push_byte(44) }
+        text.push_str(std.json.encode(key))
+        text.push_byte(58)
+        text.push_bytes(field.value.raw()?)
+        comma = true
+    }
+    if !has_art && default_art is .Some(image) {
+        if comma { text.push_byte(44) }
+        text.push_str("\"art\":")
+        text.push_str(std.json.encode(image))
+    }
+    text.push_byte(125)
+}
+
+priv fn catalog_text(input: [u8]) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(input)
+    let spec = root.field("spec")?.decode<ImportStation>()?
+    let art = root.opt_field("defaultArt")?
+    let image: Option<ImageObject> = if art is .Some(item) { .Some(item.decode<ImageObject>()?) } else { .None }
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"id\":${std.json.encode(spec.id)},\"epoch\":${spec.epoch},\"rotation\":${std.json.encode(spec.rotation)},\"seed\":${spec.seed},\"tracks\":[")
+    let tracks = root.field("tracks")?
+    let prepared = root.bool_or("prepared", false)?
+    let comma = false
+    while true {
+        let .Some(track) = tracks.next_elem()? else { break }
+        if comma { text.push_byte(44) }
+        if prepared { text.push_bytes(track.raw()?) }
+        else { assemble_track(mut text, track, spec.brp, image)? }
+        comma = true
+    }
+    text.push_byte(93)
+    if spec.fallback.is_some() {
+        text.push_str(",\"fallback\":")
+        assemble_track(mut text, root.field("fallback")?, spec.brp, image)?
+    }
+    text.push_str(",\"brp\":${spec.brp}}")
+    std.text.from_utf8_slice(text) ?? ""
+}
+
+priv fn assemble_catalog(input: [u8]) -> str fails { InvalidConfig } {
+    let result = try {
+        let text = catalog_text(input)?
+        let catalog = std.json.decode<Catalog>(text)?
+        let _checks = check_catalog(CatalogInput { id: catalog.id.clone(), catalog })?
+        text
+    } catch {
+        std.json.Bad { .. } => fail InvalidConfig { message: "Invalid catalog assembly input" },
+        _ => ?,
+    }
+    result
+}
+
+test "publisher hashes UTF-8 bytes with the Worker Argon2id settings and omits the input secret" {
+    let users = publish_accounts(r#"[{"user":{"name":"tester","secret":"TEST_PASS"},"password":"tést 🙌","salt":"0123456789abcdef0123456789abcdef"}]"#)?
+    assert users[0].hash == "7962510437c485954aea16c6221de5b98e7fe33d0c79a43e4ab1764830cbcad0"
+    assert !std.json.encode(users).contains("TEST_PASS") && !std.json.encode(users).contains("tést")
+}
+
+test "station copies preserve sparse tags, drop unused Opus and apply only missing covers" {
+    let row = std.json.Cursor.new(r#"{"artist":"A","year":null,"genre":["A","B"],"opus":"o","art":null}"#)
+    let text = std.bytes.Bytes.new()
+    let image = ImageObject { key: "a", type: "image/png" }
+    assemble_track(mut text, row, false, .Some(image))?
+    assert std.text.from_utf8_slice(text)? == r#"{"artist":"A","year":null,"genre":["A","B"],"art":{"key":"a","type":"image/png"}}"#
+}

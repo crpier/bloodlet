@@ -1,0 +1,225 @@
+namespace bloodlet
+
+// The coordinator retains sockets, opaque ticket values, abort handles and
+// credentials. Session decisions use only stable account and station IDs.
+// Empty user IDs represent guests. Event feeds are never listener slots.
+priv struct Slot {
+    priv station: str
+    priv user: str = ""
+    priv format: str
+    priv through: u64
+}
+
+@derive(std.Json)
+priv struct Admission {
+    priv id: str = ""
+    priv owner: u32 = 0
+    priv station: str
+    priv user: str = ""
+    priv action: str
+    priv upgrade: bool = false
+    priv join: bool = false
+    priv icy: bool = false
+    priv aborted: bool = false
+    priv pool: Option<TicketPool> = .None
+}
+
+// Derived solely from the installed site and channel. These values never
+// enter the request decoder, even for an authenticated operator.
+@derive(Copy)
+priv struct StreamLimits {
+    priv brp: bool
+    priv server: u64
+    priv station: u64
+    priv user: u64
+}
+
+@derive(std.Json)
+priv struct StreamPlan {
+    priv handle: u32 = 0
+    priv save: bool = false
+    priv status: u32
+    priv error: str = ""
+    priv format: str = ""
+    priv icy: bool = false
+    priv ticket: Option<TicketPlan> = .None
+}
+
+@derive(Copy)
+priv struct Capacity {
+    priv total: u64
+    priv station: u64
+    priv user: u64
+}
+
+priv fn usage(l: Ledger, station: str, user: str) -> Capacity {
+    let active = Capacity { total: 0, station: 0, user: 0 }
+    for lease in l.active.values_view() {
+        let session = lease.slot
+        if session.format != "brp" && session.format != "mp3" { continue }
+        active.total += 1
+        if session.station == station { active.station += 1 }
+        if !user.is_empty() && session.user == user { active.user += 1 }
+    }
+    active
+}
+
+// Read the live ledger after authorization. Only an MP3
+// response or a BRP control socket can claim a new listener slot.
+priv fn stream_plan(l: Ledger, a: Admission, limits: StreamLimits) -> StreamPlan {
+    if a.action != "events" && a.action != "mp3" && !limits.brp { return StreamPlan { status: 404 } }
+    match a.action {
+        "join" => {
+            if !a.join { return StreamPlan { status: 403 } }
+            let .Some(pool) = a.pool else { return StreamPlan { status: 403 } }
+            let ticket = issue_ticket(pool)
+            let status = if ticket.expires == 0 { 429u32 } else { 200u32 }
+            return StreamPlan { status, format: "ticket", ticket: .Some(ticket) }
+        },
+        "music" => {
+            let .Some(owner) = l.active.get_view(a.owner) else { return StreamPlan { status: 403 } }
+            let status = owner_status(owner.slot, a.station, a.user, owner.busy.unwrap_or(false))
+            return StreamPlan { status, format: "music" }
+        },
+        "control" => if !a.upgrade { return StreamPlan { status: 426 } },
+        "events" | "mp3" => {},
+        _ => return StreamPlan { status: 404 },
+    }
+    if a.aborted { return StreamPlan { status: 499 } }
+    if a.action == "events" { return StreamPlan { status: 200, format: "events" } }
+    let n = usage(l, a.station, a.user)
+    if admit(n.total, limits.server, n.station, limits.station, n.user, limits.user) == 0 {
+        return StreamPlan { status: 429 }
+    }
+    if a.action == "mp3" { return StreamPlan { status: 200, format: "mp3", icy: a.icy } }
+    StreamPlan { status: 200, format: "brp" }
+}
+
+@derive(std.Json)
+priv struct Upgrade {
+    priv path: str
+    priv station: str
+    priv sameOrigin: bool
+    priv user: str = ""
+    priv enabled: bool
+    priv expires: u64
+    priv now: u64
+}
+
+priv fn upgrade_allowed(u: Upgrade) -> bool {
+    u.sameOrigin && u.now < u.expires && (u.user.is_empty() || u.enabled) &&
+        slug(u.station, 63) && u.path == "/brp/1/${u.station}/control"
+}
+
+@export("bl_upgrade")
+pub fn upgrade_json(bytes: [u8], mut out: [u8]) -> i32 {
+    let u = try { std.json.decode_bytes<Upgrade>(bytes)? } catch { std.json.Bad { .. } => return 0 }
+    write_projection(std.json.encode(upgrade_allowed(u)), mut out)
+}
+
+// Pending upgrades have a separate, bounded pool. Only the successful
+// upgrade counts towards a listener limit or increments a tune-in.
+priv fn ticket_deadline(now: u64, pending: u32) -> u64 {
+    if pending >= 256 || now > 9007199254740991 - 15000 { return 0 }
+    now + 15000
+}
+
+// Opaque upgrade tokens never enter Wasm. Return indices into the same
+// insertion-ordered snapshot; the host removes them before minting a token.
+@derive(std.Json)
+priv struct TicketPool { priv now: u64, priv deadlines: Vec<u64> }
+
+@derive(std.Json)
+priv struct TicketPlan { priv remove: Vec<u64> = [], priv expires: u64 = 0 }
+
+priv fn issue_ticket(pool: TicketPool) -> TicketPlan {
+    let plan = TicketPlan {}
+    for i in 0..pool.deadlines.len() {
+        if pool.deadlines[i] <= pool.now { plan.remove.push(i) }
+    }
+    plan.expires = ticket_deadline(pool.now, (pool.deadlines.len() - plan.remove.len()).to_u32())
+    plan
+}
+
+test "expired upgrades free capacity before a replacement is admitted" {
+    let pool = TicketPool { now: 100, deadlines: [] }
+    for i in 0..256 { pool.deadlines.push(101 + i) }
+    assert issue_ticket(pool).expires == 0
+    pool.now = 102
+    let plan = issue_ticket(pool)
+    assert plan.expires == 15102 && plan.remove == [0u64, 1]
+}
+
+priv fn owner_status(slot: Slot, station: str, user: str, busy: bool) -> u32 {
+    if slot.format != "brp" || station != slot.station || user != slot.user { return 403 }
+    if busy { 409 } else { 200 }
+}
+
+test "opening streams requires a fresh census; events, tickets and reads cannot consume another slot" {
+    let l = Ledger {}
+    let limits = StreamLimits { brp: false, server: 1, station: 1, user: 1 }
+    let a = Admission { action: "mp3", station: "a", user: "one", icy: true }
+    assert stream_plan(l, a, limits).icy
+    a.action = "control"
+    assert stream_plan(l, a, limits).status == 404
+    limits.brp = true
+    assert stream_plan(l, a, limits).status == 426
+    a.upgrade = true
+    assert stream_plan(l, a, limits).format == "brp" && !stream_plan(l, a, limits).icy
+    let slot = Slot { station: "a", user: "one", format: "brp", through: 0 }
+    l.active.insert(1, Lease { id: "s", slot, started: 1 })
+    assert stream_plan(l, a, limits).status == 429
+    a.action = "events"
+    assert stream_plan(l, a, limits).format == "events"
+    a.aborted = true
+    assert stream_plan(l, a, limits).status == 499
+    a.aborted = false
+    a.action = "join"
+    a.pool = .Some(TicketPool { now: 1, deadlines: [] })
+    assert stream_plan(l, a, limits).status == 403
+    a.join = true
+    assert stream_plan(l, a, limits).ticket.is_some()
+    a.action = "music"
+    assert stream_plan(l, a, limits).status == 403
+    a.owner = 1
+    assert ledger_admit(mut l, a, limits, 2).status == 200
+    assert stream_plan(l, a, limits).status == 409
+}
+
+test "admission counts both transports, skips metadata and keeps user and station scopes independent" {
+    let slots: Vec<Slot> = [
+        Slot { station: "a", format: "brp", through: 200, user: "one" },
+        Slot { station: "b", format: "mp3", through: 300, user: "one" },
+        Slot { station: "a", format: "mp3", through: 100 },
+        Slot { station: "b", format: "events", through: 400, user: "one" },
+    ]
+    let l = Ledger {}
+    for i in 0..slots.len() {
+        l.active.insert(i.to_u32(), Lease { id: "$i", started: 1, slot: slots[i].clone() })
+    }
+    let n = usage(l, "a", "one")
+    assert n.total == 3 && n.station == 2 && n.user == 2
+    assert usage(l, "b", "").user == 0
+    assert committed_through(l, "a") == 200 && committed_through(l, "b") == 300
+}
+
+test "upgrades expire exactly at their deadline and reads stay bound to the admitted listener" {
+    let u = Upgrade {
+        path: "/brp/1/a/control", station: "a", user: "one", enabled: true,
+        now: 19999, expires: ticket_deadline(5000, 255), sameOrigin: true,
+    }
+    assert upgrade_allowed(u) && ticket_deadline(5000, 256) == 0
+    u.now = 20000
+    assert !upgrade_allowed(u)
+    u.now = 19999
+    u.enabled = false
+    assert !upgrade_allowed(u)
+    u.user = ""
+    assert upgrade_allowed(u)
+    u.station = "b"
+    assert !upgrade_allowed(u)
+    let slot = Slot { station: "a", format: "brp", through: 100 }
+    assert owner_status(slot, "a", "", false) == 200
+    assert owner_status(slot, "a", "", true) == 409
+    assert owner_status(slot, "a", "one", true) == 403
+}

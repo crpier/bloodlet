@@ -1,0 +1,109 @@
+namespace bloodlet
+
+// Only the BRP HandlerThread can claim this decoder. The socket worker
+// receives a copy of the immutable wire arguments; the audio thread can
+// only see the ring. A clock refresh never queues a second read.
+priv struct MobileDecoder {
+    priv attempt: Attempt = Attempt {}
+    priv opus: Vec<u8> = []
+    priv pcm: Vec<f32> = []
+}
+
+@export("Java_org_bloodlet_radio_Core_decoder")
+pub fn android_decoder(raw: u64, instance: u64) -> u64 {
+    let _ = (raw, instance)
+    std.hot.box_new<MobileDecoder>(MobileDecoder {})
+}
+
+@export("Java_org_bloodlet_radio_Core_retire")
+pub fn android_retire(raw: u64, instance: u64, handle: u64) {
+    let _ = (raw, instance)
+    let _ = std.hot.try_box_drop<MobileDecoder>(handle)
+}
+
+@export("Java_org_bloodlet_radio_Core_grant")
+pub fn android_grant(raw: u64, instance: u64, handle: u64, offset: f64, revision: u64, until: u64, id: u64) -> i32 {
+    let _ = instance
+    let session = provide { std.Unsafe } { provide { jni.JniCall } {
+        take_bytes(jni.JniEnv.from_raw(raw), id, 128) ?? return -1
+    } }
+    let .Some(d) = std.hot.try_box_take<MobileDecoder>(handle) else { return -1 }
+    defer std.hot.box_put<MobileDecoder>(handle, move d)
+    let status = attempt_grant(mut d.attempt, offset, revision, until, session)
+    if status == 1 {
+        let size = provide { Opus } { opus_size() }
+        if size <= 0 { return -1 }
+        d.opus = Vec.filled<u8>(size.to_u64(), 0)
+        d.pcm = Vec.filled<f32>(150 * 1920, 0.0)
+    }
+    status
+}
+
+priv fn read_arguments(a: Attempt, mut out: [u8]) -> u64 {
+    let n = a.clock.session_len
+    if n == 0 || n > 128 || out.len() < 193 { return 0 }
+    out[0] = n.to_u8()
+    for i in 0..n { out[1 + i] = a.clock.session[i] }
+    for i in 0..64 {
+        if a.query[i] == 0 { return 1 + n + i }
+        out[1 + n + i] = a.query[i]
+    }
+    0
+}
+
+// Restore the decoder before calling into the scheduler: a rejected
+// worker submission may synchronously retire this connection.
+@export("Java_org_bloodlet_radio_Core_request")
+pub fn android_request(raw: u64, instance: u64, target: u64, handle: u64, now: u64) -> i32 {
+    let _ = instance
+    let .Some(d) = std.hot.try_box_take<MobileDecoder>(handle) else { return -1 }
+    let delay = attempt_read(mut d.attempt, now)
+    let data = [0u8; 193]
+    let n = if delay == 0 { read_arguments(d.attempt, mut data) } else { 0u64 }
+    std.hot.box_put<MobileDecoder>(handle, move d)
+    if delay < 0 || (delay == 0 && n == 0) { return -1 }
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let p = peer(jni.JniEnv.from_raw(raw), target) ?? return -1
+        if delay > 0 {
+            peer_send(p, "wake", "(I)V", [jni.JValue.from_i32(delay)]) ?? return -1
+        } else {
+            let args = peer_bytes(p, data[0..n]) ?? return -1
+            peer_send(p, "read", "([B)V", [args]) ?? return -1
+        }
+    } }
+    1
+}
+
+// The direct response belongs to the socket worker until the completion
+// runs on the handler. Validate both packed lengths before slicing it.
+@export("bl_mobile_decode")
+pub fn android_decode(handle: u64, response: [u8], sizes: i32) -> i32 {
+    if sizes <= 0 || response.len() != 76384 { return 0 }
+    let header = sizes.to_u64() >> 16
+    let length = sizes.to_u64() & 65535
+    if header == 0 || header > 16384 || length > 60000 { return 0 }
+    let .Some(d) = std.hot.try_box_take<MobileDecoder>(handle) else { return 0 }
+    defer std.hot.box_put<MobileDecoder>(handle, move d)
+    provide { Opus } {
+        attempt_decode(mut d.attempt, mut d.opus, response[0..header], response[16384..16384 + length], mut d.pcm)
+    }
+}
+
+@export("bl_mobile_submit")
+pub fn android_submit(handle: u64, mut q: Delivery, mut ring: [f32], epoch: u64) -> i32 {
+    let .Some(d) = std.hot.try_box_take<MobileDecoder>(handle) else { return -1 }
+    defer std.hot.box_put<MobileDecoder>(handle, move d)
+    let cursor = q.cursor
+    attempt_submit(mut d.attempt, mut q, mut ring, d.pcm, cursor, epoch, 0.0)
+}
+
+test "one Android read captures both the granted session and its nonterminated query bytes" {
+    let a = Attempt {}
+    let data = [0u8; 193]
+    assert read_arguments(a, mut data) == 0
+    assert attempt_grant(mut a, 300.0, 3, 500000, "one") == 1
+    assert attempt_read(mut a, 20000) == 0
+    let n = read_arguments(a, mut data)
+    assert n > 4 && data[0] == 3 && data[1..4] == b"one"
+    assert (std.text.from_utf8_slice(data[4..n]) ?? "").contains("&rev=3&")
+}

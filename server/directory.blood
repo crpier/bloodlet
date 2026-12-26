@@ -1,0 +1,63 @@
+namespace bloodlet
+
+// Server-render the authorized directory before a browser has downloaded
+// the player. Render display fields only, never storage keys.
+@derive(std.Json)
+priv struct Card {
+    priv id: str
+    priv name: str
+    priv brp: bool
+    priv healthy: bool
+    priv online: bool
+    priv title: str
+    priv artist: str
+    priv album: str
+    priv artwork: str
+    priv generated: bool
+    priv end: u64
+}
+
+priv fn escaped(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn card_image(card: Card, lazy: bool, label: str) -> str {
+    if artwork_path(card.id, card.artwork) {
+        let loading = if lazy { r#" loading="lazy""# } else { "" }
+        return "<img alt=\"\"${loading} src=\"${escaped(card.artwork)}\">"
+    }
+    let density = if dense_label(label) { " dense" } else { "" }
+    let artist = if card.online { escaped(card.artist) } else { "Offline" }
+    "<img alt=\"\" hidden><div class=\"print${density}\"><strong>${escaped(label)}</strong><small>${artist}</small></div>"
+}
+
+priv fn card_html(card: Card, player: bool, tick: u64) -> str {
+    if !slug(card.id, 128) { return "" }
+    let title = if card.online { card.title.clone() } else { "Offline" }
+    let label = if !card.album.is_empty() { card.album.clone() }
+                else if !card.title.is_empty() { card.title.clone() }
+                else { card.name.clone() }
+    let refresh = if card.online && card.healthy && card.end >= tick &&
+        card.end <= 9007199254740991 && (!card.generated || !card.artwork.is_empty()) {
+        (card.end - tick + 47) / 48 + 100
+    } else { 0u64 }
+    let brp = if card.brp { " data-brp" } else { "" }
+    let image = card_image(card, player, label)
+    let html = "<a href=\"/play/${card.id}\" data-stream=\"/${card.id}.mp3\"${brp} data-refresh=\"${refresh}\" data-album=\"${escaped(card.album)}\">"
+    html.push("<div class=\"sleeve\" data-tone=\"${sleeve_color(label)}\">${image}</div>")
+    html.push("<b>${escaped(card.name)}</b><span>${escaped(title)}</span><small>${escaped(card.artist)}</small></a>")
+    html
+}
+
+test "directory escapes every label and only accepts a station-local cover" {
+    let card = Card {
+        id: "one", name: "One & Two", brp: true, healthy: true, online: true,
+        title: "<hello>", artist: "A", album: "\"", artwork: "/api/stations/two/art/x",
+        generated: false, end: 144,
+    }
+    let html = card_html(card, false, 96)
+    assert html.contains("One &amp; Two") && html.contains("&lt;hello&gt;") && html.contains("&quot;")
+    assert !html.contains(" src=") && html.contains("data-brp") && html.contains("data-refresh=\"101\"")
+    card.artwork = "/api/stations/one/art/abc"
+    assert card_html(card, true, 96).contains("loading=\"lazy\"")
+}

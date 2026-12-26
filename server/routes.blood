@@ -1,0 +1,132 @@
+namespace bloodlet
+
+// The platform URL parser supplies the encoded pathname. Never decode a
+// segment again: an encoded slash must not change the selected station.
+@derive(std.Json)
+priv struct Route {
+    priv action: str = "missing"
+    priv id: str = ""
+    priv resource: str = ""
+}
+
+priv fn station_api(parts: Vec<str>) -> Route {
+    if parts.len() < 4 || !slug(parts[3], 63) { return Route {} }
+    let id = parts[3].clone()
+    if parts.len() == 4 { return Route { action: "info", id } }
+    if parts.len() == 5 {
+        match parts[4] {
+            "now" => return Route { action: "now", id },
+            "history" => return Route { action: "history", id },
+            "events" => return Route { action: "events", id },
+            _ => {},
+        }
+    }
+    if parts.len() == 6 && parts[4] == "art" && !parts[5].is_empty() {
+        return Route { action: "art", id, resource: parts[5].clone() }
+    }
+    Route { id }
+}
+
+priv fn broadcast_api(parts: Vec<str>, first: str) -> Route {
+    if parts.len() != 4 && parts.len() != 5 { return Route {} }
+    let named = parts.len() == 5
+    let id = if named { parts[3].clone() } else { first.clone() }
+    if !slug(id, 63) { return Route {} }
+    match parts[parts.len() - 1] {
+        "control" => Route { action: "control", id },
+        "music" => Route { action: "music", id },
+        "join" => if named { Route { action: "join", id } } else { Route { id } },
+        _ => Route { id },
+    }
+}
+
+priv fn mount(name: str, legacy: bool) -> Route {
+    let dot = name.find(".") ?? name.len()
+    let id = name[0..dot].clone()
+    if !slug(id, 63) { return Route {} }
+    let suffix = name[dot..name.len()]
+    if suffix == ".mp3" { return Route { action: "mp3", id } }
+    if legacy { return Route {} }
+    match suffix {
+        "" => Route { action: "mp3", id },
+        ".m3u" => Route { action: "playlist", resource: "/$id", id },
+        ".mp3.m3u" => Route { action: "playlist", resource: "/$id.mp3", id },
+        _ => Route { id },
+    }
+}
+
+priv fn listener_path(path: str, first: str) -> Route {
+    if !path.starts_with("/") || path.len() > 1024 { return Route {} }
+    let parts = path.split("/")
+    if parts.len() == 2 { return mount(parts[1], false) }
+    if parts.len() == 3 && parts[1] == "listen" { return mount(parts[2], true) }
+    if parts.len() == 3 && parts[1] == "play" && slug(parts[2], 63) {
+        return Route { action: "play", id: parts[2].clone() }
+    }
+    if path.starts_with("/api/stations/") { return station_api(parts) }
+    if path.starts_with("/brp/1/") { return broadcast_api(parts, first) }
+    Route {}
+}
+
+// Called only after the Worker has selected the admin identity. The
+// coordinator checks permission again before any read or mutation.
+priv fn admin_path(path: str, method: str) -> Route {
+    if method == "GET" {
+        let action = match path {
+            "/admin" => "home",
+            "/api/admin/stats" => "stats",
+            "/api/admin/dashboard" => "dashboard",
+            "/api/admin/stats/stations" => "stations",
+            "/api/admin/sessions" => "sessions",
+            "/api/admin/users" => "users",
+            _ => "missing",
+        }
+        return Route { action }
+    }
+    if !path.starts_with("/api/admin/") || path.len() > 1024 { return Route {} }
+    let parts = path.split("/")
+    if method == "DELETE" && parts.len() == 5 && parts[3] == "sessions" {
+        let id = parts[4].clone()
+        if id.is_empty() { return Route {} }
+        for i in 0..id.len() {
+            let b = id.byte(i)
+            if b != 45 && !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return Route {} }
+        }
+        return Route { action: "disconnect", id }
+    }
+    if method != "POST" || parts.len() != 6 || !slug(parts[4], 63) { return Route {} }
+    if parts[3] == "stations" && parts[5] == "retry" {
+        return Route { action: "retry", id: parts[4].clone() }
+    }
+    if parts[3] == "users" {
+        let action = parts[5].clone()
+        if action == "credentials" || action == "disable" || action == "enable" {
+            return Route { action, id: parts[4].clone() }
+        }
+    }
+    Route {}
+}
+
+test "mounts and legacy BRP requests select exactly one station" {
+    for path in ["/one", "/one.mp3", "/listen/one.mp3"] {
+        let route = listener_path(path, "two")
+        assert route.id == "one" && route.action == "mp3"
+    }
+    assert listener_path("/one.mp3.m3u", "").resource == "/one.mp3"
+    assert listener_path("/one.m3u", "").resource == "/one"
+    assert listener_path("/brp/1/control", "two").id == "two"
+    assert listener_path("/brp/1/one/music", "two").id == "one"
+    assert listener_path("/api/stations/one/art/abc", "").resource == "abc"
+    for path in ["/listen/one", "/brp/1/join", "/one.m3u.mp3", "/play/one%2ftwo", "/api/stations/a/art/a/b"] {
+        assert listener_path(path, "two").action == "missing"
+    }
+}
+
+test "management routes distinguish methods and target types" {
+    assert admin_path("/api/admin/sessions/aa-bb", "DELETE").action == "disconnect"
+    assert admin_path("/api/admin/users/one/enable", "POST").action == "enable"
+    assert admin_path("/api/admin/users/one/enable", "GET").action == "missing"
+    assert admin_path("/api/admin/stations/one/enable", "POST").action == "missing"
+    assert admin_path("/api/admin/users/one/credentials", "DELETE").action == "missing"
+    assert admin_path("/api/admin/stations/one/retry", "POST").id == "one"
+}

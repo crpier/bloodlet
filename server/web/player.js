@@ -1,22 +1,26 @@
-import {cover} from "./art.js";
+import {cover,withBytes} from "./art.js";
 import {Broadcast} from "./brp.js";
 
 const $ = id => document.getElementById(id);
 const audio = document.querySelector("audio");
 const consolePage=/^\/admin\/?$/.test(location.pathname);
 const resource=path=>consolePage?"/admin"+path:path;
-const time = ticks => {
-  const seconds = Math.max(0, Math.floor(ticks/48000));
-  return `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,"0")}`;
-};
-async function json(path,method="GET",data) {
+let loadingCore;
+function playerCore() {
+  return loadingCore??=WebAssembly.instantiateStreaming(fetch(resource("/player.wasm"))).then(({instance})=>{
+    instance.exports.__wasm_call_ctors();
+    return instance.exports;
+  });
+}
+async function fetchResource(path,method="GET",data) {
   const result = await fetch(resource(path),{cache:"no-store",method,redirect:"error",
     body:data?JSON.stringify(data):undefined,
     headers:method==="GET"?{}:{"X-Bloodlet":"admin",...(data?{"Content-Type":"application/json"}:{})}});
   if (consolePage && result.status===401) location.replace("/admin");
   if (!result.ok) throw Error((await result.json().catch(()=>null))?.error || `HTTP ${result.status}`);
-  return result.json();
+  return result;
 }
+const payload=async path=>new Uint8Array(await (await fetchResource(path)).arrayBuffer());
 
 const element=(tag,text)=>{
   const node=document.createElement(tag);
@@ -25,36 +29,20 @@ const element=(tag,text)=>{
 };
 // Read just a thumbnail to tint the space around the record. Keep the
 // controls and text colors independent of the cover's contrast.
-function tint(image) {
+function tint(core,image) {
   const thumb=document.createElement("canvas");
   thumb.width=thumb.height=16;
   const c=thumb.getContext("2d");
   c.drawImage(image,0,0,16,16);
   if (image.id==="cover") image.closest(".deck").style.setProperty("--texture",`url("${thumb.toDataURL()}")`);
   const pixels=c.getImageData(0,0,16,16).data;
-  const colors=new Map();
-  for (let i=0;i<pixels.length;i+=4) {
-    const r=pixels[i],g=pixels[i+1],b=pixels[i+2];
-    const high=Math.max(r,g,b),delta=high-Math.min(r,g,b);
-    if (delta<18 || high<42 || pixels[i+3]<128) continue;
-    const hue=high===r?(g-b)/delta:high===g?2+(b-r)/delta:4+(r-g)/delta;
-    const key=Math.round(hue*3+18)%18;
-    colors.set(key,(colors.get(key)||0)+delta);
-  }
-  const dominant=[...colors].sort((a,b)=>b[1]-a[1])[0];
-  return dominant?`hsl(${dominant[0]*20} 58% 49%)`:"#888198";
+  const hue=withBytes(core,pixels,core.bl_tint);
+  return hue>=0?`hsl(${hue} 58% 49%)`:"#888198";
 }
 
-function sleeveTone(label) {
-  let hash=0;
-  for (const ch of label) hash=(hash*31+ch.codePointAt(0))>>>0;
-  return hash%8;
-}
-
-function artwork(image,track) {
+function artwork(core,image,track) {
   const sleeve=image.parentElement;
   if (track.artwork && image.getAttribute("src")===track.artwork) return;
-  const label=track.album || track.title;
   const hero=image.id==="cover";
   const card=sleeve.closest("#stations a");
   const light=color=>(hero?document.body:card)?.style.setProperty("--wash",color);
@@ -63,30 +51,78 @@ function artwork(image,track) {
     image.onload=null;
     image.hidden=true;
     image.removeAttribute("src");
-    sleeve.dataset.tone=sleeveTone(label);
+    sleeve.dataset.tone=track.tone;
     if (hero) image.closest(".deck").style.removeProperty("--texture");
-    if (hero || card) light(`hsl(${getComputedStyle(sleeve).getPropertyValue("--hue")} 55% 48%)`);
+    light(track.wash);
     const text=element("div","");
-    text.className="print";
-    if (label.length>24) text.classList.add("dense");
-    text.append(element("strong",label),element("small",track.artist));
+    text.className=track.style;
+    text.append(element("strong",track.label),element("small",track.artist));
     sleeve.replaceChildren(image,text);
   };
-  if (!track.artwork && !track.peaks) return fallback();
+  if (!track.artwork && !(track.print>=0)) return fallback();
   sleeve.replaceChildren(image);
-  if (hero || card) image.onload=()=>light(tint(image));
+  if (hero || card) image.onload=()=>light(tint(core,image));
   image.onerror=fallback;
   image.hidden=false;
-  image.src=cover(track);
+  image.src=cover(core,track);
 }
 
-function sleeve() {
-  const box=element("div","");
+function sleeve(core,data,lazy=false) {
+  const box=element("div",""),image=new Image();
   box.className="sleeve";
-  const image=new Image();
   image.alt="";
+  if (lazy) image.loading="lazy";
   box.append(image);
+  artwork(core,image,data);
   return box;
+}
+
+const encode=text=>new TextEncoder().encode(text);
+const target=id=>/^[.#]/.test(id)?document.querySelector(id):$(id);
+function patch(core,dom,dialog,click) {
+  if (dom.title) document.title=dom.title;
+  for (const [table,property] of [[dom.text,"textContent"],[dom.hidden,"hidden"],[dom.values,"value"],[dom.disabled,"disabled"]])
+    for (const [id,value] of Object.entries(table)) target(id)[property]=value;
+  for (const {id,name,value} of dom.attrs) target(id).setAttribute(name,value);
+  for (const {id,name,active} of dom.classes) target(id).classList.toggle(name,active);
+  for (const {id,rows} of dom.lists) {
+    const list=$(id),today=new Date().toDateString();
+    const old=new Map([...list.children].map(node=>[node.dataset.key,node]));
+    list.replaceChildren(...rows.map(data=>{
+      const {key,title,detail,changed,buttons=[],time,tooltip}=data;
+      if (key && old.get(key)?.dataset.day===today) return old.get(key);
+      const row=element("li",""),group=element("div","");
+      if (data.sleeve) {
+        row.dataset.day=today;
+        row.dataset.key=key;
+        row.title=tooltip||"";
+        row.append(sleeve(core,data.sleeve,true));
+      }
+      group.append(element("b",title),element("span",detail+(changed?" · "+new Date(changed).toLocaleString():"")));
+      row.append(group);
+      if (data.sleeve) {
+        const date=new Date(time);
+        const when=element("time",date.toLocaleTimeString([],{hour:"numeric",minute:"2-digit"}));
+        when.dateTime=date.toISOString();
+        when.title=date.toLocaleString();
+        if (date.toDateString()!==today) when.prepend(element("span",date.toLocaleDateString([],{month:"short",day:"numeric"})));
+        row.append(when);
+      }
+      for (const {handle,text} of buttons) {
+        const button=element("button",text);
+        button.id="action-"+handle;
+        button.onclick=()=>click(handle);
+        row.append(button);
+      }
+      return row;
+    }));
+  }
+  if (dom.dialog==="show") dialog.showModal();
+  if (dom.dialog==="close") dialog.close();
+}
+
+function transition(core,handle,step,read,bytes) {
+  return take(core,handle,withBytes(core,bytes,step),read);
 }
 
 // Use ui.web's accessibility projection for the station selector and transport labels.
@@ -106,181 +142,101 @@ function controls(ui,stations,flags) {
 function directory() {
   // Keep the first render (including focus and in-flight image requests).
   const received=performance.getEntriesByType("navigation")[0]?.responseStart || 0;
-  const refresh=[],previews=new Map();
+  const cards=[],seed=[];
   for (const node of $("stations").querySelectorAll("a")) {
     const id=node.pathname.split("/")[2],name=node.querySelector("b").textContent;
     const image=node.querySelector("img"),title=node.querySelector("span"),artist=node.lastElementChild;
-    if (!image.hidden) {
-      image.onload=()=>node.style.setProperty("--wash",tint(image));
-      image.onerror=()=>artwork(image,{title:node.dataset.album || title.textContent,artist:artist.textContent});
-      if (image.complete) image.naturalWidth?image.onload():image.onerror();
-    } else node.style.setProperty("--wash",`hsl(${getComputedStyle(image.parentElement).getPropertyValue("--hue")} 55% 48%)`);
-    let next=received+Number(node.dataset.refresh),timer,pending=false;
-    let preview={title:title.textContent,artist:artist.textContent,album:node.dataset.album,artwork:image.getAttribute("src")};
-    previews.set(id,()=>performance.now()<next?preview:null);
-    const schedule=()=>{
-      clearTimeout(timer);
-      if (pending || $("directory").hidden) return;
-      const delay=next-performance.now();
-      if (delay>0) timer=setTimeout(schedule,delay);
-      else load();
-    };
-    const load=async ()=>{
-      pending=true;
-      try {
-        const {track,end,tick}=await json(`/api/stations/${id}/now`);
-        preview=track;
-        artwork(image,track);
-        title.textContent=track.title;
-        artist.textContent=track.artist;
-        next=performance.now()+Math.max(500,(end-tick)/48+100);
-      } catch {
-        preview=null;
-        artwork(image,{title:name,artist:"Offline"});
-        title.textContent="Offline";
-        artist.textContent="";
-        next=performance.now()+15000;
-      }
-      pending=false;
-      schedule();
-    };
-    refresh.push(schedule);
+    seed.push({id,name,refresh:Number(node.dataset.refresh),title:title.textContent,artist:artist.textContent,
+      album:node.dataset.album,artwork:image.getAttribute("src")||""});
+    cards.push({image,title,artist,node});
   }
+  let core,grid,timer;
+  function schedule(index=0,serial=0,bytes=new Uint8Array()) {
+    if (!grid) return;
+    clearTimeout(timer);
+    const n=withBytes(core,bytes,(p,size)=>
+      core.bl_grid_step(grid,!$("directory").hidden,performance.now(),index,serial,p,size));
+    const {jobs,wait,update}=take(core,grid,n,core.bl_grid_take);
+    if (wait) timer=setTimeout(schedule,wait);
+    for (const job of jobs) payload(job.path).then(
+      data=>schedule(job.index,job.serial,data),()=>schedule(job.index,job.serial));
+    if (!update) return;
+    const card=cards[update.index];
+    card.title.textContent=update.title;
+    card.artist.textContent=update.artist;
+    artwork(core,card.image,update.sleeve);
+  }
+  playerCore().then(module=>{
+    core=module;
+    grid=withBytes(core,encode(JSON.stringify(seed)),(p,n)=>core.bl_grid_mount(p,n,received));
+    if (!grid) throw Error("Invalid directory");
+    const initial=take(core,grid,core.bl_grid_styles(grid),core.bl_grid_take);
+    cards.forEach(({image,node},i)=>{
+      if (image.hidden) return node.style.setProperty("--wash",initial[i].wash);
+      image.onload=()=>node.style.setProperty("--wash",tint(core,image));
+      image.onerror=()=>artwork(core,image,initial[i]);
+      if (image.complete) image.naturalWidth?image.onload():image.onerror();
+    });
+    schedule();
+  }).catch(console.error);
   return {
-    preview:id=>previews.get(id)?.(),
+    get handle(){return grid;},
     show(visible) {
       $("directory").hidden=!visible;
-      for (const schedule of refresh) schedule();
+      schedule();
     }
   };
 }
 
-function admin(me) {
-  document.title="On air · Bloodlet";
-  $("console").hidden=false;
-  $("accounts").hidden=!me.manage;
-  const form=$("edit-login"),dialog=$("login-dialog");
-  function edit(user) {
-    form.reset();
-    $("edit-title").textContent=`Edit ${user.name} login`;
-    $("edit-name").value=user.login;
-    $("edit-error").textContent="";
-    $("edit-hint").textContent=user.name===me.name?"You’ll sign in again after saving.":"Saving disconnects this account’s active sessions.";
-    form.onsubmit=async event=>{
-      event.preventDefault();
-      const password=$("edit-password").value;
-      if (password!==$("confirm-password").value) {
-        $("edit-error").textContent="Passwords don’t match.";
-        return;
-      }
-      if (!password && $("edit-name").value===user.login) {dialog.close();return;}
-      $("save-login").disabled=true;
-      try {
-        const result=await json(`/api/admin/users/${user.name}/credentials`,"POST",
-          {login:$("edit-name").value,password});
-        dialog.close();
-        if (result.signInAgain) {location.replace("/admin");return;}
-        await refresh();
-        $("notice").textContent=`Saved login for ${user.name}.`;
-      } catch(error) {$("edit-error").textContent=error.message;}
-      finally {$("save-login").disabled=false;}
-    };
-    dialog.showModal();
+function admin(core) {
+  const form=$("edit-login"),dialog=$("login-dialog"),editor=core.bl_editor();
+  async function step(event,id=0,status=0,text="") {
+    const {dom,request,fields,returnToLogin,refresh}=transition(core,editor,
+      (p,n)=>core.bl_editor_step(editor,event,id,status,p,n),core.bl_editor_take,encode(text));
+    patch(core,dom,dialog,handle=>step(4,handle));
+    if (fields) for (const field of form.elements) field.disabled=fields>0;
+    if (returnToLogin) return location.replace("/admin");
+    if (refresh) setInterval(()=>step(1,0,document.hidden || !!document.activeElement?.closest("#console")),refresh);
+    if (!request) return;
+    const {url,method,credentials,serial,event:done}=request;
+    const body=credentials?{login:$("edit-name").value,password:$("edit-password").value}:undefined;
+    const result=await fetchResource(url,method,body).then(r=>r.json()).catch(error=>({error:error.message}));
+    if (result.error) return step(done,serial,0,result.error);
+    return step(done,serial,result.signInAgain?2:1,credentials?"":JSON.stringify(result));
   }
-  $("cancel-login").onclick=()=>dialog.close();
+  $("cancel-login").onclick=()=>step(5);
+  dialog.oncancel=event=>{event.preventDefault();step(5);};
   dialog.onclose=()=>form.reset();
-  const amount=bytes=>`${(bytes/1048576).toFixed(2)} MiB`;
-  function row(title,details,action,url,method="POST") {
-    const item=element("li",""),group=element("div","");
-    group.append(element("b",title),element("span",details));
-    item.append(group);
-    if (action) {
-      const button=element("button",action);
-      button.onclick=async ()=>{
-        button.disabled=true;
-        try {await json(url,method);await refresh();}
-        catch { $("notice").textContent="Action failed. Refresh to check access.";button.disabled=false; }
-      };
-      item.append(button);
-    }
-    return item;
-  }
-  async function refresh() {
-    try {
-      const [totals,stations,sessions,users]=await Promise.all([
-        json("/api/admin/stats"),json("/api/admin/stats/stations"),json("/api/admin/sessions"),
-        me.manage?json("/api/admin/users"):[]
-      ]);
-      $("totals").textContent=`${totals.active} connected`+(totals.analytics===false?" · Analytics off":
-        ` · ${totals.tuneIns} tune-ins · ${amount(totals.bytes)} sent · ${Math.round(totals.bitsPerSecond/1000)} kbps`);
-      $("health").replaceChildren(...stations.map(s=>row(`${s.name} · ${s.health}`,
-        [`${s.active} connected`,s.reason,new Date(s.changed).toLocaleString()].filter(Boolean).join(" · "),
-        me.manage && s.reindex>0 && "Retry",`/api/admin/stations/${s.id}/retry`)));
-      $("sessions").replaceChildren(...sessions.map(s=>row(`${s.user||"Guest"} · ${s.station}`,
-        `${s.format.toUpperCase()} · ${s.duration}s · ${amount(s.bytes)}`,me.disconnect && "Disconnect",
-        `/api/admin/sessions/${s.id}`,"DELETE")));
-      if (!sessions.length) $("sessions").append(row("No active listeners",""));
-      $("users").replaceChildren(...users.map(u=>{
-        const item=row(u.login,[u.name,u.disabled?"Disabled":"Enabled",...u.groups].join(" · "),
-          me.name!==u.name && (u.disabled?"Enable":"Disable"),
-          `/api/admin/users/${u.name}/${u.disabled?"enable":"disable"}`);
-        const editButton=element("button","Edit login");
-        editButton.onclick=()=>edit(u);
-        item.append(editButton);
-        return item;
-      }));
-      $("notice").textContent="";
-    } catch { $("notice").textContent="Could not refresh station data."; }
-  }
-  $("refresh").onclick=refresh;
-  setInterval(()=>{if (!document.hidden && !dialog.open && !document.activeElement?.closest("#console")) refresh();},5000);
-  return refresh();
+  form.onsubmit=event=>{
+    event.preventDefault();
+    const password=$("edit-password").value;
+    step(6,0,0,JSON.stringify({login:$("edit-name").value,matches:password===$("confirm-password").value,
+      passwordBytes:encode(password).length}));
+  };
+  $("refresh").onclick=()=>step(2);
+  return step(0);
 }
 
 // Animate the existing button independently of stream startup and teardown.
 // Both views use the same SVG; only the four meter bars animate while tuned in.
 function liquidButton(button,core) {
-  const get=selector=>button.querySelector(selector);
-  const water=get(".water"),echo=get(".echo"),disc=get(".disc"),meter=get(".meter");
-  const neck=get(".neck"),bead=get(".bead"),splash=get(".splash"),pool=get(".splash ellipse");
-  const drops=[...splash.querySelectorAll("circle")];
+  const nodes=new Map(),decoder=new TextDecoder();
   const reduce=matchMedia("(prefers-reduced-motion: reduce)");
-  const size=37,ptr=core.blood_alloc(size*8,16);
+  const size=4096,ptr=core.blood_alloc(size,16);
   let fill=0,frame;
-
-  function draw() {
-    const [level,left,crest,trough,right,opacity,scale,radius,ring,
-      x0,x1,x2,x3,bend,tip,x4,x5,x6,x7,r,cy,top,edge,side,east,west,diameter,
-      impact,rx,ry,stroke,...points]=new Float64Array(core.memory.buffer,ptr,size);
-    fill=level;
-    water.setAttribute("d",`M-2 ${left} C15 ${crest} 42 ${trough} 62 ${right}V65H-2Z`);
-    meter.setAttribute("opacity",opacity);
-    disc.setAttribute("transform",`translate(30 30) scale(${scale}) translate(-30 -30)`);
-    echo.setAttribute("r",radius);
-    echo.setAttribute("opacity",ring);
-    neck.setAttribute("d",x0===x7?"":`M${x0} 58 Q${x0} 58.6 ${x1} 59.7
-      C${x2} 61 ${x3} ${bend} 30 ${tip} C${x4} ${bend} ${x5} 61 ${x6} 59.7
-      Q${x7} 58.6 ${x7} 58Z`);
-    bead.setAttribute("d",!r?"":`M30 ${top} C30 ${edge} ${east} ${side} ${east} ${cy}
-      a${r} ${r} 0 0 1 ${diameter} 0 C${west} ${side} 30 ${edge} 30 ${top}Z`);
-    splash.setAttribute("opacity",impact);
-    if (!impact) return;
-    pool.setAttribute("rx",rx);
-    pool.setAttribute("ry",ry);
-    pool.setAttribute("stroke-width",stroke);
-    drops.forEach((dot,j)=>{
-      dot.setAttribute("cx",points[2*j]);
-      dot.setAttribute("cy",points[2*j+1]);
-    });
-  }
-
   return (on,animate=true)=>{
     cancelAnimationFrame(frame);
     const from=fill,start=performance.now();
     function tick(now) {
-      const again=core.bl_drop(on,now-start,from,animate && !reduce.matches && !document.hidden,ptr,size);
-      draw();
-      if (again) frame=requestAnimationFrame(tick);
+      const n=core.bl_web_drop(on,now-start,from,animate && !reduce.matches && !document.hidden,ptr,size);
+      if (n<=0) return;
+      const view=JSON.parse(decoder.decode(new Uint8Array(core.memory.buffer,ptr,n)));
+      fill=view.fill;
+      for (const {selector,attribute,value} of view.changes) {
+        if (!nodes.has(selector)) nodes.set(selector,button.querySelector(selector));
+        nodes.get(selector).setAttribute(attribute,value);
+      }
+      if (view.again) frame=requestAnimationFrame(tick);
     }
     tick(start);
   };
@@ -324,11 +280,16 @@ function beginListening(card) {
   return {native};
 }
 
+function clearNative() {
+  if (!audio.hasAttribute("src")) return;
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+}
+
 async function init() {
   if (consolePage) {
-    $("browse").hidden=false;
-    $("logout").hidden=false;
-    return admin(await json("/api/me"));
+    return admin(await playerCore());
   }
 
   // Both listener views share one document. Lazy-load playback on the
@@ -338,11 +299,7 @@ async function init() {
   let player,loading,pending;
   function cancelPending() {
     pending?.context?.close();
-    if (pending?.native) {
-      audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
-    }
+    if (pending?.native) clearNative();
     pending=null;
   }
   window.addEventListener("pagehide",cancelPending);
@@ -351,12 +308,12 @@ async function init() {
     const id=location.pathname.split("/")[2];
     if (id && !player) {
       const request=pending=card?beginListening(card):{};
-      player=await (loading??=createPlayer(id,grid.preview,unmuted));
+      player=await (loading??=createPlayer(id,grid,unmuted));
       if (pending!==request) return;
     }
     grid.show(!id);
     $("browse").hidden=!id;
-    player?.show(id,card?(pending??{}):null);
+    player?.show(card?(pending??{}):null);
     pending=null;
     if (focus) {
       const target=id?$("play"):document.querySelector("#directory h1");
@@ -387,55 +344,60 @@ async function init() {
   await render();
 }
 
-async function createPlayer(selected,preview,unmuted) {
-  const [{instance},stations,{instance:directoryUI}] = await Promise.all([
-    WebAssembly.instantiateStreaming(fetch("/player.wasm")),json("/api/stations"),
+function take(core,handle,n,read) {
+  if (!n) throw Error("Invalid player update");
+  const out=core.blood_alloc(n,16);
+  if (!out) throw Error("Player allocation failed");
+  try {
+    if (read(handle,out,n)!==n) throw Error("Incomplete player update");
+    return JSON.parse(new TextDecoder().decode(new Uint8Array(core.memory.buffer,out,n)));
+  } finally {core.blood_free(out,n);}
+}
+
+async function createPlayer(selected,grid,unmuted) {
+  const [core,rows,{instance:directoryUI}] = await Promise.all([
+    playerCore(),payload("/api/stations"),
     WebAssembly.instantiateStreaming(fetch("/directory.wasm"))
   ]);
-  const core = instance.exports;
-  core.__wasm_call_ctors();
   const ui=directoryUI.exports;
   ui.__wasm_call_ctors();
-  const deck=document.querySelector(".deck"),schedule=document.querySelector(".schedule");
-  if (!stations.some(s=>s.id===selected)) stations.push(await json("/api/stations/"+selected));
-  const labels=controls(ui,stations,0);
-  stations.forEach((s,i)=>s.name=labels[i+2]);
-  const actions=[labels,...[1,2,3].map(flags=>controls(ui,[],flags))];
-  // Blood owns the listener. Keep references to the last rendered station
-  // and active browser stream so only changes trigger DOM and audio effects.
+  const deck=document.querySelector(".deck");
   const listener=core.blood_alloc(core.bl_listener_size(),16);
-  core.bl_listener_init(listener,stations.length,+$("volume").value,unmuted);
-  const state=()=>new Uint32Array(core.memory.buffer,listener,7);
-  let station,playing;
+  const mounted=withBytes(core,rows,core.bl_web_start);
+  if (!listener || !mounted) throw Error("Invalid station directory");
+  const options=bytes=>transition(core,mounted,(p,n)=>core.bl_web_options(mounted,listener,+$("volume").value,unmuted,p,n),
+    core.bl_web_take,bytes);
+  const initial=options(encode(selected));
+  const stations=typeof initial==="string"?options(await payload(initial)):initial;
+  const labels=controls(ui,stations,0);
+  const [playLabel,mute]=labels,[pause,unmute]=controls(ui,[],3);
+  function step(event,id=0,flags=0,text="",request={}) {
+    const view=transition(core,mounted,(p,n)=>core.bl_deck(mounted,listener,grid.handle,event,id,flags,performance.now(),p,n),
+      core.bl_web_take,typeof text==="string"?encode(text):text);
+    paint(view,request);
+  }
+  const stamp=core.blood_alloc(32,16);
+  let stream;
   const feeds=new Map();
   const selector=$("station");
-  for (const s of stations) selector.add(new Option(s.name,s.id));
-  selector.disabled=stations.length===1;
-  if (selector.disabled) $("station-name").removeAttribute("aria-hidden");
+  stations.forEach((s,i)=>selector.add(new Option(labels[i+2],s.id)));
   const viewer=$("art-view");
-  $("enlarge").onclick=()=>{
-    if (!current) return;
-    const {track}=current,box=sleeve();
-    artwork(box.firstChild,track);
-    $("art-frame").replaceChildren(box);
-    $("art-label").textContent=track.album || track.title;
-    $("art-artist").textContent=track.artist;
-    viewer.showModal();
-  };
+  $("enlarge").onclick=()=>step(24);
   viewer.onclick=e=>{if (e.target===viewer) viewer.close();};
   $("close-art").onclick=()=>viewer.close();
   viewer.onclose=()=>$("art-frame").replaceChildren();
   const copyLabel=$("copy").textContent;
   $("copy").onclick = async () => {
-    const address = new URL(station.stream,location.href).href;
+    const address = new URL(stream,location.href).href;
     try { await navigator.clipboard.writeText(address); $("copy").textContent="Copied!"; }
     catch { $("copy").textContent=address; }
   };
   const placeMenu=()=>{
     const box=$("outside").getBoundingClientRect(),menu=$("links");
-    menu.style.left=Math.max(8,box.right-menu.offsetWidth)+"px";
-    menu.style.top=(box.bottom+menu.offsetHeight+12<innerHeight?
-      box.bottom+8:Math.max(8,box.top-menu.offsetHeight-8))+"px";
+    core.bl_web_menu(box.right,box.top,box.bottom,menu.offsetWidth,menu.offsetHeight,innerHeight,stamp,2);
+    const [x,y]=new Float64Array(core.memory.buffer,stamp,2);
+    menu.style.left=x+"px";
+    menu.style.top=y+"px";
   };
   $("links").ontoggle = event => {
     if (event.newState === "closed") {
@@ -463,157 +425,77 @@ async function createPlayer(selected,preview,unmuted) {
     control.src="/media-session.flac"; // 292 bytes of digital silence
     control.loop=true;
   }
-  // Keep playback errors visible while the metadata feed reconnects.
-  let playbackStatus="";
-  function status(text) {
-    playbackStatus=text;
-    $("status").textContent=text || feeds.get(station)?.warning || "";
+  const status=text=>step(23,0,0,text);
+  function level({value,unmuted,level,gain,save}) {
+    audio.volume=gain;
+    if (reader) reader.gain.gain.value=gain;
+    volume.style.setProperty("--level",level);
+    if (save) try {localStorage.setItem(volumeKey,JSON.stringify({value,unmuted}));} catch {}
   }
-  function level(save=false) {
-    const [,,,,,value,unmuted]=state();
-    volume.value=value;
-    audio.volume = value/100;
-    if (reader) reader.gain.gain.value = value/100;
-    volume.style.setProperty("--level",value+"%");
-    $("level").textContent=value+"%";
-    $("mute").classList.toggle("muted",!value);
-    $("mute").setAttribute("aria-label",actions[value?0:2][1]);
-    if (!save) return;
-    try { localStorage.setItem(volumeKey,JSON.stringify({value,unmuted})); }
-    catch { /* Playback and in-tab volume still work without storage. */ }
-  }
-  volume.oninput = () => {core.bl_volume(listener,+volume.value);level(true);};
-  $("mute").onclick = () => {core.bl_mute(listener);level(true);};
-  level();
-  function showPlayback(active,previewing,animate) {
-    if (active!==play.classList.contains("active")) animateDrop(active,animate);
-    play.classList.toggle("active",active);
-    play.setAttribute("aria-label",actions[active?1:0][0]);
-    const link=$("listening");
-    link.hidden=!previewing;
-    if (!link.hidden) {
-      link.href=`/play/${playing.id}`;
-      link.querySelector("span").textContent=`Listening to ${playing.name}`;
-    }
-    for (const card of $("stations").querySelectorAll("a")) {
-      const listening=!!playing && card.pathname===`/play/${playing.id}`;
-      card.toggleAttribute("data-playing",listening);
-      if (listening) card.setAttribute("aria-current","true");
-      else card.removeAttribute("aria-current");
-    }
-  }
+  volume.oninput=()=>step(14,+volume.value);
+  $("mute").onclick=()=>step(15);
   function release() {
     clearTimeout(reconnect);
-    attempts=0;
     reader?.stop();
     reader = null;
-    if (audio.hasAttribute("src")) {
-      audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
-    }
-    status("");
+    clearNative();
   }
-  const DROP=0, PAUSE=1, PLAY=2, TOGGLE=3;
-  function transport(action,leaving=false) {
-    core.bl_transport(listener,action);
-    apply({},leaving);
-  }
-  function stop(leaving=false) {
-    transport(PAUSE,leaving);
-  }
-  function startNative(native) {
-    control?.pause();
-    if (!native) audio.src = playing.stream;
-    (native??audio.play()).then(()=>{
-      if (playing && !reader) status("");
-    }).catch(error => {
-      if (!playing || reader || error.name==="AbortError" || audio.error?.code===MediaError.MEDIA_ERR_NETWORK) return;
-      stop();
-      status("Couldn’t start playback. Tune in to try again.");
-    });
-  }
-  function apply(request,leaving=false) {
-    const [shown,audible,mode,tuned,previewing]=state();
-    const target=stations[audible-1],display=stations[shown-1];
-    const changed=target!==playing,native=audio.hasAttribute("src");
-    if (changed && playing) release();
-    playing=target;
-    schedule.hidden=mode!==1;
-    deck.hidden=mode===0;
-    deck.classList.toggle("compact",mode===2);
-    if (station!==display) view(display);
-    else if (changed) watchStations();
-    showPlayback(!!tuned,!!previewing,changed);
-    if (!changed) return;
-    if (!target) {
-      if (!media) return;
-      media.playbackState="paused";
-      // Removing an MP3 src destroys Chromium's media session. Hand it a
-      // paused local element instead, without retaining any station audio.
-      if (native && !leaving) control.play().then(()=>{
-        if (!playing || !reader) control.pause();
-      }).catch(()=>{});
-      else control.pause();
+  let reconnect;
+  const flags=()=>audio.hasAttribute("src")?4:0;
+  const transport=action=>step(action,0,flags()|Number(!!capable));
+  function audioEffect({kind,retire,serial,station,stream,wait},request) {
+    if (retire) release();
+    if (kind==="retry") {
+      clearTimeout(reconnect);
+      reconnect=setTimeout(()=>step(34,serial),wait);
       return;
     }
-    if (media) {
-      media.playbackState="playing";
-      mediaTrack(target,feeds.get(target)?.data?.track);
+    const pause=kind==="pause" || kind==="park";
+    if (media) media.playbackState=pause?"paused":"playing";
+    if (pause) {
+      if (kind==="park") control?.play().then(()=>{if (!reader) control.pause();}).catch(()=>{});
+      else control?.pause();
+      return;
     }
-    status("");
-    if (request.native || !capable || !target.brp) {
+    if (kind==="native") {
+      control?.pause();
       request.context?.close();
-      return startNative(request.native);
+      if (!request.native) audio.src=stream;
+      (request.native??audio.play()).then(()=>nativeEvent(30,serial),error=>{
+        if (error.name!=="AbortError") nativeEvent(31,serial);
+      });
+      return;
     }
     let session;
-    try {session = reader = new Broadcast(core,+volume.value/100,status,target.id,request.context);}
-    catch {request.context?.close();return startNative();}
+    try {session=reader=new Broadcast(core,listener,+volume.value/100,status,station,request.context);}
+    catch {request.context?.close();return step(35,serial);}
     control?.play().catch(()=>{});
-    session.run().catch(() => {
-      if (reader !== session) return;
-      if (session.denied) {
-        stop();
-        return status("Disconnected. Tune in to rejoin.");
-      }
-      session.stop();
-      reader=null;
-      startNative();
+    session.run().catch(()=>-1).then(result=>{
+      if (reader===session) step(36,serial,result===-2?2:0);
     });
   }
-  let reconnect,attempts=0;
-  audio.onplaying = () => { if (playing && !reader) {attempts=0;status("");} };
-  audio.onended = () => {if (playing && !reader) {stop();status("Stream ended. Tune in to rejoin.");}};
-  audio.onerror = () => {
-    if (!playing || reader || !audio.hasAttribute("src")) return;
-    const delay=core.bl_retry(1,0,attempts++,0);
-    if (audio.error?.code===MediaError.MEDIA_ERR_NETWORK && delay>=0) {
-      status("Rejoining live…");
-      clearTimeout(reconnect);
-      reconnect=setTimeout(()=>{
-        if (playing && !reader) startNative();
-      },delay);
-      return;
-    }
-    stop(); status("Stream interrupted. Try again.");
-  };
-  play.onclick = () => transport(DROP);
-  window.addEventListener("pagehide",()=>stop(true));
-  if (media) {
-    media.setActionHandler("play",()=>transport(PLAY));
-    for (const action of ["stop","pause"]) media.setActionHandler(action,()=>stop());
+  function nativeEvent(event,serial=core.bl_serial(listener)) {
+    if (flags()) step(event,serial,4|Number(audio.error?.code===MediaError.MEDIA_ERR_NETWORK));
   }
+  audio.onplaying=()=>nativeEvent(30);
+  audio.onended=()=>nativeEvent(32);
+  audio.onerror=()=>nativeEvent(33);
+  play.onclick=()=>transport(0);
+  window.addEventListener("pagehide",()=>step(1,0,8|flags()));
+  if (media) for (const [key,action] of [["play",2],["pause",1],["stop",1]])
+    media.setActionHandler(key,()=>transport(action));
   window.addEventListener("keydown",event=>{
-    if (event.defaultPrevented || event.repeat) return;
-    const action={MediaPlay:PLAY,MediaPause:PAUSE,MediaPlayPause:TOGGLE,MediaStop:PAUSE}[event.key];
-    if (typeof action!=="number") return;
+    if (event.defaultPrevented || event.repeat || !event.key.startsWith("Media")) return;
+    const bytes=new Uint8Array(core.memory.buffer,stamp,24);
+    const {written}=new TextEncoder().encodeInto(event.key,bytes);
+    const action=core.bl_key(stamp,written);
+    if (action<0) return;
     event.preventDefault();
     transport(action);
   });
 
-  let current, offset,levelCount=0;
-  const bins=144,geometrySize=2+bins*4;
-  const levels=core.blood_alloc((bins+geometrySize)*8,16),geometry=levels+bins*8;
+  const geometrySize=2+144*4,geometry=core.blood_alloc(geometrySize*8,16);
+  const decoder=new TextDecoder();
   // Fit the actual typeface and available width. Leave very long names
   // free to wrap once we reach the minimum readable size.
   const heading=$("title"),panel=deck.querySelector(".panel");
@@ -625,88 +507,61 @@ async function createPlayer(selected,preview,unmuted) {
     const area=getComputedStyle(panel).display==="contents"?heading.parentElement:panel;
     const room=parseFloat(getComputedStyle(area).minHeight);
     let size=parseFloat(style.fontSize);
-    while (size>floor && (area.offsetHeight>room+1 || heading.offsetHeight>parseFloat(style.lineHeight)*2+1)) {
-      const excess=Math.max(0,area.offsetHeight-room);
-      size=Math.max(floor,size-Math.max(2,Math.ceil(excess/3)));
+    while (size>floor) {
+      const next=core.bl_title_size(size,floor,area.offsetHeight-room,heading.offsetHeight-parseFloat(style.lineHeight)*2);
+      if (!(next<size)) break;
+      size=next;
       heading.style.setProperty("--fit",size+"px");
     }
   }
   new ResizeObserver(fitTitle).observe($("wave"));
   document.fonts.ready.then(fitTitle);
-  function showPlays(list,items) {
-    const rows=new Map([...list.children].map(row=>[row.dataset.start,row]));
-    const today=new Date().toDateString();
-    list.replaceChildren(...items.map(({track,start}) => {
-      const previous=rows.get(String(start));
-      if (previous && previous.dataset.id===track.id && previous.dataset.day===today &&
-          previous.dataset.art===(track.artwork||"")) return previous;
-      const row = document.createElement("li");
-      row.dataset.start=start;
-      row.dataset.id=track.id;
-      row.dataset.day=today;
-      row.dataset.art=track.artwork||"";
-      const box=sleeve();
-      box.firstChild.loading="lazy";
-      artwork(box.firstChild,track);
-      const name = document.createElement("div"), title = document.createElement("b");
-      const artist = document.createElement("span"), when = document.createElement("time");
-      title.textContent = track.title;
-      artist.textContent = track.artist || track.album || "";
-      row.title=[track.title,track.artist,track.album].filter(Boolean).join(" · ");
-      name.append(title,artist);
-      const date = new Date(start/48);
-      when.dateTime = date.toISOString();
-      when.title=date.toLocaleString();
-      when.textContent=date.toLocaleTimeString([], {hour:"numeric",minute:"2-digit"});
-      if (date.toDateString()!==today)
-        when.prepend(element("span",date.toLocaleDateString([],{month:"short",day:"numeric"})));
-      row.append(box,name,when);
-      return row;
-    }));
-  }
-  function showTrack(track) {
-    heading.textContent = track.title;
-    $("artist").textContent = track.artist;
-    $("album").textContent = track.album || "";
-    fitTitle();
-    artwork($("cover"),track);
-    if (!deck.hidden) document.title = `${track.title} · ${station.name} · Bloodlet`;
-  }
-  function update(data,clockOffset) {
-    if (station.id!==data.station) return;
-    if (current && data.tick < current.tick) return;
-    offset = clockOffset;
-    showPlays($("upcoming"),data.upcoming);
-    showPlays($("tracks"),data.recent);
-    $("no-recent").hidden=data.recent.length>0;
-    const unchanged=current?.start===data.start && current.track.id===data.track.id &&
-      current.track.artwork===data.track.artwork && current.track.waveform===data.track.waveform;
-    current = data;
-    if (unchanged) return;
-    const {track} = current;
-    showTrack(track);
-    $("enlarge").disabled=false;
-    const peaks=track.waveform?Uint8Array.from(atob(track.waveform),ch=>ch.charCodeAt(0)):track.peaks;
-    levelCount=peaks?.length<=bins?peaks.length:0;
-    if (levelCount) new Float64Array(core.memory.buffer,levels,bins).set(peaks);
-    $("duration").textContent = time(track.duration);
-    draw();
+  function paint(view,request) {
+    if (view.replacePath) history.replaceState(null,"",view.replacePath);
+    if (view.viewer) $("art-frame").replaceChildren(sleeve(core,view.viewer));
+    if (view.drop!==null && view.drop!==undefined) animateDrop(view.drop,view.animate);
+    patch(core,view.dom,viewer);
+    if (view.volume) level(view.volume);
+    if (view.stream) stream=view.stream;
+    if (view.media && media) media.metadata=new MediaMetadata({...view.media,album:view.media.station});
+    for (const page of [view.unmark,view.mark]) {
+      if (!page) continue;
+      const card=document.querySelector(`#stations a[href="${page}"]`);
+      card?.toggleAttribute("data-playing",page===view.mark);
+      if (page===view.mark) card?.setAttribute("aria-current","true");
+      else card?.removeAttribute("aria-current");
+    }
+    for (const id of view.remove) {feeds.get(id).close();feeds.delete(id);}
+    for (const job of view.open) subscribe(job);
+    if (view.clear) {
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      if (!view.cover) {
+        const image=$("cover");
+        image.parentElement.replaceChildren(image);
+        image.hidden=true;
+        image.removeAttribute("src");
+        deck.style.removeProperty("--texture");
+      }
+    }
+    if (view.cover) artwork(core,$("cover"),view.cover);
+    if (view.fit) fitTitle();
+    if (view.timeline) draw();
+    if (view.audio) audioEffect(view.audio,request);
   }
   const canvas = $("wave"), ctx = canvas.getContext("2d");
   function draw() {
-    if (!current || deck.hidden || deck.classList.contains("compact")) return;
-    const {start,end} = current;
-    const tick = playing===station && Number.isFinite(reader?.offset) ? reader.now() : Math.round(performance.now()*48+offset);
-    const progress = Number(core.bl_progress(BigInt(tick),BigInt(start),BigInt(end)));
-    $("elapsed").textContent = time(Math.min(tick,end)-start);
+    if (deck.hidden || deck.classList.contains("compact")) return;
     const w=canvas.clientWidth, h=canvas.clientHeight, scale=devicePixelRatio;
+    const count=core.bl_deck_wave(mounted,listener,performance.now()*48,reader?.now()??0,w,h,stamp,24,geometry,geometrySize);
+    if (count<0) return;
+    const label=new Uint8Array(core.memory.buffer,stamp,24);
+    $("elapsed").textContent=decoder.decode(label.subarray(1,1+label[0]));
     if (!w || !h) return;
     if (canvas.width!==Math.round(w*scale) || canvas.height!==Math.round(h*scale)) {
       canvas.width=Math.round(w*scale); canvas.height=Math.round(h*scale);
       ctx.setTransform(scale,0,0,scale,0,0);
     }
     ctx.clearRect(0,0,w,h);
-    const count=core.bl_waveform(levels,levelCount,w,h,progress,geometry,geometrySize);
     if (!count) return;
     const bars=new Float64Array(core.memory.buffer,geometry,geometrySize);
     ctx.lineWidth=bars[0]; ctx.lineCap="round";
@@ -718,96 +573,22 @@ async function createPlayer(selected,preview,unmuted) {
     ctx.fillRect(bars[1],1,2,h-2);
   }
   setInterval(draw,250);
-  function mediaTrack(target,track) {
-    if (!media || target!==playing) return;
-    media.metadata=new MediaMetadata({title:track?.title || target.name,artist:track?.artist || "",album:target.name});
+  function subscribe({handle,generation,events,snapshot}) {
+    const source=new EventSource(events);
+    feeds.set(handle,source);
+    const receive=text=>step(20,handle,generation,text);
+    source.onmessage=e=>receive(e.data);
+    source.onerror=()=>step(21,handle,generation);
+    payload(snapshot).then(receive,()=>step(22,handle,generation));
   }
-  // Keep the playing station's track updates for media keys while another
-  // station's cover and schedule are on screen. Never open a second stream.
-  function watchStations() {
-    for (const [target,entry] of feeds) {
-      if (target===station || target===playing) continue;
-      entry.source.close();
-      feeds.delete(target);
-    }
-    for (const target of [station,playing]) {
-      if (!target || feeds.has(target)) continue;
-      const api=`/api/stations/${target.id}`;
-      const source=new EventSource(api+"/events");
-      const entry={source};
-      feeds.set(target,entry);
-      function warning(text) {
-        entry.warning=text;
-        if (station===target && feeds.get(target)===entry) status(playbackStatus);
-      }
-      function receive(data) {
-        if (feeds.get(target)!==entry || data.station!==target.id || (entry.data && data.tick<entry.data.tick)) return;
-        if (entry.warning) warning("");
-        const changed=entry.data?.start!==data.start || entry.data?.track.id!==data.track.id;
-        entry.data=data;
-        entry.offset=data.tick-performance.now()*48;
-        if (changed) mediaTrack(target,data.track);
-        if (station===target) update(data,entry.offset);
-      }
-      source.onmessage=e=>receive(JSON.parse(e.data));
-      source.onerror=()=>warning("Reconnecting to station updates…");
-      json(api+"/now?schedule=1").then(receive).catch(()=>{
-        if (station!==target || feeds.get(target)!==entry || current) return;
-        $("title").textContent="Offline";
-        warning("Station unavailable. Retry shortly.");
-      });
-    }
-  }
-  function view(target) {
-    station=target;
-    const {id}=target;
-    watchStations();
-    status(playing ? playbackStatus : "");
-    selector.value=id;
-    $("station-name").textContent=station.name;
-    $("return-player").href=`/play/${id}`;
-    $("return-player").querySelector("span").textContent=station.name;
-    $("return-player").setAttribute("aria-label",`Return to ${station.name}`);
+  selector.onchange=()=>show({},selector.selectedIndex+1);
+  function show(request,selection=0) {
     $("links").hidePopover?.();
-    $("enlarge").disabled=true;
-    $("playlist").href=station.stream+".m3u";
-    current=null;
-    const cached=feeds.get(target);
-    if (cached.data) return update(cached.data,cached.offset);
-    $("tracks").replaceChildren();
-    $("upcoming").replaceChildren();
-    $("no-recent").hidden=true;
-    // The directory already has the current record on most visits.
-    // Only the station feed sets the clock, waveform and playback metadata.
-    const record=preview(id);
-    if (record) showTrack(record);
-    else {
-      heading.textContent="Loading station…";
-      $("artist").textContent=$("album").textContent="";
-      const image=$("cover");
-      image.parentElement.replaceChildren(image);
-      image.hidden=true;
-      image.removeAttribute("src");
-    }
-    $("duration").textContent=$("elapsed").textContent="";
-    ctx.clearRect(0,0,canvas.width,canvas.height);
-  }
-  selector.onchange=()=>{
-    window.history.replaceState(null,"",`/play/${selector.value}`);
-    show(selector.value,{});
-  };
-  function show(id,request) {
-    const handle=id?stations.findIndex(s=>s.id===id)+1:0;
-    if (id && !handle) throw Error("Station is no longer available");
-    viewer.close();
-    $("links").hidePopover?.();
-    core.bl_route(listener,handle,!!request);
-    apply(request??{});
-    if (deck.hidden) document.title="Stations · Bloodlet";
-    else if (current) document.title=`${current.track.title} · ${station.name} · Bloodlet`;
-    fitTitle();
+    step(selection?27:25,selection||!!request,flags()|Number(!!capable)|(request?.native?2:0),
+      selection?"":location.pathname,request??{});
     draw();
   }
+  step(26,0,0,JSON.stringify({play:playLabel,pause,mute,unmute}));
   return {show};
 }
 init().catch(error => {

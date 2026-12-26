@@ -1,0 +1,465 @@
+namespace bloodlet
+
+// Host callbacks deliver facts (capabilities, network and device state).
+// Opening, pausing and replacing a connection invalidate callbacks from its
+// predecessor. Never retain a pointer to a platform object across the ABI.
+@overflow(wrap)
+priv fn advance_serial(mut s: Listener) {
+    s.serial += 1
+    if s.serial == 0 { s.serial = 1 }
+}
+
+priv fn end_attempt(mut s: Listener) {
+    advance_serial(mut s)
+    s.audible = 0
+    s.started = 0
+    s.attempts = 0
+    s.transport = 0
+}
+
+// All three players dispatch navigation, transport and keyboard actions
+// here. State changes precede host effects: even a synchronous callback
+// during teardown sees a retired serial. Effects: 1 repaint, 2 replace
+// audio, 4 update the device volume. A preview only repaints.
+pub fn player_event(mut s: Listener, action: u32, value: u32) -> u32 {
+    let before = s
+    match action {
+        0 | 1 | 2 | 3 => listener_transport(mut s, action),
+        4 | 5 => listener_route(mut s, value, action - 4),
+        6 => {
+            end_attempt(mut s)
+            s = Listener { stations: value, volume: s.volume, unmuted: s.unmuted, serial: s.serial }
+        },
+        7 | 8 => initial_station(mut s, value, action - 7),
+        9 => if reopen(s, value & 1, value & 2) != 0 { listener_transport(mut s, 2) },
+        10 => if s.shown > 1 { listener_route(mut s, s.shown - 1, 0) },
+        11 => if s.shown < s.stations { listener_route(mut s, s.shown + 1, 0) },
+        12 => listener_volume(mut s, std.num.max(5u32, s.volume) - 5),
+        13 => listener_volume(mut s, std.num.min(s.volume + 5, 100u32)),
+        14 => listener_volume(mut s, value),
+        15 => listener_mute(mut s),
+        _ => return 0,
+    }
+    let effects = 1u32
+    if before.playing != s.playing || action == 1 {
+        if action != 6 { end_attempt(mut s) }
+        effects |= 2
+    }
+    if before.volume != s.volume { effects |= 4 }
+    effects
+}
+
+// Drivers consume this plan after updating their station handles. A stop
+// without a replacement still retires pending work. A switch between two
+// live stations may require a slot-release delay on native devices.
+pub fn drive(mut s: Listener, action: u32, value: u32) -> u32 {
+    let previous = s.playing
+    let effects = player_event(mut s, action, value)
+    if effects & 2 != 0 && s.playing != 0 {
+        effects |= 8
+        if previous != 0 { effects |= 16 }
+    }
+    effects
+}
+
+pub fn key_action(bytes: [u8]) -> i32 {
+    match std.text.from_utf8_slice(bytes) ?? "" {
+        "MediaPlay" => 2,
+        "MediaPause" | "MediaStop" => 1,
+        "MediaPlayPause" => 3,
+        _ => -1,
+    }
+}
+
+test "one event stream separates preview, device volume and retiring audio" {
+    let s = Listener { stations: 2, volume: 0, unmuted: 98 }
+    assert player_event(mut s, 8, 1) == 7 && s.playing == 1
+    assert connect_audio(mut s, 3) == 2
+    let serial = s.serial
+    assert player_event(mut s, 11, 0) == 1 && s.preview == 1 && s.shown == 2
+    assert player_event(mut s, 11, 0) == 1 && s.shown == 2
+    assert player_event(mut s, 13, 0) == 5 && s.volume == 100
+    assert player_event(mut s, 12, 0) == 5 && s.volume == 95 && s.serial == serial
+    assert player_event(mut s, 0, 0) == 3 && s.playing == 2 && s.transport == 0
+    assert audio_ready(mut s, serial) == 0
+    assert player_event(mut s, 6, 2) == 3 && s.playing == 0 && s.volume == 95
+    assert key_action("MediaPlayPause") == 3 && key_action("MediaStop") == 1 && key_action("a") == -1
+}
+
+// Capabilities and selected transport: bit 0 MP3, bit 1 BRP.
+// 0 releases all audio; 1 opens MP3; 2 opens a new BRP clock.
+pub fn connect_audio(mut s: Listener, capabilities: u32) -> u32 {
+    end_attempt(mut s)
+    s.preferred = capabilities & 3
+    s.blocked = 0
+    if s.playing == 0 || s.playing > s.stations { return 0 }
+    s.transport = if s.preferred & 2 != 0 { 2 } else { s.preferred }
+    s.transport
+}
+
+pub fn connection_serial(s: Listener) -> u32 { s.serial }
+
+// Shared media state: unavailable, paused, starting, audible, rejoining.
+// A preview never changes which connection supplies media information.
+pub fn playback_state(s: Listener) -> u32 {
+    if s.playing == 0 { return if s.shown == 0 { 0 } else { 1 } }
+    if s.audible != 0 { 3 } else if s.started != 0 { 4 } else { 2 }
+}
+
+// Timers are advisory: a pause, switch or successful start can beat one.
+pub fn pending_open(s: Listener, serial: u32) -> u32 {
+    if serial != 0 && serial == s.serial && s.playing != 0 &&
+        s.transport != 0 && s.audible == 0 && s.blocked == 0 { 1 } else { 0 }
+}
+
+// Return the one-based station to remember only after the output starts.
+pub fn audio_ready(mut s: Listener, serial: u32) -> u32 {
+    if serial == 0 || serial != s.serial || s.transport == 0 || s.playing == 0 { return 0 }
+    s.started = 1
+    s.audible = 1
+    s.attempts = 0
+    s.playing
+}
+
+// Reasons 0 temporary, 1 denied/stopped, 2 unsupported. Reconnects do
+// not forget a successful start. Only an explicit tune clears a denial.
+// -4 obsolete callback, -3 await network, -2 switch to MP3, -1 stop.
+pub fn audio_lost(mut s: Listener, serial: u32, reason: u32, offline: u32, jitter: f64) -> i32 {
+    if serial == 0 || serial != s.serial || s.transport == 0 || s.playing == 0 { return -4 }
+    s.audible = 0
+    let mode = if s.transport == 1 { 1u32 } else if s.preferred == 2 { 2u32 } else { 0u32 }
+    let delay = recovery_delay(mode, reason, offline, s.started, s.attempts, jitter)
+    advance_serial(mut s)
+    match delay {
+        -3 => {
+            s.attempts = 0
+            s.transport = if s.preferred & 2 != 0 { 2 } else { 1 }
+        },
+        -2 => {
+            s.started = 0
+            s.attempts = 0
+            s.transport = 1
+        },
+        -1 => {
+            s.transport = 0
+            s.blocked = 1
+        },
+        _ => s.attempts += 1,
+    }
+    delay
+}
+
+// Facts from the transport: denial (1), unsupported (2), device failure
+// (4), listener limit (8), explicit end (16). Multiple facts may arrive
+// during the same close. Only unsupported on its own permits fallback.
+// Keep bl_lost's old return convention for existing receiver clients.
+pub fn interrupt_audio(mut s: Listener, serial: u32, facts: u32, offline: u32, jitter: f64) -> i32 {
+    let reason = match facts { 0 => 0u32, 2 => 2u32, _ => 1u32 }
+    let delay = audio_lost(mut s, serial, reason, offline, jitter)
+    // Online events can preempt this watchdog if connectivity returns.
+    if delay == -3 { 30000 } else { delay }
+}
+
+test "media and timer state follow one live connection even when close reasons overlap" {
+    let s = Listener { stations: 2 }
+    assert playback_state(s) == 0
+    let _select = drive(mut s, 5, 1)
+    assert connect_audio(mut s, 3) == 2 && playback_state(s) == 2
+    let serial = s.serial
+    assert pending_open(s, serial) == 1
+    assert audio_ready(mut s, serial) == 1 && pending_open(s, serial) == 0
+    assert playback_state(s) == 3
+    assert interrupt_audio(mut s, serial, 0, 1, 0.0) == 30000 && playback_state(s) == 4
+    assert pending_open(s, serial) == 0 && pending_open(s, s.serial) == 1
+    assert interrupt_audio(mut s, serial, 2, 0, 0.0) == -4
+    let retry = s.serial
+    assert interrupt_audio(mut s, retry, 3, 1, 0.0) == -1 && s.blocked == 1
+    assert pending_open(s, s.serial) == 0
+    let _pause = drive(mut s, 1, 0)
+    assert playback_state(s) == 1
+    for facts in [4u32, 8, 16] {
+        let _resume = drive(mut s, 2, 0)
+        assert connect_audio(mut s, 3) == 2
+        let attempt = s.serial
+        assert interrupt_audio(mut s, attempt, facts, 1, 0.0) == -1
+    }
+}
+
+// Keep media keys on the audible occurrence. A preview needs a separate
+// metadata feed, never a second audio connection. The high word identifies
+// the displayed feed and the low word any additional feed for media keys.
+pub fn watch_handles(s: Listener, suspended: u32) -> u64 {
+    if suspended != 0 || s.deck == 0 { return 0 }
+    let visible = if s.shown <= s.stations { s.shown } else { 0u32 }
+    let media = if s.playing != visible && s.playing <= s.stations { s.playing } else { 0u32 }
+    visible.to_u64() * 4294967296 + media.to_u64()
+}
+
+// Reconcile the actual sockets, not the last requested pair. A request
+// that disconnected can be reopened without disturbing a healthy feed.
+// The first two outputs retire handles; the last two open new ones.
+pub fn subscriptions(s: Listener, suspended: u32, first: u32, second: u32, mut out: [u32]) {
+    if out.len() != 4 { return }
+    let pair = watch_handles(s, suspended)
+    let shown = (pair >> 32).to_u32()
+    let extra = (pair & 4294967295).to_u32()
+    out[0] = if first != shown && first != extra { first } else { 0 }
+    out[1] = if second != shown && second != extra && second != first { second } else { 0 }
+    out[2] = if shown != first && shown != second { shown } else { 0 }
+    out[3] = if extra != first && extra != second { extra } else { 0 }
+}
+
+test "one transport switch reuses the preview feed and drops only the retired station" {
+    let s = Listener { stations: 3 }
+    let feeds = [0u32; 4]
+    assert drive(mut s, 5, 1) == 11
+    assert drive(mut s, 5, 2) == 1
+    subscriptions(s, 0, 1, 0, mut feeds)
+    assert feeds == [0u32, 0, 2, 0]
+    assert drive(mut s, 0, 0) == 27
+    subscriptions(s, 0, 2, 1, mut feeds)
+    assert feeds == [0u32, 1, 0, 0]
+    subscriptions(s, 1, 2, 0, mut feeds)
+    assert feeds == [2u32, 0, 0, 0]
+    subscriptions(s, 0, 0, 0, mut feeds)
+    assert feeds == [0u32, 0, 2, 0]
+    assert drive(mut s, 1, 0) == 3
+    assert drive(mut s, 1, 0) == 3
+}
+
+// A feed can update the deck (1), the OS media session (2), or both.
+// A denial on a preview must never interrupt the other station. Transient
+// failures retain the last good record while native hosts reopen SSE.
+pub fn feed_action(s: Listener, handle: u32, status: u32) -> i32 {
+    if handle == 0 || handle > s.stations || s.deck == 0 { return 0 }
+    let targets = 0i32
+    if handle == s.shown { targets += 1 }
+    if handle == s.playing { targets += 2 }
+    if targets == 0 { return 0 }
+    match status {
+        200 => targets,
+        401 | 403 | 429 => -targets,
+        _ => 2500,
+    }
+}
+
+// Authorization begins only after the host's URL parser canonicalizes
+// scheme and host. 0 unsupported, 1 HTTPS, 2 HTTP. Never relax the origin
+// requirement for loopback: credentials, paths and fragments are forbidden.
+pub fn valid_origin(scheme: u32, loopback: u32, root: u32, extra: u32) -> u32 {
+    if root != 1 || extra != 0 { return 0 }
+    if scheme == 1 || (scheme == 2 && loopback == 1) { 1 } else { 0 }
+}
+
+pub fn optional_login(bytes: [u8]) -> u32 {
+    if bytes.len() > 16384 || !document(bytes) { return 0 }
+    let root = std.json.Cursor.new(bytes)
+    if root.bool_or("login", false) ?? false { 1 } else { 0 }
+}
+
+// The platform keeps its keyring handle and secrets. Compute station
+// handles only after filtering and deduplicating the directory.
+@derive(std.Json)
+priv struct LoginResult {
+    priv ids: Vec<str> = []
+    priv last: str = ""
+    priv sameServer: bool
+    priv sameUser: bool = true
+    priv restoring: bool
+    priv signed: bool
+    priv remember: bool
+    // Linux probes /api/me after opening a public directory. Android
+    // already has the result and filters out MP3-only stations.
+    priv checked: bool = false
+    priv optional: bool = false
+    priv autoplay: bool = false
+}
+
+@derive(std.Json)
+priv struct LoginPlan {
+    priv action: str
+    priv initial: u32 = 0
+    priv forget: bool = false
+    priv reset: bool = false
+    priv identity: bool = false
+    priv store: bool = false
+    priv probe: bool = false
+    priv selection: u32 = 7
+}
+
+priv fn accepted_login(r: LoginResult) -> LoginPlan {
+    if r.ids.is_empty() && (r.signed || r.checked) {
+        return LoginPlan { action: if r.optional && !r.signed { "prompt" } else { "empty" } }
+    }
+    let plan = LoginPlan {
+        action: "accept", forget: !r.sameServer || (!r.restoring && !r.sameUser),
+        reset: !r.restoring, identity: !r.restoring || r.signed,
+        store: r.remember && r.signed, probe: !r.signed && !r.checked,
+        selection: if r.autoplay { 8 } else { 7 },
+    }
+    if !plan.forget && !r.last.is_empty() {
+        for i in 0..r.ids.len() {
+            if r.ids[i] == r.last {
+                plan.initial = i.to_u32() + 1
+                break
+            }
+        }
+    }
+    plan
+}
+
+@derive(std.Json)
+priv struct Arrival {
+    priv plan: LoginPlan
+    priv stations: Vec<Listing> = []
+}
+
+priv fn resource_discovery(status: i32, signed: bool) -> u32 {
+    let challenge = status == -1401
+    let code = if challenge { 401u32 } else if status < 0 && status >= -599 { (-status).to_u32() }
+               else if status == 200 { 200u32 } else { 0u32 }
+    discovery_result(code, if signed { 0 } else { 1 }, if challenge { 1 } else { 0 })
+}
+
+priv fn arrival(bytes: [u8], options: LoginResult, status: i32) -> Option<Arrival> {
+    let r = options.clone()
+    let result = resource_discovery(status, r.signed)
+    if result != 0 && result != 1 && !(r.signed && (result == 3 || result == 4)) { return .None }
+    if r.checked && !r.signed && r.sameServer && r.restoring && (result == 1 || r.optional) {
+        return .Some(Arrival { plan: LoginPlan { action: "restore" } })
+    }
+    if result != 0 {
+        let action = if r.restoring && r.signed { "expired" } else { "prompt" }
+        return .Some(Arrival { plan: LoginPlan { action } })
+    }
+    if bytes.len() > 524288 || !document(bytes) { return .None }
+    let .Some(stations) = listing_rows(bytes, r.checked) ?? .None else { return .None }
+    r.ids.clear()
+    for row in stations { r.ids.push(row.id.clone()) }
+    .Some(Arrival { plan: accepted_login(r), stations })
+}
+
+pub fn directory_arrival(bytes: [u8], options: [u8], status: i32, mut out: [u8]) -> i32 {
+    let prefs = try { std.json.decode_bytes<LoginResult>(options)? } catch { std.json.Bad { .. } => return 0 }
+    let .Some(view) = arrival(bytes, prefs, status) else { return 0 }
+    write_projection(std.json.encode(view), mut out)
+}
+
+test "native discovery resolves a saved handle in the exact directory the device can play" {
+    let rows = r#"[{"id":"a"},{"id":"b","brp":true},{"id":"b","brp":true}]"#
+    let r = LoginResult { sameServer: true, signed: false, restoring: true, remember: false, last: "b", autoplay: true }
+    let .Some(linux) = arrival(rows, r, 200) else {
+        assert false
+        return
+    }
+    assert linux.stations.len() == 2 && linux.plan.initial == 2 && linux.plan.selection == 8
+    r.checked = true
+    let .Some(phone) = arrival(rows, r, 200) else {
+        assert false
+        return
+    }
+    assert phone.stations.len() == 1 && phone.plan.initial == 1
+    let .Some(challenge) = arrival("", r, -1401) else {
+        assert false
+        return
+    }
+    assert challenge.plan.action == "restore"
+    r.sameServer = false
+    let .Some(other) = arrival("", r, -1401) else {
+        assert false
+        return
+    }
+    assert other.plan.action == "prompt" && arrival("", r, -401).is_none()
+    r.signed = true
+    let .Some(expired) = arrival("", r, -403) else {
+        assert false
+        return
+    }
+    assert expired.plan.action == "expired" && arrival("", r, -429).is_none()
+}
+
+test "login resolves saved station against the filtered directory and never saves an empty account" {
+    let r = LoginResult { ids: ["one", "two"], last: "two", sameServer: true, signed: true,
+        restoring: false, remember: true }
+    assert accepted_login(r).initial == 2 && accepted_login(r).store
+    r.sameServer = false
+    assert accepted_login(r).initial == 0 && accepted_login(r).forget
+    r.ids.clear()
+    assert accepted_login(r).action == "empty" && !accepted_login(r).store
+    r.signed = false
+    assert accepted_login(r).probe
+    r.sameServer = true
+    r.sameUser = false
+    r.restoring = true
+    let guest = accepted_login(r)
+    assert !guest.forget && !guest.reset && !guest.identity && !guest.store
+    r.checked = true
+    r.optional = true
+    assert accepted_login(r).action == "prompt" && !accepted_login(r).probe
+}
+
+// The UI displays elapsed and total time as m:ss. Absolute play times
+// still use each platform's local clock and locale.
+@export("bl_stamp")
+pub fn stamp(tick: u64, start: u64, end: u64, mut out: [u8]) -> i32 {
+    write_projection(time_label(tick, start, end), mut out)
+}
+
+priv fn time_label(tick: u64, start: u64, end: u64) -> str {
+    let elapsed = if start < end && start < tick { std.num.min(tick, end) - start } else { 0u64 }
+    let seconds = elapsed / 48000
+    let minutes = seconds / 60
+    let tens = seconds % 60 / 10
+    let units = seconds % 10
+    "$minutes:$tens$units"
+}
+
+test "a preview keeps the live connection and a stale callback cannot restart a stopped station" {
+    let s = Listener { stations: 3 }
+    listener_route(mut s, 2, 1)
+    assert connect_audio(mut s, 3) == 2
+    let first = connection_serial(s)
+    listener_route(mut s, 3, 1)
+    assert watch_handles(s, 0) == 3 * 4294967296 + 2
+    assert feed_action(s, 3, 403) == -1 && feed_action(s, 2, 401) == -2
+    assert feed_action(s, 1, 200) == 0 && feed_action(s, 3, 200) == 1
+    assert audio_ready(mut s, first) == 2
+    assert audio_lost(mut s, first, 0, 0, 0.0) == 50
+    assert audio_ready(mut s, first) == 0 && s.audible == 0
+    let second = connection_serial(s)
+    assert audio_lost(mut s, first, 0, 0, 0.0) == -4
+    assert audio_lost(mut s, second, 1, 1, 0.0) == -1
+    assert s.blocked == 1 && s.transport == 0
+    assert audio_ready(mut s, second) == 0
+    listener_transport(mut s, 1)
+    assert watch_handles(s, 0) == 3 * 4294967296 && watch_handles(s, 1) == 0
+    listener_route(mut s, 0, 0)
+    assert watch_handles(s, 0) == 0
+}
+
+test "only dual transport listeners switch to MP3, and a fresh join prefers BRP again" {
+    let s = Listener { stations: 1 }
+    listener_route(mut s, 1, 1)
+    assert connect_audio(mut s, 2) == 2
+    let serial = s.serial
+    assert audio_lost(mut s, serial, 2, 0, 0.0) == -1
+    assert connect_audio(mut s, 3) == 2
+    serial = s.serial
+    assert audio_lost(mut s, serial, 2, 0, 0.0) == -2
+    assert s.transport == 1
+    serial = s.serial
+    assert audio_lost(mut s, serial, 0, 1, 0.0) == -3 && s.transport == 2
+    assert feed_action(s, 1, 200) == 3 && feed_action(s, 1, 503) == 2500
+}
+
+test "only clean server origins and explicit login offers permit saved identity changes" {
+    assert valid_origin(2, 1, 1, 0) == 1 && valid_origin(2, 0, 1, 0) == 0
+    assert valid_origin(1, 0, 1, 0) == 1 && valid_origin(1, 0, 1, 1) == 0
+    assert valid_origin(1, 0, 0, 0) == 0
+    assert optional_login(r#"{"login":true}"#) == 1
+    assert optional_login(r#"{"login":"true"}"#) == 0
+    let out = [0u8; 20]
+    assert stamp(0, 10, 100, mut out) == 4 && std.text.from_utf8_slice(out[0..4])? == "0:00"
+    assert stamp(900000000, 10, 10 + 48000 * 6001, mut out) == 6
+    assert std.text.from_utf8_slice(out[0..6])? == "100:01"
+}

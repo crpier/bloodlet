@@ -1,0 +1,261 @@
+namespace bloodlet
+
+// Each worker has a JNI local frame until its native method returns.
+// No reference crosses threads or remains in the binding after return.
+priv struct MobileSocket {
+    priv env: jni.JniEnv
+    priv socket: jni.JObject
+    priv buffer: jni.JByteArray
+    priv open: jni.JMethodId
+    priv read: jni.JMethodId
+    priv write: jni.JMethodId
+    priv close: jni.JMethodId
+    priv receiver: jni.JObject
+    priv callback: jni.JMethodId
+}
+
+priv fn bind_socket(env: jni.JniEnv, object: u64, receiver: u64, events: bool) -> u64
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let socket = jni.JObject.from_raw(object)
+    let cls = jni.get_object_class(env, socket)?
+    let target = jni.JObject.from_raw(receiver)
+    let callback = jni.JMethodId.null()
+    if events {
+        callback = jni.get_method_id(env, cls, "push", "([B)Z")?
+    } else if receiver != 0 {
+        callback = jni.get_method_id(env, jni.get_object_class(env, target)?, "pulse", "(DJJ[B)J")?
+    }
+    let binding = MobileSocket {
+        env, socket, receiver: target, callback,
+        open: jni.get_method_id(env, cls, "open", "(Ljava/lang/String;IZI)Z")?,
+        read: jni.get_method_id(env, cls, "read", "([BII)I")?,
+        write: jni.get_method_id(env, cls, "write", "([BII)Z")?,
+        close: jni.get_method_id(env, cls, "close", "()V")?,
+        buffer: jni.new_byte_array(env, 16384)?,
+    }
+    std.hot.box_new<MobileSocket>(move binding)
+}
+
+priv fn take_bytes(env: jni.JniEnv, raw: u64, limit: u64) -> Vec<u8>
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let array = jni.JByteArray.from_raw(raw)
+    let n = jni.get_array_length(env, array)?
+    if n < 0 || n.to_u64() > limit { fail jni.JniError.Failed { code: -1 } }
+    let bytes = Vec.filled<u8>(n.to_u64(), 0)
+    jni.get_byte_array_region(env, array, 0, mut bytes)?
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    bytes
+}
+
+priv struct Arguments {
+    priv origin: Vec<u8>
+    priv route: Vec<u8>
+    priv header: Vec<u8>
+}
+
+priv fn arguments(env: jni.JniEnv, base: u64, path: u64, auth: u64) -> Arguments
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    Arguments {
+        origin: take_bytes(env, base, 270)?,
+        route: take_bytes(env, path, 4096)?,
+        header: take_bytes(env, auth, 8192)?,
+    }
+}
+
+// Socket callbacks are synchronous. Long-lived SSE and control calls
+// explicitly release each message array before reading another record.
+priv fn connect_mobile(b: MobileSocket, host: str, port: u16, tls: u32, ms: u32) -> bool
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let name = jni.new_string_utf(b.env, host)?
+    let ok = jni.call_boolean_method_a(b.env, b.socket, b.open, [
+        jni.JValue.from_obj(name.as_object()), jni.JValue.from_i32(port.to_i32()),
+        jni.JValue.from_bool(tls != 0), jni.JValue.from_i32(ms.to_i32())])?
+    ok && !jni.exception_check(b.env)?
+}
+
+@export("bl_socket_open")
+pub fn open_mobile(owner: u64, host: [u8], port: u16, tls: u32, ms: u32) -> u64 {
+    let name = std.text.from_utf8_slice(host) ?? return 0
+    let .Some(b) = std.hot.try_box_take<MobileSocket>(owner) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { jni.JniCall } { connect_mobile(b, name, port, tls, ms) ?? false } }
+    std.hot.box_put<MobileSocket>(owner, move b)
+    if ok { owner } else { 0 }
+}
+
+priv fn transfer_args(b: MobileSocket, size: u64, ms: u32) -> [jni.JValue; 3] {
+    [jni.JValue.from_obj(b.buffer.as_object()), jni.JValue.from_i32(size.to_i32()), jni.JValue.from_i32(ms.to_i32())]
+}
+
+priv fn read_mobile(b: MobileSocket, mut out: [u8], ms: u32) -> i32
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    if out.len() > 16384 { return -1 }
+    let n = jni.call_int_method_a(b.env, b.socket, b.read, transfer_args(b, out.len(), ms))?
+    if jni.exception_check(b.env)? || n > out.len().to_i32() { return -1 }
+    if n > 0 { jni.get_byte_array_region(b.env, b.buffer, 0, mut out[0..n.to_u64()])? }
+    n
+}
+
+@export("bl_socket_read")
+pub fn mobile_read(owner: u64, mut out: [u8], ms: u32) -> i32 {
+    let .Some(b) = std.hot.try_box_take<MobileSocket>(owner) else { return -1 }
+    let n = provide { std.Unsafe } { provide { jni.JniCall } { read_mobile(b, mut out, ms) ?? -1 } }
+    std.hot.box_put<MobileSocket>(owner, move b)
+    n
+}
+
+priv fn write_mobile(b: MobileSocket, data: [u8], ms: u32) -> bool
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    if data.len() > 16384 { return false }
+    jni.set_byte_array_region(b.env, b.buffer, 0, data)?
+    if jni.exception_check(b.env)? { return false }
+    let ok = jni.call_boolean_method_a(b.env, b.socket, b.write, transfer_args(b, data.len(), ms))?
+    ok && !jni.exception_check(b.env)?
+}
+
+@export("bl_socket_write")
+pub fn mobile_write(owner: u64, data: [u8], ms: u32) -> i32 {
+    let .Some(b) = std.hot.try_box_take<MobileSocket>(owner) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { jni.JniCall } { write_mobile(b, data, ms) ?? false } }
+    std.hot.box_put<MobileSocket>(owner, move b)
+    if ok { 1 } else { 0 }
+}
+
+@export("bl_socket_close")
+pub fn mobile_close(owner: u64) {
+    let .Some(b) = std.hot.try_box_take<MobileSocket>(owner) else { return }
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        if !(jni.exception_check(b.env) ?? true) {
+            jni.call_void_method_a(b.env, b.socket, b.close, []) ?? ()
+        }
+    } }
+    std.hot.box_put<MobileSocket>(owner, move b)
+}
+
+priv fn mobile_message(b: MobileSocket, data: [u8]) -> jni.JObject
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    if data.is_empty() { return jni.JObject.null() }
+    let array = jni.new_byte_array(b.env, data.len().to_i32())?
+    jni.set_byte_array_region(b.env, array, 0, data)?
+    if jni.exception_check(b.env)? { fail jni.JniError.PendingException }
+    array.as_object()
+}
+
+priv fn push_mobile(b: MobileSocket, data: [u8]) -> bool
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let array = mobile_message(b, data)?
+    let result = jni.call_boolean_method_a(b.env, b.socket, b.callback, [jni.JValue.from_obj(array)])?
+    jni.delete_local_ref(b.env, jni.LocalRef.from_raw(array.raw()))?
+    result && !jni.exception_check(b.env)?
+}
+
+@export("bl_push")
+pub fn mobile_push(owner: u64, data: [u8]) -> u32 {
+    let .Some(b) = std.hot.try_box_take<MobileSocket>(owner) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { jni.JniCall } { push_mobile(b, data) ?? false } }
+    std.hot.box_put<MobileSocket>(owner, move b)
+    if ok { 1 } else { 0 }
+}
+
+priv fn pulse_mobile(b: MobileSocket, offset: f64, revision: u64, until: u64, session: [u8]) -> u64
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let array = mobile_message(b, session)?
+    let tick = jni.call_long_method_a(b.env, b.receiver, b.callback, [
+        jni.JValue.from_f64(offset), jni.JValue.from_i64(revision.to_i64()),
+        jni.JValue.from_i64(until.to_i64()), jni.JValue.from_obj(array)])?
+    jni.delete_local_ref(b.env, jni.LocalRef.from_raw(array.raw()))?
+    if tick <= 0 || jni.exception_check(b.env)? { 0 } else { tick.to_u64() }
+}
+
+@export("bl_pulse")
+pub fn mobile_pulse(owner: u64, offset: f64, revision: u64, until: u64, session: [u8]) -> u64 {
+    let .Some(b) = std.hot.try_box_take<MobileSocket>(owner) else { return 0 }
+    let tick = provide { std.Unsafe } { provide { jni.JniCall } { pulse_mobile(b, offset, revision, until, session) ?? 0 } }
+    std.hot.box_put<MobileSocket>(owner, move b)
+    tick
+}
+
+@export("Java_org_bloodlet_radio_Core_control")
+pub fn mobile_control(raw: u64, instance: u64, base: u64, station: u64, auth: u64, sink: u64, socket: u64) -> u32 {
+    let _ = instance
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let a = arguments(env, base, station, auth) ?? return 0
+        let binding = bind_socket(env, socket, sink, false) ?? return 0
+        defer std.hot.box_drop<MobileSocket>(binding)
+        control_socket(binding, binding, 2, a.origin, a.route, a.header)
+    } }
+}
+
+@export("Java_org_bloodlet_radio_Core_events")
+pub fn mobile_events(raw: u64, instance: u64, base: u64, station: u64, auth: u64, socket: u64) -> i32 {
+    let _ = instance
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let a = arguments(env, base, station, auth) ?? return 0
+        let binding = bind_socket(env, socket, 0, true) ?? return 0
+        defer std.hot.box_drop<MobileSocket>(binding)
+        let result = live_stream(binding, binding, 1, a.origin, a.route, a.header)
+        if result < 0 { -result } else { 0 }
+    } }
+}
+
+// The drawer supplies a station ID for snapshots. Both image queues
+// supply a path from a validated schedule.
+priv fn mobile_route(input: [u8], picture: bool) -> str {
+    let value = std.text.from_utf8_slice(input) ?? return ""
+    if picture {
+        if !value.starts_with("/api/stations/") { return "" }
+        let end = value.find_from("/", 14) ?? return ""
+        if !artwork_path(value[14..end], value) || path_limit(input) == 0 { return "" }
+        return value
+    }
+    if !slug(value, 128) { return "" }
+    "/api/stations/$value/now?schedule=1"
+}
+
+// The request owns its bounded scratch allocation. Release it before
+// BitmapFactory starts decoding; the Java array contains only bytes read.
+@export("Java_org_bloodlet_radio_Core_resource")
+pub fn java_resource(raw: u64, instance: u64, base: u64, key: u64, auth: u64, socket: u64, picture: u8) -> u64 {
+    let _ = instance
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let a = arguments(env, base, key, auth) ?? return 0
+        let route = mobile_route(a.route, picture != 0)
+        if route.is_empty() { return 0 }
+        let binding = bind_socket(env, socket, 0, false) ?? return 0
+        defer std.hot.box_drop<MobileSocket>(binding)
+        let data: Vec<u8> = []
+        let n = provide { Wire, Channel, std.sys.Clock.Live } {
+            owned_resource(binding, a.origin, route, a.header, mut data)
+        }
+        if n <= 0 || n.to_u64() > data.len() || (jni.exception_check(env) ?? true) { return 0 }
+        java_bytes(env, data[0..n.to_u64()]) ?? 0
+    } }
+}
+
+test "snapshot and image workers cannot request each other's routes" {
+    assert mobile_route("sample", false) == "/api/stations/sample/now?schedule=1"
+    assert mobile_route("sample/now", false).is_empty()
+    assert mobile_route("/api/stations/sample/art/cover", true) == "/api/stations/sample/art/cover"
+    for path in ["/api/stations", "/api/me", "/api/stations/art/now?schedule=1", "/api/stations/a/art/../me"] {
+        assert mobile_route(path, true).is_empty()
+    }
+}
+
+@export("bl_mobile_fetch")
+pub fn mobile_fetch(raw: u64, base: u64, station: u64, auth: u64, socket: u64, args: u64,
+                    mut cue: [u8], mut music: [u8]) -> i32 {
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let a = arguments(env, base, station, auth) ?? return 0
+        let request = take_bytes(env, args, 193) ?? return 0
+        if request.is_empty() { return 0 }
+        let end = 1 + request[0].to_u64()
+        if end >= request.len() { return 0 }
+        let binding = bind_socket(env, socket, 0, false) ?? return 0
+        defer std.hot.box_drop<MobileSocket>(binding)
+        let bytes = request.view_of()
+        fetch_music(binding, a.origin, a.route, a.header, bytes[1..end], bytes[end..bytes.len()], mut cue, mut music)
+    } }
+}

@@ -1,6 +1,6 @@
 import {argon2id} from "@noble/hashes/argon2.js";
 import {hexToBytes} from "@noble/hashes/utils.js";
-import {clock, type Spec} from "./station";
+import {type Spec} from "./station";
 
 export type User={name:string;groups:string[];limit:number;salt:string;hash:string};
 // Grants and disabled accounts use stable Blood IDs. Login names can change.
@@ -22,19 +22,6 @@ export type Release={
 export const challenge=()=>new Response(null,{status:401,headers:{
   "WWW-Authenticate":'Basic realm="Bloodlet", charset="UTF-8"',"Cache-Control":"no-store"}});
 export const forbidden=()=>new Response(null,{status:403,headers:{"Cache-Control":"no-store"}});
-
-export function permits(policy:Release,user:User|undefined,permission:string,id?:string) {
-  if (!user) return false;
-  return policy.grants.some(g=>
-    (g.user===user.name || !!g.group && user.groups.includes(g.group)) &&
-    (g.server || !!id && g.stations?.includes(id)) &&
-    policy.roles.some(r=>r.name===g.role && r.permissions.includes(permission)));
-}
-
-export function listen(policy:Release,user:User|undefined,spec:Spec) {
-  const access=["restricted","authenticated","public"].indexOf(spec.access);
-  return clock.bl_listen(BigInt(access),user?1n:0n,permits(policy,user,"listen",spec.id)?1n:0n)===1n;
-}
 
 // The coordinator owns the throttle and positive cache. Re-evaluate policy
 // on every request. Never retain Basic headers, passwords or IP addresses.

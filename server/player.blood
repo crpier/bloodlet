@@ -1,17 +1,21 @@
 namespace bloodlet
 
-// Accessible DOM surface. The browser host binds its audio and network
-// objects once; track updates never recreate the media element.
-@export("bl_layout")
-pub fn layout(mut out: [u8]) -> u64 {
-    let markup = r#"<header>
+// The coordinator and the legacy layout export share these fragments.
+// The listener page never receives a hidden account editor or logout form.
+priv fn site_header() -> str {
+    r#"<header>
   <a class="brand" href="/" aria-label="Bloodlet stations"><svg viewBox="0 0 36 42" aria-hidden="true"><path fill="currentColor" d="M18 1C14 9 2 17 2 26a16 16 0 0 0 32 0C34 17 22 9 18 1Z"/><path d="M9 25v3m6-9v14m6-17v13m6-6v4" stroke="var(--base)" stroke-width="3" stroke-linecap="round"/></svg>bloodlet</a>
   <nav id="account"><a href="/" id="browse" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>Stations</a><!--account--></nav>
-  <form id="logout" method="post" action="/admin/logout" hidden><button type="submit">Sign out</button></form>
-</header>
-<main>
-  <!--directory-->
-  <section id="console" hidden>
+"#
+}
+
+priv fn console_form() -> str {
+    r#"  <form id="logout" method="post" action="/admin/logout" hidden><button type="submit">Sign out</button></form>
+"#
+}
+
+priv fn console_layout() -> str {
+    r#"  <section id="console" hidden>
     <div class="section-title"><h1>On air</h1><button id="refresh">Refresh</button></div>
     <p id="totals" role="status"></p>
     <h2>Stations</h2><ul id="health"></ul>
@@ -30,7 +34,11 @@ pub fn layout(mut out: [u8]) -> u64 {
       </form>
     </dialog>
   </section>
-  <a id="listening" hidden>
+"#
+}
+
+priv fn player_layout() -> str {
+    r#"  <a id="listening" hidden>
     <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10v4m4-8v12m4-15v18m4-14v10m4-7v4"/></svg>
     <span></span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
   </a>
@@ -107,17 +115,15 @@ pub fn layout(mut out: [u8]) -> u64 {
       <button id="close-art" aria-label="Close artwork" autofocus><svg viewBox="0 0 24 24"><path d="M5 5l14 14m0-14L5 19"/></svg></button>
     </div>
   </dialog>
-</main>"#
-    if out.len() < markup.len() { return 0 }
-    for i in 0u64..markup.len() { out[i] = markup.byte(i) }
-    markup.len()
+"#
 }
 
-@export("bl_progress")
-pub fn progress(now: u64, start: u64, end: u64) -> u64 {
-    if now <= start || end <= start { return 0 }
-    if now >= end { return 10000 }
-    (now - start) * 10000 / (end - start)
+@export("bl_layout")
+pub fn layout(mut out: [u8]) -> u64 {
+    let markup = "${site_header()}${console_form()}</header>\n<main>\n  <!--directory-->\n${console_layout()}${player_layout()}</main>"
+    if out.len() < markup.len() { return 0 }
+    for i in 0..markup.len() { out[i] = markup.byte(i) }
+    markup.len()
 }
 
 // Preserve the per-packet ABI for open directory tabs that loaded the earlier

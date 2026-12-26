@@ -1,0 +1,386 @@
+namespace bloodlet
+
+// The main context owns a single listener. Timers, job replies and window
+// requests all enter it through the same generation-checked handle.
+priv struct Runtime {
+    priv owner: u64 = 0
+    priv desktop: Desktop
+    priv workers: Workers
+    priv state: DesktopEffects = DesktopEffects {}
+    priv endpoint: Endpoint = Endpoint {}
+    priv candidate: Endpoint = Endpoint {}
+    priv directory: u64 = 0
+    priv probe: u64 = 0
+    priv secret: u64 = 0
+    priv feeds: Map<u32, u64> = Map.new()
+    priv pending: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv images: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    priv timers: Map<u32, u32> = Map.new()
+    priv stream: LiveStream = LiveStream {}
+    priv bus: u64 = 0
+    priv style: DesktopStyle = DesktopStyle {}
+    priv panel: PanelHost = PanelHost {}
+}
+
+priv struct LiveStream {
+    priv token: u64 = 0
+    priv audio: u64 = 0
+    priv device: Device = Device {}
+    priv station: str = ""
+    priv offset: i64 = 0
+    priv brp: bool = false
+    priv ready: bool = false
+    priv failure: i32 = -1
+}
+
+priv extern service Linux {
+    fn update(bus: u64, state: u32, volume: u32, title: std.ffi.CStr, artist: std.ffi.CStr,
+              station: std.ffi.CStr) = "bl_host_update"
+    fn warn(message: std.ffi.CStr) = "bl_host_warn"
+    fn query() -> u64 = "bl_host_query"
+    fn terminate(query: u64) = "g_subprocess_force_exit"
+    fn communicate(query: u64, input: u64, cancel: u64, callback: u64, owner: u64) = "g_subprocess_communicate_utf8_async"
+    fn random() -> f64 = "g_random_double"
+    fn date(year: i32, month: i32, day: i32, hour: i32, minute: i32, second: f64) -> u64 = "g_date_time_new_local"
+    fn unix(date: u64) -> i64 = "g_date_time_to_unix"
+    fn free(date: u64) = "g_date_time_unref"
+    fn shutdown(fd: i32, mode: i32) -> i32 = "shutdown"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn spawn(socket: i32, memory: i32, capture: std.ffi.CStr) -> i32 = "bl_host_spawn"
+    fn watch(fd: i32, mask: i32, callback: u64, owner: u64) -> u32 = "g_unix_fd_add"
+    fn child(pid: i32, callback: u64, owner: u64) -> u32 = "g_child_watch_add"
+    fn reap(pid: i32) = "g_spawn_close_pid"
+    fn copy(address: u64, bytes: [u8]) -> u64 = "memcpy"
+}
+
+priv const OPEN_TIMER: u32 = 1
+priv const DEVICE_TIMER: u32 = 2
+priv const OUTPUT_TIMER: u32 = 3
+priv const GRANT_TIMER: u32 = 4
+priv const READ_TIMER: u32 = 5
+priv const FAILURE_TIMER: u32 = 6
+priv const KEY_TIMER: u32 = 7
+priv const FEED_TIMER: u32 = 100
+
+@derive(Copy)
+priv struct Alarm { priv owner: u64, priv kind: u32 }
+
+priv fn disarm(mut a: Runtime, kind: u32) needs { Dispatch } {
+    if a.timers.remove(kind) is .Some(id) { let _ = Dispatch.remove(id) }
+}
+
+priv fn arm(mut a: Runtime, kind: u32, ms: u32) needs { Dispatch } {
+    disarm(mut a, kind)
+    let handle = std.hot.box_new<Alarm>(Alarm { owner: a.owner, kind })
+    let id = Dispatch.timer(0, ms, a.workers.callbacks.timer, handle, a.workers.callbacks.free)
+    a.timers.insert(kind, id)
+}
+
+@export("bl_alarm_free")
+pub fn alarm_free(id: u64) { let _ = std.hot.try_box_drop<Alarm>(id) }
+
+priv fn stop_stream(mut a: Runtime) needs { Dispatch, Wire, Linux, Pipe, Mpeg } {
+    for kind in OPEN_TIMER..=FAILURE_TIMER { disarm(mut a, kind) }
+    cancel_job(a.stream.token)
+    if a.stream.audio != 0 {
+        pipe_close(mut a.stream.device)
+        stream_close(a.stream.audio)
+    }
+    a.stream = LiveStream {}
+}
+
+priv fn fail_stream(mut a: Runtime, code: i32) needs { Dispatch } {
+    if a.stream.failure >= 0 { return }
+    a.stream.failure = code
+    arm(mut a, FAILURE_TIMER, 0)
+}
+
+priv fn start_stream(mut a: Runtime, station: str, brp: bool) needs { Dispatch, Linux, Wire, Pipe, Mpeg } {
+    let token = Wire.cancel_new()
+    a.stream = LiveStream { token, station: station.clone(), brp, audio: stream_new(bit(brp)) }
+    if a.stream.audio == 0 { return fail_stream(mut a, 2) }
+    if !pipe_open(mut a.stream.device, a.state.volume) { return fail_stream(mut a, 4) }
+    arm(mut a, DEVICE_TIMER, 4000)
+    arm(mut a, OUTPUT_TIMER, 100)
+    if brp { arm(mut a, GRANT_TIMER, timeout_budget(1, 0)) }
+    let slot = DestinationSlot { owner: a.owner, token, event: if brp { CONTROL_JOB } else { MP3_JOB } }
+    if !submit_job(mut a.workers, Work { slot, endpoint: a.endpoint.clone(), path: station.clone() }) {
+        fail_stream(mut a, 0)
+    }
+}
+
+priv fn stream_reply(mut a: Runtime, r: Reply) -> bool needs { Dispatch, Wire, Linux, Pipe, Mpeg, Opus } {
+    let token = r.slot.token
+    if token != a.stream.token || a.stream.failure >= 0 || a.stream.audio == 0 { return false }
+    let event = if r.slot.event == MP3_JOB { 4u32 } else { r.slot.event - GRANT_DATA }
+    // The control worker cancels any in-flight GET before posting its
+    // close code. Only that close may decide whether to reconnect.
+    if event != 4 && Wire.cancelled(token) != 0 { return false }
+    let plan = StreamPlan {}
+    stream_event(a.stream.audio, event, r.code.to_u32(), r.offset, r.revision, r.until,
+        r.header, r.data, a.stream.device, boottime(), mut plan)
+    if plan.failure >= 0 {
+        fail_stream(mut a, plan.failure)
+        return false
+    }
+    a.stream.offset = plan.offset.to_i64()
+    if plan.ready != 0 { a.stream.ready = true }
+    if plan.request != 0 {
+        disarm(mut a, GRANT_TIMER)
+        if plan.delay > 0 {
+            arm(mut a, READ_TIMER, plan.delay)
+        } else {
+            let n = 0u64
+            while n < plan.query.len() && plan.query[n] != 0 { n += 1 }
+            let job = Work {
+                slot: DestinationSlot { owner: a.owner, token, event: MUSIC_JOB },
+                endpoint: a.endpoint.clone(), path: a.stream.station.clone(),
+                session: std.text.from_utf8_slice(plan.session[0..plan.length.to_u64()]) ?? "",
+                query: std.text.from_utf8_slice(plan.query[0..n]) ?? "",
+            }
+            if !submit_job(mut a.workers, move job) { fail_stream(mut a, 0) }
+        }
+    }
+    plan.ready != 0
+}
+
+priv fn stop_feed(mut a: Runtime, id: u32) needs { Wire, Dispatch } {
+    if id == 0 { return }
+    disarm(mut a, FEED_TIMER + id)
+    if a.feeds.remove(id) is .Some(token) { cancel_job(token) }
+}
+
+priv fn clear_account(mut a: Runtime) needs { Wire, Dispatch } {
+    cancel_job(a.probe)
+    a.probe = 0
+    for id in a.feeds.keys_view() {
+        disarm_feed(mut a.timers, id)
+        cancel_job(a.feeds.get(id) ?? 0)
+    }
+    a.feeds.clear()
+    a.pending.for_each { _, token => cancel_job(token) }
+    a.pending = std.BTreeMap.new()
+    a.images = std.BTreeMap.new()
+    a.endpoint = Endpoint {}
+}
+
+priv fn disarm_feed(mut timers: Map<u32, u32>, id: u32) needs { Dispatch } {
+    if timers.remove(FEED_TIMER + id) is .Some(source) { let _ = Dispatch.remove(source) }
+}
+
+priv fn request(mut a: Runtime, event: u32, value: u32, endpoint: Endpoint, path: str, password: str = "") -> u64
+    needs { Dispatch, Wire } {
+    let slot = DestinationSlot { owner: a.owner, token: Wire.cancel_new(), event, value }
+    let work = Work { slot, path: path.clone(), endpoint: endpoint.clone(), password: password.clone() }
+    if !submit_job(mut a.workers, move work) {
+        // A refused job follows the ordinary asynchronous failure path.
+        let _ = Dispatch.ref(slot.token)
+        a.workers.pending[lane(event)] += 1
+        post_reply(a.workers.callbacks.receive, Reply { slot, path: path.clone() })
+    }
+    slot.token
+}
+
+priv fn authorization(name: str, password: str) -> str {
+    if name.contains("\0") || password.contains("\0") { return "" }
+    let out = [0u8; 8192]
+    let n = make_basic(name, password, mut out)
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+priv fn sync_media(a: Runtime) needs { Linux, std.mem.Arena } {
+    if a.bus == 0 { return }
+    let label = desktop_label(a.desktop)
+    let title = std.ffi.CStr.from_str(label.title) ?? return
+    let artist = std.ffi.CStr.from_str(label.artist) ?? return
+    let station = std.ffi.CStr.from_str(label.station) ?? return
+    Linux.update(a.bus, a.state.playback, a.state.volume, title, artist, station)
+}
+
+priv fn apply_jobs(mut a: Runtime, e: DesktopEffects, art: CoverChanges, value: u32, password: str)
+    needs { Linux, Dispatch, Wire, std.mem.Arena, Pipe, Mpeg } {
+    if e.stop != 0 { stop_stream(mut a) }
+    if e.reset != 0 { clear_account(mut a) }
+    if e.accept != 0 { a.endpoint = std.mem.replace(mut a.candidate, Endpoint {}) }
+    if e.save == 2 { Linux.warn(c"Could not save listener preferences") }
+    if e.directory != 0 {
+        if a.desktop.login is .Some(login) {
+            let endpoint = Endpoint { origin: login.server.clone(), auth: authorization(login.username, password) }
+            let pass = if e.retain != 0 { password.clone() } else { "" }
+            a.directory = request(mut a, DIRECTORY_JOB, 0, endpoint, "/api/stations", pass)
+            a.candidate = endpoint
+        }
+    }
+    if e.key != 0 {
+        let origin = a.desktop.prefs.server.clone()
+        let user = a.desktop.prefs.username.clone()
+        a.secret = request(mut a, SECRET_JOB, e.key - 1, Endpoint { origin }, user, password)
+        arm(mut a, KEY_TIMER, 20000)
+    }
+    if e.probe != 0 {
+        let endpoint = a.endpoint.clone()
+        a.probe = request(mut a, IDENTITY_JOB, 0, endpoint, "/api/me")
+    }
+    if e.delay >= 0 {
+        if e.delay > 0 { arm(mut a, OPEN_TIMER, e.delay.to_u32()) }
+        else { open_selected(mut a) }
+    }
+    if a.stream.audio != 0 { pipe_gain(a.stream.device, e.volume) }
+    for id in [e.drop1, e.drop2] { stop_feed(mut a, id) }
+    for id in [e.add1, e.add2] {
+        if id == 0 { continue }
+        let station = a.desktop.rows[id.to_u64() - 1].id.clone()
+        let endpoint = a.endpoint.clone()
+        let token = request(mut a, FEED_JOB, id, endpoint, station)
+        a.feeds.insert(id, token)
+    }
+    if e.retry > 0 { arm(mut a, FEED_TIMER + value, e.retry.to_u32()) }
+    for path in art.cancel {
+        if a.pending.remove(path) is .Some(token) { cancel_job(token) }
+    }
+    for path in art.remove { let _ = a.images.remove(path) }
+    for path in art.fetch {
+        let endpoint = a.endpoint.clone()
+        let token = request(mut a, COVER_JOB, 0, endpoint, path)
+        a.pending.insert(path.clone(), token)
+    }
+    if e.media != 0 { sync_media(a) }
+}
+
+priv fn open_selected(mut a: Runtime) needs { Dispatch, Linux, Wire, Pipe, Mpeg } {
+    let id = a.desktop.player.playing
+    if id == 0 || a.stream.token != 0 { return }
+    let station = a.desktop.rows[id.to_u64() - 1].id.clone()
+    let brp = a.state.protocol == 2
+    start_stream(mut a, station, brp)
+}
+
+priv fn perform(mut a: Runtime, kind: u32, value: u32 = 0, status: i32 = 0, data: [u8] = "",
+                password: str = "", number: f64 = 0.0, extra: u64 = 0)
+    needs { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg } {
+    let e = DesktopEffects {}
+    let now = boottime()
+    if kind == 0 || kind == 1 {
+        if kind == 1 || a.desktop.prefs.remember {
+            let origin = if kind == 1 { canonical_origin(data) } else { canonical_origin(a.desktop.prefs.server) }
+            transition(mut a.desktop, mut e, 1, 0, if kind == 0 { 1 } else { 0 }, origin, number, extra, now)
+        }
+    } else {
+        let result = status
+        if kind == 2 { result = bit(!authorization(std.text.from_utf8_slice(data) ?? "", password).is_empty()).to_i32() }
+        if kind == 12 { result = bit(a.stream.token != 0).to_i32() }
+        transition(mut a.desktop, mut e, kind, value, result, data, number, extra, now)
+    }
+    let art = reconcile_artwork(mut a.desktop)
+    publish_state(a.desktop, mut e)
+    if e.save != 0 {
+        a.desktop.prefs.volume = a.desktop.player.volume
+        a.desktop.prefs.unmuted = a.desktop.player.unmuted
+        if !persist(a.desktop.path, a.desktop.prefs) { e.save = 2 }
+    }
+    a.state = e.clone()
+    apply_jobs(mut a, e, art, value, password)
+    if e.repaint != 0 { changed_panel(mut a) }
+}
+
+priv fn deliver(mut a: Runtime, move r: Reply)
+    needs { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg, Opus } {
+    let token = r.slot.token
+    let event = r.slot.event
+    let value = r.slot.value
+    match event {
+        DIRECTORY_JOB if token == a.directory => {
+            a.directory = 0
+            Wire.unref(token)
+            perform(mut a, event, 0, r.code, r.data, r.password)
+            a.candidate = Endpoint {}
+        },
+        SECRET_JOB if token == a.secret => {
+            a.secret = 0
+            Wire.unref(token)
+            disarm(mut a, KEY_TIMER)
+            perform(mut a, event, value, r.code, "", r.password)
+        },
+        IDENTITY_JOB if token == a.probe => {
+            a.probe = 0
+            Wire.unref(token)
+            perform(mut a, event, 0, r.code, r.data)
+        },
+        FEED_DATA | FEED_JOB => {
+            if (a.feeds.get(value) ?? 0) == token { perform(mut a, event, value, r.code, r.data) }
+        },
+        COVER_JOB => {
+            if (a.pending.get_cloned(r.path) ?? 0) != token { return }
+            let _ = a.pending.remove(r.path)
+            Wire.unref(token)
+            if r.code == 200 { a.images.insert(r.path.clone(), r.data) }
+            perform(mut a, event, 0, r.code, r.path)
+        },
+        GRANT_DATA | MUSIC_JOB | MP3_DATA | MP3_JOB | CONTROL_JOB => {
+            if stream_reply(mut a, r) {
+                let serial = a.state.serial
+                perform(mut a, 14, serial)
+            }
+        },
+        _ => (),
+    }
+}
+
+@export("bl_job_done")
+pub fn job_done(handle: u64) -> i32 {
+    let .Some(r) = std.hot.try_box_into_inner<Reply>(handle) else { return 0 }
+    let owner = r.slot.owner
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else {
+        provide { Dispatch, Wire } { release_reply(r) }
+        return 0
+    }
+    provide { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg, Opus } {
+        consume_reply(mut a.workers, r)
+        deliver(mut a, move r)
+    }
+    std.hot.box_put<Runtime>(owner, move a)
+    0
+}
+
+priv fn timer_event(mut a: Runtime, kind: u32)
+    needs { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg, Opus } {
+    let serial = a.state.serial
+    match kind {
+        OPEN_TIMER => open_selected(mut a),
+        DEVICE_TIMER | OUTPUT_TIMER => {
+            let code = pipe_status(a.stream.device, kind == DEVICE_TIMER)
+            if code >= 0 { fail_stream(mut a, code) }
+            else if kind == OUTPUT_TIMER { arm(mut a, OUTPUT_TIMER, 100) }
+        },
+        GRANT_TIMER => fail_stream(mut a, 0),
+        READ_TIMER => {
+            let slot = DestinationSlot { owner: a.owner, token: a.stream.token, event: GRANT_DATA + 1 }
+            let _ = stream_reply(mut a, Reply { slot })
+        },
+        FAILURE_TIMER => {
+            let reason = a.stream.failure
+            let offline = bit(Wire.available(Wire.monitor()) == 0)
+            perform(mut a, 15, serial, reason, "", "", Linux.random(), offline.to_u64())
+        },
+        KEY_TIMER => if a.secret != 0 { Wire.cancel(a.secret) },
+        id if id >= FEED_TIMER => perform(mut a, 18, id - FEED_TIMER),
+        _ => panel_timer(mut a, kind),
+    }
+}
+
+@export("bl_alarm")
+pub fn alarm_event(id: u64) -> i32 {
+    let .Some(timer) = std.hot.try_box_into_inner<Alarm>(id) else { return 0 }
+    let .Some(a) = std.hot.try_box_take<Runtime>(timer.owner) else { return 0 }
+    let _ = a.timers.remove(timer.kind)
+    if timer.kind >= STYLE_RELOAD && timer.kind <= STYLE_TIMEOUT {
+        provide { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, DBus, std.sys.Host, Pipe, Mpeg } {
+            style_timer(mut a, timer.kind)
+        }
+    } else {
+        provide { Linux, Dispatch, Wire, Environment, std.mem.Arena, LocalChannel, Pipe, Mpeg, Opus } { timer_event(mut a, timer.kind) }
+    }
+    std.hot.box_put<Runtime>(timer.owner, move a)
+    0
+}

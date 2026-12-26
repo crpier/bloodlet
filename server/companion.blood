@@ -1,0 +1,94 @@
+namespace bloodlet
+
+// Offline conversion of an indexed MPEG frame stream. Its timeline already
+// includes the MP3 codec's leading delay and final padding. No gapless tags
+// are passed to FFmpeg. Keep both conversions on the same local input.
+priv fn source_command(path: str) -> std.sys.Command {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.env = .Some([])
+    cmd.args = [
+        "-nostdin", "-v", "error", "-xerror", "-threads", "1",
+        "-protocol_whitelist", "file", "-f", "mp3", "-i", path.clone(), "-map", "0:a:0",
+    ]
+    cmd
+}
+
+priv fn convert(cmd: std.sys.Command, limit: u64) -> Vec<u8>
+    needs { std.sys.Process } fails { InvalidConfig, std.sys.IoError } {
+    let output = std.sys.run_bytes(cmd, limit)?
+    if output.truncated { fail InvalidConfig { message: "FFmpeg exceeded the expected output length" } }
+    let success = std.sys.Exit.Code { code: 0 }
+    if output.status != success {
+        let detail = std.text.from_utf8_slice(output.stderr) ?? ""
+        fail InvalidConfig { message: "FFmpeg failed: $detail" }
+    }
+    output.stdout
+}
+
+priv fn measure_file(path: str, duration: u64) -> str
+    needs { std.sys.Process } fails { InvalidConfig, std.sys.IoError } {
+    let cmd = source_command(path)
+    for arg in ["-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"] {
+        cmd.args.push(arg.clone())
+    }
+    // At 8 kHz mono each 16-bit sample spans six ticks. Allow for
+    // resampler rounding; envelope checks the actual sample count.
+    let pcm = convert(cmd, (duration + 2) / 3 + 64000)?
+    envelope(pcm, duration)?
+}
+
+priv fn opus_command(path: str, duration: u64) -> std.sys.Command {
+    let cmd = source_command(path)
+    let filters: Vec<str> = [
+        "aresample=48000:resampler=soxr:precision=28", "adelay=0S:all=1",
+        "apad=whole_len=$duration", "atrim=end_sample=$duration",
+    ]
+    cmd.args.push("-af")
+    cmd.args.push(std.text.join(filters, ","))
+    for arg in ["-ac", "2", "-c:a", "libopus", "-b:a", "160k", "-vbr", "off",
+                "-frame_duration", "20", "-threads", "1", "-f", "data", "pipe:1"] {
+        cmd.args.push(arg.clone())
+    }
+    cmd
+}
+
+priv fn companion_size(duration: u64) -> u64 fails { InvalidConfig } {
+    if duration == 0 || duration > 9007199254740991 {
+        fail InvalidConfig { message: "Invalid recording duration" }
+    }
+    let size = opus_size(duration)
+    if size > 64 * 1024 * 1024 {
+        fail InvalidConfig { message: "Opus companion exceeds the 64 MiB import limit" }
+    }
+    size
+}
+
+// Publish nothing on stdout until both conversions succeed. The fixed
+// 192-byte base64 waveform is followed by the raw 400-byte packet stream.
+priv fn write_companion(path: str, duration: u64)
+    needs { std.sys.Process, std.sys.Stdio } fails { InvalidConfig, std.sys.IoError } {
+    let expected = companion_size(duration)?
+    let levels = measure_file(path, duration)?
+    let packets = convert(opus_command(path, duration), expected)?
+    if levels.len() != 192 || packets.len() != expected {
+        fail InvalidConfig { message: "Opus length mismatch" }
+    }
+    std.sys.Stdio.write_out(levels)?
+    std.sys.Stdio.write_out(packets)?
+}
+
+test "native companion command preserves the MPEG timeline and bounds codec output" {
+    let cmd = opus_command("two words.mp3", 48001)
+    assert cmd.args.contains("two words.mp3")
+    assert cmd.args.contains("aresample=48000:resampler=soxr:precision=28,adelay=0S:all=1,apad=whole_len=48001,atrim=end_sample=48001")
+    assert companion_size(48001)? == 51 * 400
+    assert companion_size(648)? == 400 && companion_size(649)? == 800
+    assert try {
+        companion_size(0)?
+        false
+    } catch { InvalidConfig { .. } => true }
+    assert try {
+        companion_size(4 * 3600 * 48000)?
+        false
+    } catch { InvalidConfig { .. } => true }
+}

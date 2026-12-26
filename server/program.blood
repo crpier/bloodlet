@@ -1,0 +1,165 @@
+namespace bloodlet
+
+// One program per live or staged channel. Only the permutation cache
+// changes during ordinary reads. Audio and tags stay outside the program.
+@derive(std.Json)
+priv struct RotationSource {
+    priv key: str
+    priv duration: u64
+    priv artist: str = ""
+    priv album: Option<str> = .None
+    priv albumArtist: Option<str> = .None
+    priv disc: Option<u64> = .None
+    priv number: Option<u64> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct Boundary { priv start: u64, priv end: u64 }
+
+@derive(std.Json)
+priv struct StationInput {
+    priv id: str
+    priv name: str
+    priv history: u64
+    priv rotation: str
+    priv seed: u64
+    priv brp: bool = false
+    priv epoch: u64
+    priv changed: u64
+    priv reason: str
+    priv bad: Vec<str>
+    priv storageDown: bool = false
+    priv tracks: Vec<RotationSource>
+    priv fallback: Option<RotationSource> = .None
+    priv prior: Vec<Boundary>
+}
+
+@derive(std.Json)
+priv struct StationProgram {
+    priv view: StationView
+    priv words: Vec<u64>
+}
+
+priv fn rotation_item(t: RotationSource) -> RotationTrack {
+    RotationTrack {
+        duration: t.duration, artist: t.artist.clone(),
+        album: t.album.clone().unwrap_or(""), albumArtist: t.albumArtist.clone().unwrap_or(""),
+        disc: t.disc.unwrap_or(1), number: t.number.unwrap_or(0),
+    }
+}
+
+priv fn compile_station(input: StationInput) -> Option<StationProgram> {
+    if input.history > 1000 || input.epoch > 9007199254740991 || !slug(input.id, 63) { return .None }
+    let sources = Availability { keys: [], bad: input.bad.clone(), storageDown: input.storageDown }
+    for row in input.tracks { sources.keys.push(row.key.clone()) }
+    if input.fallback is .Some(row) { sources.fallback = row.key.clone() }
+    let view = station_view(StationState {
+        id: input.id.clone(), name: input.name.clone(), history: input.history, brp: input.brp,
+        sources, changed: input.changed, reason: input.reason.clone(),
+    })
+    let tracks: Vec<RotationTrack> = []
+    if view.info.health == "fallback" {
+        let .Some(row) = input.fallback else { return .None }
+        tracks.push(rotation_item(row))
+        view.active.push(input.tracks.len())
+    } else {
+        for i in view.active { tracks.push(rotation_item(input.tracks[i])) }
+    }
+    let n = tracks.len()
+    let program = Vec.filled<u64>(2 + 3 * n, 0)
+    if n > 0 && build_program(tracks, input.rotation == "album", mut program) == 0 { return .None }
+    let random = match input.rotation { "sequential" => 0u64, "shuffle" | "album" => 1u64, _ => return .None }
+    let words: Vec<u64> = [n, input.epoch, random, input.seed, input.history]
+    for word in program { words.push(word) }
+    let latest = input.epoch
+    for row in input.prior {
+        if row.start >= row.end || row.end > latest { return .None }
+        words.push(row.start)
+        words.push(row.end)
+        latest = row.start
+    }
+    .Some(StationProgram { view, words })
+}
+
+// One query produces current, upcoming and recent spans against the same
+// epoch. History skips the current play. A change retains an extra play
+// across the cut, plus any future promises to active listeners.
+@derive(Copy)
+priv struct WindowRequest {
+    priv kind: u32
+    priv tick: u64
+    priv count: u32
+    priv retain: u64
+}
+
+priv fn schedule_window(words: [u64], mut cache: [u64], request: WindowRequest, mut out: [u64]) -> i32 {
+    if words.len() < 7 || words[0] > (words.len() - 7) / 3 || words[4] > 1000 || out.len() < 2 { return -1 }
+    let end = 7 + words[0] * 3
+    let program = words[5..end]
+    let prior = words[end..words.len()]
+    let epoch = words[1]
+    let random = words[2].to_u32()
+    let seed = words[3]
+    let tick = request.tick
+    let kind = request.kind
+    let count = request.count
+    let size = out.len()
+    out[0] = 0
+    out[1] = 0
+    if kind == 3 {
+        if count > 1001 { return -1 }
+        return timeline_window(program, prior, mut cache, epoch, random, seed, tick, 1, count, request.retain, mut out[2..size])
+    }
+    if kind > 3 { return -1 }
+    let start = epoch
+    let used = 0u64
+    if kind != 2 || program[0] != 0 {
+        let length = if kind == 1 { 4u32 } else { 1u32 }
+        let n = timeline_window(program, prior, mut cache, epoch, random, seed, tick, 0, length, tick, mut out[2..size])
+        if n <= 0 { return n }
+        start = out[3]
+        if kind != 2 {
+            used = n.to_u64()
+            out[0] = used
+        }
+    }
+    if kind == 0 { return used.to_i32() }
+    let limit = if kind == 2 { count } else { 3u32 }
+    let wanted = std.num.min(limit, words[4].to_u32())
+    let past = timeline_window(program, prior, mut cache, epoch, random, seed, start, 1, wanted,
+                               start, mut out[2 + 3 * used..size])
+    if past < 0 { return past }
+    out[1] = past.to_u64()
+    used.to_i32() + past
+}
+
+priv fn station_window(words: [u64], mut cache: [u64], kind: u32, tick: u64, count: u32, retain: u64,
+                      mut out: [u64]) -> i32 {
+    schedule_window(words, mut cache, WindowRequest { kind, tick, count, retain }, mut out)
+}
+
+test "a station schedule uses one epoch for retained plays, a rotation boundary and history" {
+    let json = r#"{"id":"one","name":"One","history":2,"rotation":"sequential","seed":1,
+        "epoch":100,"changed":0,"reason":"","bad":["b"],"tracks":[{"key":"a","duration":12,"disc":null},
+        {"key":"b","duration":8}],"prior":[{"start":70,"end":100},{"start":60,"end":70}]}"#
+    let input = std.json.decode<StationInput>(json)?
+    let .Some(station) = compile_station(input) else {
+        assert false
+        return
+    }
+    assert station.view.active == [0u64] && station.view.info.health == "degraded"
+    let cache = [0u64; 3]
+    let rows = [0u64; 23]
+    assert station_window(station.words, mut cache, 1, 101, 0, 0, mut rows) == 6
+    assert rows[0] == 4 && rows[1] == 2 && rows[3] == 100 && rows[6] == 112 && rows[15] == 70
+    assert station_window(station.words, mut cache, 2, 99, 2, 0, mut rows) == 1
+    assert rows[0] == 0 && rows[1] == 1 && rows[3] == 60
+    input.storageDown = true
+    let .Some(offline) = compile_station(input) else {
+        assert false
+        return
+    }
+    let empty = [0u64; 1]
+    assert station_window(offline.words, mut empty, 2, 110, 2, 0, mut rows) == 2
+    assert station_window(offline.words, mut empty, 0, 110, 0, 0, mut rows) == 0
+}

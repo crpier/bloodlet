@@ -1,0 +1,71 @@
+namespace bloodlet
+
+// The platform supplies an IDNA ASCII host or canonical numeric IPv6.
+priv fn desktop_origin(server: [u8]) -> u32 {
+    let .Some(dest) = endpoint_address(server, "") else { return 0 }
+    if dest.origin != (std.text.from_utf8_slice(server) ?? "") { return 0 }
+    if dest.origin.starts_with("https://") || dest.origin.starts_with("http://127.0.0.1:") ||
+        dest.origin == "http://127.0.0.1" || dest.origin.starts_with("http://[::1]") { 1 } else { 0 }
+}
+
+// Offline fixture, using the same clock, controls and texture slots as a live station.
+priv fn demo(mut d: Desktop, hour: u64, now: u64) {
+    let names: Vec<str> = ["Solar Flare", "Velvet Current", "Moon Lake", "Late Shift",
+        "Slow Orbit", "Signal Room", "The Cut"]
+    let wave: Vec<i32> = []
+    for i in 0..144 {
+        let x = i.to_f64()
+        wave.push((155.0 + 50.0 * std.f64.sin(x * 0.14) + 45.0 * std.f64.cos(x * 4.15)).to_i32())
+    }
+    let next: Vec<ExamplePlay> = [example_play("Mirror Lake", 34, hour), example_play("Desert Sun", 38, hour),
+        example_play("After Rain", 43, hour)]
+    let recent: Vec<ExamplePlay> = [example_play("Night Bloom", 26, hour), example_play("Stone Garden", 21, hour),
+        example_play("Half Light", 17, hour)]
+    d.fixture = true
+    d.names = std.json.encode(names)
+    for name in names {
+        let title = if name == "Solar Flare" { "Violet Horizon" } else { "Long Shadows" }
+        let track = ExampleSong { title: title.clone(), artist: "Sea of Glass", album: "Prism Coast" }
+        let data = ExampleData { track, levels: wave.clone(), upcoming: next.clone(), recent: recent.clone() }
+        d.rows.push(Listing { id: name.clone(), name: name.clone(), stream: "", brp: false })
+        d.tracks.insert(d.rows.len().to_u32(), DesktopTrack { record: std.json.encode(data),
+            title: title.clone(), artist: "Sea of Glass", offset: 6250000 - now.to_i64() })
+    }
+    d.player = Listener { stations: names.len().to_u32() }
+}
+
+@derive(std.Json)
+priv struct ExampleSong { priv title: str, priv artist: str, priv album: str = "" }
+@derive(std.Json)
+priv struct ExamplePlay { priv track: ExampleSong, priv start: u64 }
+@derive(std.Json)
+priv struct ExampleData {
+    priv track: ExampleSong
+    priv levels: Vec<i32>
+    priv start: u64 = 1000000
+    priv end: u64 = 14000000
+    priv upcoming: Vec<ExamplePlay>
+    priv recent: Vec<ExamplePlay>
+}
+priv fn example_play(title: str, minute: u64, hour: u64) -> ExamplePlay {
+    ExamplePlay { track: ExampleSong { title: title.clone(), artist: "Wavelength" }, start: hour + minute * 2880000 }
+}
+
+priv fn window_projection(d: Desktop, opening: bool, radius: u32, appearance: str) -> str {
+    let s = d.player
+    let stations = d.names
+    let schedule = match d.tracks.get_view(s.shown) {
+        .Some(row) => row.record.clone(),
+        .None => "{}",
+    }
+    let stage = if opening { startup_stage(d) } else { 2u32 }
+    let base = std.json.encode(d.prefs.server)
+    let login = std.json.encode(d.challenge)
+    let message = std.json.encode(d.notice)
+    let view = "{\"stations\":$stations,\"shown\":${s.shown},\"playing\":${s.playing},\"volume\":${s.volume},"
+    view.push("\"data\":$schedule,\"notice\":$message,\"server\":$base,\"challenge\":$login,")
+    view.push("\"busy\":${d.busy},\"startup\":${stage},\"optional\":${d.optional},")
+    view.push("\"signedIn\":${d.signed || d.fixture},\"temporary\":${d.temporary},\"demo\":${d.fixture},")
+    view.push("\"appearance\":$appearance,\"rounding\":${radius}}")
+    view
+}

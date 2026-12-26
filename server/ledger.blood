@@ -1,0 +1,261 @@
+namespace bloodlet
+
+// Each coordinator owns a Wasm instance. Eviction drops all its handles
+// together, even if the isolate keeps serving other coordinators. Only
+// the cumulative counters survive eviction. Socket controllers, random
+// upgrade tokens and verifier material stay in the Worker.
+priv struct Lease {
+    priv id: str
+    priv slot: Slot
+    priv started: u64
+    priv bytes: u64 = 0
+    priv busy: Option<bool> = .None
+}
+
+priv struct StationMeter {
+    priv station: str
+    priv tuneIns: u64 = 0
+    priv bytes: u64 = 0
+    priv window: [u64; 20] = [0u64; 20]
+}
+
+priv struct Ledger {
+    priv channels: Map<u32, Channel> = Map.new()
+    priv live: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    priv order: Vec<str> = []
+    priv site: Site = Site {}
+    priv version: u32 = 0
+    priv serial: u32 = 0
+    priv active: Map<u32, Lease> = Map.new()
+    priv index: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv meters: Vec<StationMeter> = []
+    priv analytics: bool = false
+    priv saved: u64 = 0
+    priv output: str = ""
+}
+
+priv fn ensure_meter(mut l: Ledger, station: str) -> u64 {
+    if l.index.get_cloned(station) is .Some(i) { return i }
+    let i = l.meters.len()
+    l.index.insert(station.clone(), i)
+    l.meters.push(StationMeter { station: station.clone() })
+    i
+}
+
+@derive(std.Json)
+priv struct MeterSettings {
+    priv analytics: bool
+    priv totals: Option<Vec<SavedCount>> = .None
+}
+
+priv fn configure_meters(mut l: Ledger, settings: MeterSettings) {
+    l.analytics = settings.analytics
+    if settings.totals is .Some(rows) {
+        l.index = std.BTreeMap.new()
+        l.meters.clear()
+        for row in rows {
+            let i = ensure_meter(mut l, row.station)
+            l.meters[i].tuneIns = row.tuneIns
+            l.meters[i].bytes = row.bytes
+        }
+        l.saved = 0
+    }
+}
+
+// The v1 SQLite and backup representation is a list of [station, totals]
+// pairs. Preserve its order and omit the transient rolling window.
+priv fn saved_meters(l: Ledger) -> str {
+    let json = "["
+    for row in l.meters {
+        if json.len() > 1 { json.push(",") }
+        json.push("[${std.json.encode(row.station)},{\"tuneIns\":${row.tuneIns},\"bytes\":${row.bytes}}]")
+    }
+    json.push("]")
+    json
+}
+
+priv fn live_meters(l: Ledger) -> Vec<Meter> {
+    let rows: Vec<Meter> = []
+    if !l.analytics { return rows }
+    for item in l.meters {
+        let meter = Meter { station: item.station.clone(), tuneIns: item.tuneIns, bytes: item.bytes, traffic: [] }
+        for i in 0..10 {
+            let n = item.window[2 * i + 1]
+            if n > 0 { meter.traffic.push(Bucket { second: item.window[2 * i], bytes: n }) }
+        }
+        rows.push(meter)
+    }
+    rows
+}
+
+priv fn ledger_report(l: Ledger, now: u64, panel: Option<MonitorPanel>) -> str {
+    let request = MonitorRequest { now, sessions: [] }
+    for entry in l.active.values_view() {
+        let slot = entry.slot
+        request.sessions.push(ActiveSession {
+            id: entry.id.clone(), station: slot.station.clone(), format: slot.format.clone(),
+            user: slot.user.clone(), started: entry.started, bytes: entry.bytes, busy: entry.busy,
+        })
+    }
+    if panel is .Some(view) {
+        let dashboard = view.clone()
+        dashboard.analytics = l.analytics
+        dashboard.meters = live_meters(l)
+        request.dashboard = .Some(dashboard)
+    }
+    monitor_response(mut request)
+}
+
+priv fn committed_through(l: Ledger, station: str) -> u64 {
+    let through = 0u64
+    for lease in l.active.values_view() {
+        let slot = lease.slot
+        if slot.station == station && slot.format != "events" { through = std.num.max(through, slot.through) }
+    }
+    through
+}
+
+@overflow(wrap)
+priv fn next_lease(mut l: Ledger) -> u32 {
+    loop {
+        l.serial += 1
+        if l.serial != 0 && !l.active.contains(l.serial) { return l.serial }
+    }
+}
+
+// Admission and reservation are one transition. In particular no await
+// separates the ownership check for a BRP read from taking its busy flag.
+priv fn ledger_admit(mut l: Ledger, a: Admission, limits: StreamLimits, now: u64) -> StreamPlan {
+    let plan = stream_plan(l, a, limits)
+    if plan.status != 200 { return plan }
+    if plan.format == "music" {
+        let i = l.active.index_of(a.owner) ?? return StreamPlan { status: 403 }
+        let rows = l.active.values_view_mut()
+        rows[i].busy = .Some(true)
+        return plan
+    }
+    if plan.format == "events" || plan.format == "ticket" { return plan }
+    if a.id.is_empty() || now == 0 { return StreamPlan { status: 403 } }
+    plan.handle = next_lease(mut l)
+    let slot = Slot { station: a.station.clone(), user: a.user.clone(), format: plan.format.clone(), through: 0 }
+    l.active.insert(plan.handle, Lease { id: a.id.clone(), slot, started: now })
+    if l.analytics {
+        let i = ensure_meter(mut l, a.station)
+        l.meters[i].tuneIns += 1
+        plan.save = true
+    }
+    plan
+}
+
+// A numeric, coordinator-issued handle identifies the current lease.
+// Late read completions cannot reopen a closed stream or add sent bytes.
+priv fn ledger_delivery(mut l: Ledger, handle: u32, event: u32, now: u64, bytes: u64, through: u64) -> u32 {
+    if event == 2 {
+        if l.active.shift_remove(handle).is_none() { return 0 }
+        return if l.analytics { 6 } else { 4 }
+    }
+    let i = l.active.index_of(handle) ?? return 0
+    if event == 3 {
+        let rows = l.active.values_view_mut()
+        rows[i].busy = .Some(false)
+        return 0
+    }
+    if event != 1 { return 0 }
+    let rows = l.active.values_view_mut()
+    rows[i].bytes += bytes
+    rows[i].slot.through = std.num.max(rows[i].slot.through, through)
+    if !l.analytics || bytes == 0 { return 0 }
+    let index = l.index.get_cloned(rows[i].slot.station) ?? {
+        let station = rows[i].slot.station.clone()
+        ensure_meter(mut l, station)
+    }
+    l.meters[index].bytes += bytes
+    2 * meter_bytes(mut l.meters[index].window, now, bytes, l.saved)
+}
+
+@export("bl_ledger")
+pub fn ledger_new() -> u64 { std.hot.box_new<Ledger>(Ledger {}) }
+
+@export("bl_delivery")
+pub fn ledger_event(id: u64, handle: u32, event: u32, now: u64, bytes: u64, through: u64) -> u32 {
+    let .Some(l) = std.hot.try_box_take<Ledger>(id) else { return 0 }
+    defer std.hot.box_put<Ledger>(id, move l)
+    ledger_delivery(mut l, handle, event, now, bytes, through)
+}
+
+priv fn ledger_request(mut l: Ledger, kind: u32, now: u64, input: [u8]) -> str fails { std.json.Bad } {
+    match kind {
+        0 => {
+            configure_meters(mut l, std.json.decode_bytes<MeterSettings>(input)?)
+            "true"
+        },
+        1 => {
+            let a = std.json.decode_bytes<Admission>(input)?
+            std.json.encode(site_admission(mut l, a, now))
+        },
+        2 => saved_meters(l),
+        3 => {
+            l.saved = now
+            saved_meters(l)
+        },
+        4 => install_site(mut l, input)?,
+        5 => serve(mut l, std.json.decode_bytes<Visit>(input)?, now)?,
+        6 => review_listeners(mut l, std.json.decode_bytes<Review>(input)?),
+        7 => station_report(l, now, false),
+        8 => stage_channel(mut l, std.json.Cursor.new(input), now)?,
+        9 => {
+            keep_channels(mut l, std.json.decode_bytes<Vec<u32>>(input)?)
+            "true"
+        },
+        10 | 11 | 12 | 13 | 14 | 15 | 16 => {
+            let root = std.json.Cursor.new(input)
+            let i = l.channels.index_of(root.field("handle")?.as_u64()?.to_u32()) ?? return ""
+            let list = l.channels.values_view_mut()
+            channel_request(mut list[i], kind, root, now)?
+        },
+        _ => "",
+    }
+}
+
+@export("bl_ledger_step")
+pub fn ledger_step(id: u64, kind: u32, now: u64, input: [u8]) -> u32 {
+    let .Some(l) = std.hot.try_box_take<Ledger>(id) else { return 0 }
+    let result = ledger_request(mut l, kind, now, input) ?? ""
+    let size = result.len()
+    l.output = move result
+    std.hot.box_put<Ledger>(id, move l)
+    size.to_u32()
+}
+
+@export("bl_ledger_take")
+pub fn ledger_take(id: u64, mut out: [u8]) -> i32 {
+    let .Some(l) = std.hot.try_box_take<Ledger>(id) else { return 0 }
+    let n = write_projection(l.output, mut out)
+    l.output = ""
+    std.hot.box_put<Ledger>(id, move l)
+    n
+}
+
+test "a BRP read owns the busy flag until release and cannot deliver after revocation" {
+    let l = Ledger { analytics: true }
+    let a = Admission { id: "session", station: "north", action: "control", upgrade: true }
+    let limits = StreamLimits { brp: true, server: 1, station: 0, user: 0 }
+    let plan = ledger_admit(mut l, a, limits, 1000)
+    assert plan.handle != 0 && plan.save
+    assert ledger_admit(mut l, a, limits, 1000).status == 429
+    a.owner = plan.handle
+    a.action = "music"
+    assert ledger_admit(mut l, a, limits, 1000).status == 200
+    assert ledger_admit(mut l, a, limits, 1001).status == 409
+    assert ledger_delivery(mut l, plan.handle, 1, 12000, 400, 900) == 2
+    assert ledger_delivery(mut l, plan.handle, 3, 12000, 0, 0) == 0
+    assert ledger_admit(mut l, a, limits, 12000).status == 200
+    assert committed_through(l, "north") == 900
+    assert ledger_delivery(mut l, plan.handle, 2, 12000, 0, 0) == 6
+    assert ledger_delivery(mut l, plan.handle, 2, 12000, 0, 0) == 0
+    assert ledger_delivery(mut l, plan.handle, 1, 12000, 400, 1000) == 0
+    assert ledger_admit(mut l, a, limits, 12000).status == 403
+    limits.brp = false
+    assert ledger_admit(mut l, a, limits, 12000).status == 404
+    assert saved_meters(l) == r#"[["north",{"tuneIns":1,"bytes":400}]]"#
+}

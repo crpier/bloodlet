@@ -1,0 +1,224 @@
+namespace bloodlet
+
+// Match the directory's cover palette even for labels outside the BMP.
+@overflow(wrap)
+priv fn sleeve_color(label: str) -> u32 {
+    let hash = 0u32
+    for ch in label.chars() { hash = hash * 31 + ch }
+    hash % 8
+}
+
+priv fn dense_label(label: str) -> bool {
+    let units = 0u64
+    for ch in label.chars() { units += if ch > 65535 { 2u64 } else { 1u64 } }
+    units > 24
+}
+
+@export("bl_sleeve")
+pub fn sleeve_style(bytes: [u8]) -> u32 {
+    let label = std.text.from_utf8_slice(bytes) ?? ""
+    sleeve_color(label) + if dense_label(label) { 8 } else { 0 }
+}
+
+// Quantize hue into 18 bins. Weight each pixel by chroma and retain the
+// first observed hue on ties, as with a stable sort of occupied bins.
+@export("bl_tint")
+pub fn tint(pixels: [u8]) -> i32 {
+    if pixels.len() != 16 * 16 * 4 { return -1 }
+    let weights = [0u32; 18]
+    let first = [0u64; 18]
+    let best = 0u64
+    for i in 0..256 {
+        let p = i * 4
+        let r = pixels[p].to_f64()
+        let g = pixels[p + 1].to_f64()
+        let b = pixels[p + 2].to_f64()
+        let high = std.num.max(r, std.num.max(g, b))
+        let delta = high - std.num.min(r, std.num.min(g, b))
+        if delta < 18.0 || high < 42.0 || pixels[p + 3] < 128 { continue }
+        let hue = if high == r { (g - b) / delta }
+                  else if high == g { 2.0 + (b - r) / delta }
+                  else { 4.0 + (r - g) / delta }
+        let bin = (hue * 3.0 + 18.5).to_u64() % 18
+        if weights[bin] == 0 { first[bin] = i }
+        weights[bin] += delta.to_u32()
+        if weights[bin] > weights[best] || (weights[bin] == weights[best] && first[bin] < first[best]) {
+            best = bin
+        }
+    }
+    if weights[best] == 0 { -1 } else { best.to_i32() * 20 }
+}
+
+@export("bl_print_index")
+pub fn print_index(title: [u8], index: u32) -> u32 {
+    landscape_index(std.text.from_utf8_slice(title) ?? "", index)
+}
+
+priv fn landscape_index(title: str, index: u32) -> u32 {
+    match title {
+        "Glass Tide" => 0,
+        "Red Shift" => 1,
+        "Slow Orbit" => 2,
+        "Sunbreak" => 3,
+        "First Light" => 4,
+        _ => index % 3,
+    }
+}
+
+// Screen-print landscape display list. Coordinates remain doubles until
+// Canvas rasterizes them. Each instruction starts with a shape and a palette
+// index; sky, sea and translucent colors occupy the last five palette slots.
+@overflow(wrap)
+priv fn scatter(mut seed: u32) -> f64 {
+    seed = 1664525 * seed + 1013904223
+    seed.to_f64() / 4294967296.0
+}
+
+priv fn ridge(mut out: [f64], mut at: u64, mut seed: u32, profile: [f64], color: f64, jagged: f64) {
+    out[at] = 3.0
+    out[at + 1] = color
+    at += 2
+    let segment = 0u64
+    let drift = 0.0f64
+    for i in 0..901 {
+        let x = i.to_f64()
+        if x > profile[segment + 2] { segment += 2 }
+        let x0 = profile[segment]
+        let y0 = profile[segment + 1]
+        drift = 0.92 * drift + (scatter(mut seed) - 0.5) * jagged
+        out[at] = y0 + (x - x0) / (profile[segment + 2] - x0) * (profile[segment + 3] - y0) + drift
+        at += 1
+    }
+}
+
+priv fn rect(mut out: [f64], mut at: u64, color: f64, x: f64, y: f64, w: f64, h: f64, alpha: f64) {
+    out[at] = 0.0
+    out[at + 1] = color
+    out[at + 2] = x
+    out[at + 3] = y
+    out[at + 4] = w
+    out[at + 5] = h
+    out[at + 6] = alpha
+    at += 7
+}
+
+priv fn mark(mut out: [f64], mut at: u64, shape: f64, color: f64, x: f64, y: f64, r: f64) {
+    out[at] = shape
+    out[at + 1] = color
+    out[at + 2] = x
+    out[at + 3] = y
+    out[at + 4] = r
+    at += 5
+}
+
+priv fn pine(mut out: [f64], mut at: u64, mut seed: u32, px: f64, py: f64, h: f64) {
+    rect(mut out, mut at, 0.0, px - h * 0.013, py - h, h * 0.026, h, 1.0)
+    for _i in 0..90 {
+        let v = scatter(mut seed) * 0.86
+        let ay = py - h + h * v
+        let sign = if scatter(mut seed) < 0.5 { -1.0 } else { 1.0 }
+        let dx = sign * h * (v + 0.08) * (0.07 + scatter(mut seed) * 0.15)
+        mark(mut out, mut at, 4.0, 0.0, px, ay, dx)
+        out[at] = h
+        at += 1
+    }
+}
+
+// Six RGB entries, then the seed at which to resume for the paper grain.
+// Count each instruction once, including the 90 branches on each tree.
+@export("bl_print_size")
+pub fn print_size() -> u32 {
+    7 + 2 * 7 + 251 * 5 + 120 * 7 + 4 * 903 + 3000 * 7 + 180 * (7 + 90 * 6) + 5 * 5
+}
+
+@export("bl_print")
+pub fn landscape(index: u32, mut out: [f64]) -> u32 {
+    if index >= 5 || out.len() < print_size().to_u64() { return 0 }
+    let palette = match index {
+        0 => [0x101e2bu32, 0x244457, 0x67999a, 0xffd7a3, 0xff5137, 0xfa9a63],
+        1 => [0x241728u32, 0x532945, 0xb75350, 0xf69970, 0xffe9ac, 0xf75a3d],
+        2 => [0x0f1a31u32, 0x29385b, 0x736699, 0xdfb6bf, 0xfff0d6, 0xb283af],
+        3 => [0x142621u32, 0x245a4f, 0x75a797, 0xffe6ad, 0xffc346, 0x5faaa8],
+        _ => [0x242134u32, 0x52455e, 0xb37873, 0xffdcab, 0xff7b55, 0x8999af],
+    }
+    for i in 0..6 { out[i] = palette[i].to_f64() }
+    let ix = index.to_u64()
+    let x = [530.0f64, 350.0, 460.0, 522.0, 595.0][ix]
+    let y = [355.0f64, 426.0, 258.0, 379.0, 310.0][ix]
+    let r = [254.0f64, 310.0, 167.0, 210.0, 182.0][ix]
+    let seed = 77u32 + index * 110
+    let at = 7u64
+    rect(mut out, mut at, 6.0, 0.0, 0.0, 900.0, 900.0, 1.0)
+    for _i in 0..240 {
+        let sx = scatter(mut seed) * 900.0
+        let sy = scatter(mut seed) * 400.0
+        mark(mut out, mut at, 1.0, 8.0, sx, sy, scatter(mut seed) * 1.8)
+    }
+    for i in 0..10 { mark(mut out, mut at, 2.0, 9.0, x, y, r + 12.0 + i.to_f64() * 10.0) }
+    mark(mut out, mut at, 1.0, 4.0, x, y, r)
+    for _i in 0..120 {
+        let sx = scatter(mut seed) * 1140.0 - 120.0
+        let sy = 265.0 + scatter(mut seed) * 260.0
+        let w = scatter(mut seed) * 210.0
+        rect(mut out, mut at, 10.0, sx, sy, w, 0.5 + scatter(mut seed) * 2.0, 1.0)
+    }
+    ridge(mut out, mut at, mut seed, [0.0,310.0,115.0,400.0,252.0,310.0,412.0,460.0,503.0,430.0,610.0,490.0,794.0,370.0,900.0,390.0], 2.0, 3.0)
+    ridge(mut out, mut at, mut seed, [0.0,245.0,130.0,310.0,230.0,430.0,330.0,453.0,462.0,531.0,590.0,555.0,824.0,396.0,900.0,350.0], 1.0, 3.0)
+    ridge(mut out, mut at, mut seed, [0.0,354.0,135.0,404.0,230.0,490.0,294.0,495.0,440.0,561.0,565.0,574.0,690.0,527.0,800.0,506.0,900.0,452.0], 0.0, 2.0)
+    rect(mut out, mut at, 7.0, 0.0, 565.0, 900.0, 335.0, 1.0)
+    for _i in 0..3000 {
+        let h = scatter(mut seed)
+        let sx = scatter(mut seed) * 940.0 - 40.0
+        let length = scatter(mut seed) * (18.0 + h * 72.0) + 2.0
+        let lit = (sx - x + length / 2.0).abs() < (scatter(mut seed) + 0.25) * (80.0 + h * 110.0)
+        let mix = scatter(mut seed)
+        let color = if lit { if mix < 0.45 { 4.0 } else { 3.0 } } else if mix < 0.7 { 0.0 } else { 2.0 }
+        let height = 0.7 + scatter(mut seed) * (h * 4.0 + 1.0)
+        rect(mut out, mut at, color, sx, 565.0 + 335.0 * h, length, height, if lit { 0.8 } else { 0.45 })
+    }
+    ridge(mut out, mut at, mut seed, [0.0,580.0,130.0,684.0,195.0,738.0,275.0,775.0,360.0,900.0,620.0,920.0,818.0,744.0,900.0,713.0], 0.0, 4.0)
+    for _i in 0..90 {
+        let px = scatter(mut seed) * 310.0
+        let scale = 1.0 - px / 330.0
+        let left = scale * (40.0 + scatter(mut seed) * 280.0)
+        pine(mut out, mut at, mut seed, px, 628.0 + px * 0.8, left)
+        let right = scale * (30.0 + scatter(mut seed) * 175.0)
+        pine(mut out, mut at, mut seed, 900.0 - px * 0.65, 760.0 + px * 0.6, right)
+    }
+    let birds: [[f64; 3]; 5] = [[225.0,210.0,29.0],[294.0,182.0,20.0],[330.0,217.0,14.0],[175.0,172.0,11.0],[264.0,245.0,13.0]]
+    for bird in birds {
+        mark(mut out, mut at, 5.0, 0.0, bird[0], bird[1], bird[2])
+    }
+    out[6] = seed.to_f64()
+    at.to_u32()
+}
+
+@export("bl_grain")
+pub fn paper_grain(initial: u32, mut pixels: [u8]) -> u32 {
+    if pixels.len() % 4 != 0 { return 0 }
+    let seed = initial
+    for i in 0..(pixels.len() / 4) {
+        let a = scatter(mut seed)
+        let grain = (a + scatter(mut seed) - 1.0) * 31.0
+        for j in 0..3 {
+            let p = 4 * i + j
+            let value = pixels[p].to_f64() + grain
+            pixels[p] = if value <= 0.0 { 0 } else if value >= 255.0 { 255 } else { (value + 0.5).to_u8() }
+        }
+    }
+    seed
+}
+
+test "cover hues ignore gray and transparent pixels and break ties in scan order" {
+    let pixels = [0u8; 1024]
+    assert tint(pixels) == -1
+    pixels[1] = 255
+    pixels[3] = 255
+    pixels[4] = 255
+    pixels[7] = 255
+    assert tint(pixels) == 120
+    pixels[3] = 127
+    assert tint(pixels) == 0
+    assert print_index("First Light", 0) == 4 && print_index("Other", 5) == 2
+    assert sleeve_style("12345678901234567890123🌍") >= 8
+}

@@ -1,0 +1,114 @@
+namespace bloodlet
+
+priv fn opus_size(duration: u64) -> u64 { ((duration + 312 + 959) / 960) * 400 }
+
+// Check the owner after every asynchronous R2 operation. Only a complete
+// packet run on the original connection can advance the commitment.
+@export("bl_brp_result")
+pub fn brp_result(aborted: u32, rotation: u32, verified: u32, expected: u32, received: u32) -> u32 {
+    if aborted != 0 { return if rotation != 0 { 409 } else { 403 } }
+    if verified == 0 || expected == 0 || expected > 60000 || expected % 400 != 0 ||
+        received != expected { return 502 }
+    200
+}
+
+test "revocation takes precedence over a short or missing Opus object" {
+    assert brp_result(1, 0, 0, 400, 0) == 403 && brp_result(1, 1, 1, 400, 400) == 409
+    assert brp_result(0, 0, 1, 60000, 60000) == 200
+    assert brp_result(0, 0, 1, 400, 399) == 502 && brp_result(0, 0, 0, 400, 400) == 502
+    assert brp_result(0, 0, 1, 60400, 60400) == 502 && brp_result(0, 0, 1, 401, 401) == 502
+}
+
+// Recorded BRP/1. Validate the query before a station lookup. The server
+// may finish an in-flight packet at a cut; the cue clips the decoded tail.
+priv fn read_status(at: u64, rev: u64, count: u64, warm: u64, current: u64, now: u64) -> u32 {
+    if warm > 1 || count > 150 || count == 0 || (warm == 1 && count < 9) { return 400 }
+    if rev != current { return 409 }
+    if at < now && now - at > 96000 { return 416 }
+    if at > now && at - now > 288000 { return 416 }
+    200
+}
+
+// Return the R2 byte window, expected object size, and exclusive end of the
+// audio commitment. The final three fields describe the BRP-Cue packet run.
+priv fn music_range(at: u64, start: u64, end: u64, duration: u64,
+               count: u64, warm: u64, mut out: [u64]) -> u32 {
+    let skip = 312u64
+    let bytes = 400u64
+    if out.len() < 7 || count == 0 || count > 150 || warm > 1 || at < start || at >= end ||
+        duration > 9007199254740991 || end > 9007199254740991 || end - start > duration { return 0 }
+    let first = packet_index(at - start, skip, warm)
+    let limit = (end - start + skip + 959) / 960
+    if first >= limit { return 0 }
+    let packets = std.num.min(count, limit - first)
+    out[0] = first * bytes
+    out[1] = packets * bytes
+    out[2] = opus_size(duration)
+    out[3] = std.num.min(end, start + (first + packets) * 960 - skip)
+    out[4] = first
+    out[5] = skip
+    out[6] = bytes
+    1
+}
+
+pub fn join_frame(elapsed: u64, rate: u64, joining: u32) -> u64 {
+    let initial = mp3_frame(elapsed, rate)
+    if joining == 0 { return initial }
+    if initial < 4 { 0 } else { initial - 4 }
+}
+
+priv fn frame_due(start: u64, frame: u64, rate: u64) -> u64 {
+    start + ticks(frame * 1152, rate)
+}
+
+// Negative closes a lagging listener. Otherwise return the exact delay
+// before the next group of MP3 frames, in station ticks.
+priv fn pace(due: u64, now: u64, lag: u64, burst: u64) -> i64 {
+    if due < now && now - due > lag * 48000 { return -1 }
+    if due <= now || due - now <= burst * 48000 { return 0 }
+    (due - now - burst * 48000).to_i64()
+}
+
+// Positive = wake in this many milliseconds. Zero sends metadata, -1
+// sends a heartbeat. Recheck at least once per second for catalog changes.
+priv fn event_wait(changed: u32, last: u64, tick: u64, end: u64) -> i32 {
+    if changed != 0 { return 0 }
+    if tick >= last && tick - last >= 720000 { return -1 }
+    if end <= tick { return 1 }
+    std.num.min(1000u64, (end - tick + 47) / 48).to_i32()
+}
+
+test "read validation preserves status codes and both inclusive time bounds" {
+    assert read_status(4000, 7, 9, 1, 7, 100000) == 200
+    assert read_status(3999, 7, 9, 1, 7, 100000) == 416
+    assert read_status(388000, 7, 150, 0, 7, 100000) == 200
+    assert read_status(388001, 7, 150, 0, 7, 100000) == 416
+    assert read_status(100000, 7, 8, 1, 7, 100000) == 400
+    assert read_status(100000, 7, 9, 1, 8, 100000) == 409
+}
+
+test "server ranges and receiver cues agree across pre-roll, edits and padding" {
+    let out = [0u64; 7]
+    let start = 85000000000000u64
+    for elapsed in [0u64, 647, 648, 7999, 10245, 19360] {
+        let at = start + elapsed
+        let r = Receiver { revision: 1, until: at + 100000 }
+        let count = plan_request(mut r, at).to_u64()
+        assert music_range(at, start, start + 19361, 40000, count, 1, mut out) == 1
+        assert out[0] == out[4] * 400 && out[2] == 42 * 400 && out[3] == start + 19361
+        assert accept_cue(mut r, 1, start, 19361, out[5], out[4], out[1] / out[6], out[6], out[1]) == 2
+        assert r.stop == out[3]
+    }
+}
+
+test "MP3 pacing and metadata deadlines use the same sample clock" {
+    let due = frame_due(9000, 100, 44100)
+    assert join_frame(due - 9000, 44100, 1) == 96
+    assert join_frame(0, 48000, 1) == 0
+    assert pace(due, due + 48000, 1, 0) == 0
+    assert pace(due, due + 48001, 1, 0) == -1
+    assert pace(due, due - 48001, 1, 1) == 1
+    assert event_wait(0, 0, 720000, 740000) == -1
+    assert event_wait(1, 0, 720000, 740000) == 0
+    assert event_wait(0, 700000, 720000, 720049) == 2
+}

@@ -1,0 +1,16 @@
+namespace bloodlet
+
+priv fn cover_event(mut c: CoverCache, path: str, ok: bool) {
+    if !c.pending.contains(path) { return }
+    c.pending = c.pending.filter { item => item != path }
+    if ok { c.ready.push(path.clone()) } else { c.failed.push(path.clone()) }
+}
+
+priv fn sync_artwork(mut cache: CoverCache) -> CoverChanges {
+    let plan = reconcile_covers(cache)
+    cache.ready = cache.ready.filter { path => !plan.remove.contains(path) }
+    cache.pending = cache.pending.filter { path => !plan.cancel.contains(path) }
+    cache.failed = cache.failed.filter { path => !plan.forget.contains(path) }
+    for path in plan.fetch { cache.pending.push(path.clone()) }
+    plan
+}

@@ -33,7 +33,7 @@ pub fn book_cut(now: u64, promised: u64) -> u64 {
 // The station sends only the suffix that may still help at this instant.
 @export("brp_replay")
 pub fn replay(now: u64, next: u64, available: u64) -> u64 {
-    let oldest = now - smaller(now, 8 * 960)
+    let oldest = now - std.num.min(now, 8 * 960)
     if next <= oldest { return 0 }
-    smaller(smaller(available, 32), (next - oldest + 959) / 960)
+    std.num.min(std.num.min(available, 32), (next - oldest + 959) / 960)
 }

@@ -1,0 +1,135 @@
+namespace bloodlet
+
+// Theme resolution follows Omacut (MIT, David Heinemeier Hansson). Keep
+// filesystem notifications and process callbacks in the desktop host.
+@derive(std.Json)
+priv struct Palette {
+    priv colors: Map<str, str>
+    priv light: bool
+}
+
+priv fn palette_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for ch in key.chars() {
+        if (ch < 97 || ch > 122) && (ch < 48 || ch > 57) && ch != 95 { return false }
+    }
+    true
+}
+
+// Read the subset used by colors.toml, including optional quotes and
+// trailing comments. Only slice at ASCII boundaries in the input.
+priv fn palette_value(source: str) -> str {
+    let raw = source.trim()
+    if raw.is_empty() { return "" }
+    let quote = raw.byte(0)
+    let start = if quote == 34 || quote == 39 { 1u64 } else { 0u64 }
+    let end = start
+    while end < raw.len() {
+        let ch = raw.byte(end)
+        if (ch < 65 || ch > 90) && (ch < 97 || ch > 122) && (ch < 48 || ch > 57) &&
+            !(ch == 35 && end == start) { break }
+        end += 1
+    }
+    let value = raw[start..end].clone()
+    if start == 1 {
+        if end == raw.len() || raw.byte(end) != quote { return "" }
+        end += 1
+    }
+    let tail = raw[end..raw.len()].trim()
+    if !tail.is_empty() && !tail.starts_with("#") { return "" }
+    if value == "light" || value == "dark" { return value }
+    if value.len() == 7 && value.starts_with("#") && std.enc.is_lower_hex(std.text.ascii_lower_str(value[1..7].clone())) {
+        return value
+    }
+    ""
+}
+
+priv fn alias_color(mut colors: Map<str, str>, name: str, aliases: Vec<str>) {
+    if colors.contains(name) { return }
+    for key in aliases {
+        if colors.get_cloned(key) is .Some(value) {
+            colors.insert(name.clone(), value)
+            return
+        }
+    }
+}
+
+priv fn palette(source: str, marker: bool) -> Palette {
+    let colors = Map.new<str, str>()
+    let mode = ""
+    let legacy = ""
+    for line in source.lines() {
+        let pos = line.find("=") ?? 0u64
+        if pos == 0 { continue }
+        let key = line[0..pos].trim()
+        if !palette_key(key) { continue }
+        let value = palette_value(line[pos + 1..line.len()])
+        if value.is_empty() { continue }
+        if value.starts_with("#") { colors.insert(key, value) }
+        else if key == "mode" { mode = value }
+        else if key == "theme_type" { legacy = value }
+    }
+    alias_color(mut colors, "background", ["bg", "color0"])
+    alias_color(mut colors, "foreground", ["fg", "color7"])
+    alias_color(mut colors, "red", ["color1"])
+    alias_color(mut colors, "green", ["color2"])
+    alias_color(mut colors, "yellow", ["color3"])
+    alias_color(mut colors, "blue", ["color4"])
+    alias_color(mut colors, "magenta", ["color5", "purple"])
+    alias_color(mut colors, "cyan", ["color6"])
+    alias_color(mut colors, "muted", ["color8", "dark_foreground"])
+    alias_color(mut colors, "selection", ["selection_background", "color8", "background"])
+    alias_color(mut colors, "orange", ["yellow"])
+    if mode.is_empty() { mode = legacy }
+    let light = mode == "light"
+    if mode.is_empty() {
+        let color = colors.get("background") ?? "#000000"
+        let rgb = std.text.from_hex(color[1..7]) ?? []
+        light = marker || (rgb.len() == 3 && rgb[0].to_u32() + rgb[1].to_u32() + rgb[2].to_u32() > 382)
+    }
+    Palette { colors, light }
+}
+
+// Fill missing colors only after aliases and light mode have been resolved.
+priv fn complete_palette(source: str, marker: bool) -> Palette {
+    let result = palette(source, marker)
+    if result.colors.len() == 0 { result.light = false }
+    let defaults = palette("accent=#FFD60A\nbackground=#0e0e10\nforeground=#e6e6e9\nselection=#3a3a40\nmuted=#5c5c66\nred=#f7768e\ngreen=#9ece6a\nyellow=#e0af68\norange=#ff9e64\nblue=#7aa2f7\nmagenta=#bb9af7\ncyan=#7dcfff", false)
+    for key in defaults.colors.keys_view() {
+        if !result.colors.contains(key) {
+            result.colors.insert(key.clone(), defaults.colors.get(key) ?? "")
+        }
+    }
+    result
+}
+
+@export("bl_rounding")
+pub fn rounding(bytes: [u8], success: u32, previous: i32) -> i32 {
+    if success == 0 || !document(bytes) { return previous }
+    let root = std.json.Cursor.new(bytes)
+    let value = root.u64_or("int", 2147483648) ?? 2147483648u64
+    if value > 2147483647 { previous } else { value.to_i32() }
+}
+
+priv fn linear_rgb(value: f64) -> f64 {
+    if value <= 0.04045 { value / 12.92 } else { std.f64.pow((value + 0.055) / 1.055, 2.4) }
+}
+
+@export("bl_dark_ink")
+pub fn dark_ink(red: f64, green: f64, blue: f64) -> u32 {
+    let y = 0.2126 * linear_rgb(red) + 0.7152 * linear_rgb(green) + 0.0722 * linear_rgb(blue)
+    if y > 0.179 { 1 } else { 0 }
+}
+
+test "explicit colors win, aliases chain, mode precedes the marker and invalid lines are ignored" {
+    let p = palette("bg = #FFCCEE # background\nmode = 'dark'\ncolor3=\"#123456\"\nred = #12345Z", true)
+    assert !p.light && p.colors.get("selection")? == "#FFCCEE" && !p.colors.contains("red")
+    assert p.colors.get("orange")? == "#123456"
+    assert palette("color0 = #fafafa", false).light
+    assert palette_value("'light\"").is_empty() && palette_value("#123456 xyz").is_empty()
+    assert dark_ink(0.0, 0.0, 0.0) == 0 && dark_ink(1.0, 1.0, 1.0) == 1
+    assert complete_palette("bg=#FFFFFF", false).colors.get("accent")? == "#FFD60A"
+    assert !complete_palette("", true).light
+    assert rounding(r#"{"int":0}"#, 1, 8) == 0 && rounding(r#"{"int":-4}"#, 1, 8) == 8
+    assert rounding(r#"{"int":6}"#, 0, 8) == 8 && rounding(r#"{"int":6}"#, 1, 8) == 6
+}

@@ -1,6 +1,6 @@
 # Bloodlet for Android
 
-A native, BRP-only listener for ARM64 phones running Android 9 or later.
+A native, BRP-only listener for ARM64 phones with Android 9+ and Vulkan 1.1.
 The app uses English and the system media volume.
 
 <img src="share/player.png" alt="Bloodlet on Android playing a silent sample station" width="300">
@@ -8,19 +8,19 @@ The app uses English and the system media volume.
 
 1. Enter a Bloodlet server address. The app uses HTTPS by default and
    permits HTTP only on loopback. Private servers prompt for credentials
-   after a Basic challenge. On a mixed server, use **••• → Sign in**.
-   Leave **Stay signed in** checked to play automatically when you reopen the app.
-   Uncheck it on a shared device to keep this login in memory only.
+   after a Basic challenge. On a mixed server, use **Account → Sign in**.
+   Leave **Stay signed in** on to play automatically when you reopen the app.
+   Turn it off on a shared device to keep this login in memory only.
 2. Tap the drop to listen after the first connection. Swipe right across
    the player or tap the station name to open the sidebar. Each BRP station
    shows the current cover, song and artist. A colored vinyl sleeve stands
-   in for missing artwork. Swipe left, tap outside, tap × or use Back to close.
+   in for missing artwork. Swipe left, tap outside, tap **Close stations** or use Back.
 3. Selecting another station previews its schedule while the current one
    plays. The highlight follows the preview and the red dot marks the
    audible station. Tap the drop to switch.
 4. Use notification, lock-screen or headset controls while the app is in
    the background. Pause releases the stream. Play rejoins at the live
-   position. **••• → Sign out** stops playback and removes the saved login
+   position. **Account → Sign out** stops playback and removes the saved login
    and station choice.
 
 The app remembers the server and last successfully played station. Opening
@@ -35,7 +35,7 @@ The station list and artwork are held in memory. Audio is never saved to disk.
 ## Build
 
 Use Linux x86-64, JDK 17, Android SDK platform 37, build tools 37, NDK
-27.1.12297006, Blood 0.0.22, CMake, Ninja, curl and GNU coreutils.
+27.1.12297006, Blood 0.0.23, CMake, Ninja, curl and GNU coreutils.
 Set `JAVA_HOME`, `ANDROID_HOME` and, if necessary, `BLOOD` (the executable)
 and `ANDROID_NDK_HOME`. Run from `android/`:
 
@@ -43,52 +43,113 @@ and `ANDROID_NDK_HOME`. Run from `android/`:
 ./gradlew assembleDebug lintDebug
 ```
 
-`bin/native` uses the server's `clock`, `listener`, `receiver` and `visuals`
-modules and [the shared BRP audio ring](../brp/ring.blood). It stages copies under
-`build/core`, runs Blood checks and tests, then builds an Android shared
-library and C header. A pinned, checksum-verified libopus 1.5.2 source
-archive is built locally. The APK includes the Opus and desktop notices.
+`bin/native` uses the server's `clock`, `listener`, `client`, `engine`, `metadata`,
+`origin`, `wire`, `receiver` and `visuals` modules with the native BRP
+[transport](../brp/network.blood), [decoder](../brp/opus.blood) and
+[audio ring](../brp/ring.blood). It fetches the locked Blood packages and
+stages the pinned upstream JNI source as a local workspace member for raw
+JNI access. Host checks run in `build/core`. The separate `build/arm`
+workspace links the Android shared library against a pinned, checksum-verified
+libopus 1.5.2 built locally. The APK includes the Blood, Opus and desktop notices.
 No server configuration, login or music library is needed at build time.
 
 The debug APK is `build/outputs/apk/debug/Bloodlet-debug.apk`. Install
 with `adb install -r build/outputs/apk/debug/Bloodlet-debug.apk`.
 This is a development build. Keep the local debug key private.
 
+## Blood player
+
+The player requires Vulkan 1.1.
+
+`bin/panel` stages the locked Blood 0.0.23 Android host, Java `BloodView`
+and native headers in `build/panel`. The [mobile scene](panel/mobile.blood)
+shares the [drop, waveform, artwork and track lists](../native/player.blood)
+with Linux. [Blood](panel/screens.blood) also renders the account screens,
+station picker and sidebar. The Activity binds the Android text editor,
+drawer gestures and lifecycle. Its service keeps playing when the surface closes.
+The view receives public schedule fields, clock ticks and up to seven
+384 × 384 artwork textures. The [upload queue](core/upload.blood) keeps one
+event in flight and replaces pending schedules with the newest one.
+Each [acknowledgment](core/jvm/callbacks.blood) identifies its view generation.
+[Blood](core/jvm/bitmap.blood) checks BitmapFactory bounds, samples and crops
+images, then writes RGBA pixels directly into the JVM event payload.
+The password editor clears on submission. The app never
+saves its contents in a UI snapshot. Host-side tests cover stale taps, empty
+schedule updates, editor revisions, login and account controls on a narrow
+screen, and scrolled station selection.
+
 ## Design
 
 1. `core/android.blood` adapts the shared listener, receiver and six-second
    stereo ring to the phone. Blood chooses the station targeted by media
-   keys, estimates the server clock, validates cues, trims late frames and
-   pre-roll, schedules playback and computes waveform and drop geometry.
-2. `core/bridge.c` connects the Blood ABI and Opus decoder to JVM-owned
+   keys, selects station feeds, rejects obsolete connection callbacks,
+   estimates the server clock, checks AudioTrack timestamps, validates cues,
+   trims late frames and pre-roll, schedules playback and computes waveform
+   and drop geometry.
+2. `core/bridge.c` connects the Blood ABI to JVM-owned
    direct buffers. Only the output ring is shared with the audio writer.
-   `Playback.kt` serializes WebSocket probes, HTTP blocks and decoding off
-   the main thread. A separate AudioTrack writer delivers 48 kHz stereo
+   `Playback.kt` schedules clock updates, HTTP blocks and decoding on a
+   handler thread. Its [Blood decoder](core/jvm/playback.blood) owns the
+   [shared BRP attempt](../native/attempt.blood), libopus state and reusable PCM.
+   A separate [AudioTrack writer](core/jvm/track.blood) delivers 48 kHz stereo
    float samples in 10 ms chunks with a minimum 120 ms device buffer.
    Android can accept multiple writes in one burst. Each chunk advances
-   the ring cursor exactly once. AudioTrack timestamps map device frames
+   the ring cursor exactly once. The writer finishes any partial write
+   outside the ring lock. `bl_device_block` checks the previous write,
+   updates the clock mapping and renders the next chunk under the ring lock.
+   AudioTrack timestamps map device frames
    to the station clock when scheduling new audio. A stall of 500 ms or
    more discards the connection and rejoins live.
-3. `RadioService.kt` owns playback, audio focus, wake lock, MediaSession
-   and notification. The Activity hosts native Android controls and draws
-   the Blood visuals on Canvas. The UI can be recreated without restarting
+3. `RadioService.kt` retains the Android objects and handles callbacks.
+   Blood uses JNI to [request focus and manage wake locks](core/jvm/devices.blood)
+   and [publish media state, metadata and notification actions](core/jvm/media.blood).
+   The [service state](core/service.blood) decides whether to
+   retain audio focus, when to open a replacement stream, which playback
+   state to publish and whether the foreground notification is needed.
+   Blood remembers a transient focus loss across station previews. An
+   explicit pause cancels automatic resume.
+   It grants a two-minute wake lock renewed every minute during playback
+   and buffering. Pausing releases the lock and removes the notification.
+   The [shared listener](../server/engine.blood) processes station selection,
+   pause, headset resume and reopening. The UI can be recreated without restarting
    the stream. Autoplay waits for the Activity to be in the foreground and
    the directory to be ready. It respects audio focus and leaves a rejected
-   stream stopped. `Network.kt` limits response sizes, disables redirects, and
+   stream stopped. [Blood](../brp/listener_http.blood) limits response sizes and
    accepts only station-specific artwork paths from the selected origin.
 4. BRP control authenticates the WebSocket upgrade directly. Audio requests
    carry `BRP-Session`. Transient failures use a bounded BRP retry with a
    fresh clock and ring. Denial, revocation or an unsupported stream stops
    playback. There is no MP3 endpoint request or alternate decoder.
+   Blood runs the [WebSocket](../brp/network.blood) and [HTTP reads](../brp/exchange.blood)
+   on independent workers. The same reader handles discovery, snapshots,
+   artwork and SSE without following redirects. [SocketIO](src/main/java/org/bloodlet/radio/SocketIO.kt)
+   provides IPv4 and IPv6 sockets, Android system trust and HTTPS hostname
+   verification through [JNI](core/jvm/binding.blood). Closing the socket interrupts
+   pending I/O. Only the newest complete event waits for the UI thread.
 5. After successful sign-in, `SavedLogin.kt` encrypts the Basic authorization
    value with AES-GCM using an app-specific key in Android Keystore. The
-   canonical origin (scheme, host and port) is authenticated with the record.
-   Private preferences hold one encrypted login and are excluded from backups.
+   [canonical origin](core/address.blood) (scheme, host and port) is authenticated
+   with the record. [Activity state](core/activity.blood) rejects stale login
+   replies and waits for a foreground Activity before requesting autoplay.
+   [Private preferences](core/jvm/preferences.blood) hold one encrypted login
+   and are excluded from backups. Sign-out commits deletion before disconnecting.
    Restoration checks the anonymous directory first and uses the saved login
    only after a Basic challenge or an explicit offer of optional sign-in.
-   A rejected login prompts for new credentials. Network failures preserve
+   [Discovery](core/jvm/api.blood) resolves the saved station against the
+   filtered BRP directory and passes the rows to the main looper with a
+   single-use handle. Stale completions discard the handle. An empty directory cannot save
+   a new login. A rejected login prompts for new credentials. Network failures preserve
    the saved login so **Connect** can retry.
-6. `StationDrawer.kt` handles horizontal gestures, leaving vertical scrolling
+6. [Gesture handling](core/swipe.blood) classifies swipes and decides where the
+   drawer settles. The release position accounts for missed motion events
+   on slow frames. The [sidebar planner](core/sidebar.blood) limits decoded
+   image sizes and schedules metadata and cover requests. The [drawer](core/drawer.blood)
+   retains the row metadata, bounds each cached title and
+   artist to 512 UTF-8 bytes and promotes prefetched images by path. Each
+   completion frees a slot before Blood chooses the next job. The window
+   plan cancels work outside the visible range, gives
+   the selected station's player feed priority and computes the next wake
+   time across all rows. `StationDrawer.kt` animates the drawer and leaves vertical scrolling
    to the player and station list. While the app is visible, `StationList.kt`
    preloads covers for a window of up to 12 stations at the current scroll
    position. It reads `/now?schedule=1` and starts fetching the next cover
@@ -104,7 +165,8 @@ This is a development build. Keep the local debug key private.
 
 ## Device test
 
-After a build, run `bin/test-timing` on the build host with a C17 compiler.
+After a build, run `bin/test-timing` on the build host with a C17 compiler
+and the host libopus development package.
 It checks two simulated minutes of numbered stereo frames through the Blood
 receiver, with burst writes, timestamp jitter, variable network delays and
 track changes. The test verifies continuity without playing any sound.
@@ -119,6 +181,8 @@ With Node 22+, Python 3 and FFmpeg:
 ```sh
 ANDROID_SERIAL=emulator-5554 bin/test-emulator
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --guest
+ANDROID_SERIAL=emulator-5554 bin/test-emulator --rotate
+ANDROID_SERIAL=emulator-5554 bin/test-emulator --opt-out
 ```
 
 The test starts a temporary local Worker with silent tracks and random
@@ -132,7 +196,11 @@ sign-in, offline retry, automatic playback of the last station, sign-out and
 opting out. It checks that opening a preview again keeps the same stream
 and that returning from Home after pausing rejoins live. It writes a
 sample player screenshot under `build/`. The `--guest` run checks public
-station autoplay and disconnect. No external station is contacted.
+station autoplay and disconnect. `--opt-out` checks password visibility
+and verifies that declining storage brings back Connect on restart.
+On a portrait phone emulator, `--rotate`
+also checks landscape scrolling, restored controls and uninterrupted
+playback across Activity recreation. No external station is contacted.
 
 Remaining device checks include physical Bluetooth output, audio latency,
 network handoff, extended screen-off playback and battery use.

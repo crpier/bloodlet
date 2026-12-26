@@ -1,0 +1,310 @@
+namespace bloodlet
+
+// Console data is rendered as text nodes by the browser. The browser also
+// formats timestamps in its locale. Never send form credentials to this view.
+@derive(Copy, std.Json)
+priv struct Summary {
+    priv active: u64
+    priv analytics: bool = true
+    priv tuneIns: u64 = 0
+    priv bytes: u64 = 0
+    priv bitsPerSecond: u64 = 0
+}
+
+@derive(std.Json)
+priv struct HealthRow {
+    priv id: str
+    priv name: str
+    priv health: str
+    priv active: u64 = 0
+    priv reason: str
+    priv changed: u64
+    priv reindex: u64
+}
+
+@derive(std.Json)
+priv struct SessionRow {
+    priv id: str
+    priv user: str = ""
+    priv station: str
+    priv format: str
+    priv duration: u64
+    priv bytes: u64
+}
+
+@derive(std.Json)
+priv struct AccountRow {
+    priv name: str
+    priv login: str
+    priv groups: Vec<str>
+    priv disabled: bool
+}
+
+@derive(std.Json)
+priv struct Dashboard {
+    priv name: str
+    priv manage: bool
+    priv disconnect: bool
+    priv totals: Summary
+    priv stations: Vec<HealthRow>
+    priv sessions: Vec<SessionRow>
+    priv users: Vec<AccountRow>
+}
+
+@derive(std.Json)
+priv struct ConsoleRow {
+    priv title: str
+    priv details: str
+    priv changed: u64 = 0
+    priv action: str = ""
+    priv url: str = ""
+    priv method: str = "POST"
+    priv edit: Option<LoginForm> = .None
+}
+
+@derive(std.Json)
+priv struct LoginForm {
+    priv button: str = "Edit login"
+    priv title: str
+    priv hint: str
+    priv url: str
+    priv saved: str
+}
+
+// Only the latest dashboard request can repaint. Opening the login editor
+// invalidates outstanding refreshes. An accepted mutation holds the editor
+// until its result arrives, including when Escape is pressed.
+@derive(Copy)
+@repr(C)
+pub struct ConsoleState {
+    pub serial: u32 = 0
+    pub loading: u32 = 0
+    pub editing: u32 = 0
+    pub saving: u32 = 0
+}
+
+@export("bl_console_size")
+pub fn console_size() -> u32 { std.mem.size_of<ConsoleState>().to_u32() }
+
+@export("bl_console_event")
+pub fn console_event(mut s: ConsoleState, event: u32, value: u32) -> u32 {
+    console_transition(mut s, event, value)
+}
+
+@overflow(wrap)
+priv fn console_transition(mut s: ConsoleState, event: u32, value: u32) -> u32 {
+    match event {
+        0 => {
+            s = ConsoleState {}
+            1
+        },
+        // The timer supplies document visibility and focus. Explicit
+        // refreshes (2) also supersede older requests after a mutation.
+        1 | 2 => {
+            if s.editing != 0 || (event == 1 && (value != 0 || s.loading != 0)) { return 0 }
+            s.serial += 1
+            if s.serial == 0 { s.serial = 1 }
+            s.loading = s.serial
+            s.serial
+        },
+        3 => {
+            if value == 0 || value != s.loading { return 0 }
+            s.loading = 0
+            1
+        },
+        4 => {
+            if s.editing != 0 { return 0 }
+            s.loading = 0
+            s.editing = 1
+            1
+        },
+        5 => {
+            if s.saving != 0 || s.editing == 0 { return 0 }
+            s.editing = 0
+            1
+        },
+        6 => {
+            if s.saving != 0 || s.editing == 0 { return 0 }
+            s.saving = 1
+            1
+        },
+        7 => {
+            if s.saving == 0 { return 0 }
+            s.saving = 0
+            if value == 0 { return 0 }
+            s.editing = 0
+            if value == 2 { 2 } else { 1 }
+        },
+        _ => 0,
+    }
+}
+
+test "editing retires older dashboard responses and commits a login once" {
+    let s = ConsoleState {}
+    let first = console_event(mut s, 2, 0)
+    assert first != 0 && console_event(mut s, 1, 0) == 0
+    let next = console_event(mut s, 2, 0)
+    assert console_event(mut s, 3, first) == 0
+    assert console_event(mut s, 4, 0) == 1 && console_event(mut s, 3, next) == 0
+    assert console_event(mut s, 6, 0) == 1 && console_event(mut s, 5, 0) == 0
+    assert console_event(mut s, 6, 0) == 0 && console_event(mut s, 7, 0) == 0
+    assert console_event(mut s, 6, 0) == 1 && console_event(mut s, 7, 2) == 2
+    assert console_event(mut s, 1, 1) == 0 && console_event(mut s, 1, 0) != 0
+}
+
+@derive(std.Json)
+priv struct Submission {
+    priv login: str
+    priv original: str = ""
+    priv matches: bool
+    priv passwordBytes: u64
+}
+
+priv fn submit_login(edit: Submission) -> str {
+    if !edit.matches { return "Passwords don’t match." }
+    if edit.passwordBytes == 0 && edit.login == edit.original { return "close" }
+    if !valid_edit(edit.login, edit.passwordBytes) { return "Enter a valid username and password." }
+    "save"
+}
+
+@export("bl_submit")
+pub fn submit_json(input: [u8], mut out: [u8]) -> i32 {
+    let edit = try { std.json.decode_bytes<Submission>(input)? } catch { std.json.Bad { .. } => return 0 }
+    write_projection(std.json.encode(submit_login(edit)), mut out)
+}
+
+@derive(std.Json)
+priv struct ConsoleView {
+    priv totals: str
+    priv stations: Vec<ConsoleRow> = []
+    priv sessions: Vec<ConsoleRow> = []
+    priv users: Vec<ConsoleRow> = []
+}
+
+priv fn amount(bytes: u64) -> str {
+    let whole = bytes / 1048576
+    let fraction = (bytes % 1048576 * 100 + 524288) / 1048576
+    if fraction == 100 { return "${whole + 1}.00 MiB" }
+    if fraction < 10 { return "${whole}.0${fraction} MiB" }
+    "${whole}.${fraction} MiB"
+}
+
+priv fn summary_text(stats: Summary) -> str {
+    let active = "${stats.active} connected"
+    if !stats.analytics { return "$active · Analytics off" }
+    let kbps = stats.bitsPerSecond / 1000 + (stats.bitsPerSecond % 1000 + 500) / 1000
+    "$active · ${stats.tuneIns} tune-ins · ${amount(stats.bytes)} sent · $kbps kbps"
+}
+
+priv fn health_row(row: HealthRow, manage: bool) -> ConsoleRow {
+    let details = "${row.active} connected"
+    if !row.reason.is_empty() { details.push(" · ${row.reason}") }
+    let result = ConsoleRow { title: "${row.name} · ${row.health}", details, changed: row.changed }
+    if manage && row.reindex > 0 && slug(row.id, 128) {
+        result.action = "Retry"
+        result.url = "/api/admin/stations/${row.id}/retry"
+    }
+    result
+}
+
+priv fn session_row(row: SessionRow, disconnect: bool) -> ConsoleRow {
+    let label = if row.user.is_empty() { "Guest" } else { row.user.clone() }
+    let protocol = std.text.ascii_upper_str(row.format)
+    let result = ConsoleRow {
+        title: "$label · ${row.station}",
+        details: "$protocol · ${row.duration}s · ${amount(row.bytes)}",
+    }
+    if disconnect && !row.id.is_empty() {
+        for i in 0..row.id.len() {
+            if !token_char(row.id.byte(i)) { return result }
+        }
+        result.action = "Disconnect"
+        result.method = "DELETE"
+        result.url = "/api/admin/sessions/${row.id}"
+    }
+    result
+}
+
+priv fn account_row(row: AccountRow, current: str) -> ConsoleRow {
+    let status = if row.disabled { "Disabled" } else { "Enabled" }
+    let details = "${row.name} · $status"
+    for group in row.groups { details.push(" · $group") }
+    let result = ConsoleRow { title: row.login.clone(), details }
+    if !slug(row.name, 63) { return result }
+    let own = current == row.name
+    result.edit = .Some(LoginForm {
+        title: "Edit ${row.name} login",
+        hint: if own { "You’ll sign in again after saving." } else { "Saving disconnects this account’s active sessions." },
+        url: "/api/admin/users/${row.name}/credentials",
+        saved: "Saved login for ${row.name}.",
+    })
+    if !own {
+        result.action = if row.disabled { "Enable" } else { "Disable" }
+        let command = if row.disabled { "enable" } else { "disable" }
+        result.url = "/api/admin/users/${row.name}/$command"
+    }
+    result
+}
+
+priv fn console_view(data: Dashboard) -> ConsoleView {
+    let result = ConsoleView { totals: summary_text(data.totals) }
+    for row in data.stations { result.stations.push(health_row(row, data.manage)) }
+    for row in data.sessions { result.sessions.push(session_row(row, data.disconnect)) }
+    if data.sessions.is_empty() {
+        result.sessions.push(ConsoleRow { title: "No active listeners", details: "" })
+    }
+    if data.manage {
+        for row in data.users { result.users.push(account_row(row, data.name)) }
+    }
+    result
+}
+
+@export("bl_console")
+pub fn console_json(input: [u8], mut out: [u8]) -> i32 {
+    let data = try { std.json.decode_bytes<Dashboard>(input)? } catch { std.json.Bad { .. } => return 0 }
+    write_projection(std.json.encode(console_view(data)), mut out)
+}
+
+// Keep bl_console's flat response for a tab loading the older script.
+@export("bl_dashboard")
+pub fn dashboard_json(input: [u8], mut out: [u8]) -> i32 {
+    let data = try { std.json.decode_bytes<Dashboard>(input)? } catch { std.json.Bad { .. } => return 0 }
+    let view = console_view(data)
+    let lists = Map.new<str, Vec<ConsoleRow>>()
+    lists.insert("health", view.stations)
+    lists.insert("sessions", view.sessions)
+    lists.insert("users", view.users)
+    write_projection(std.json.encode(ConsolePanel { manage: data.manage, totals: view.totals, lists }), mut out)
+}
+
+@derive(std.Json)
+priv struct ConsolePanel {
+    priv manage: bool
+    priv totals: str
+    priv lists: Map<str, Vec<ConsoleRow>>
+}
+
+test "dashboard shows actions by permission, never lets an operator disable self" {
+    let data = Dashboard {
+        name: "ops", manage: false, disconnect: true,
+        totals: Summary { active: 1, analytics: false }, stations: [],
+        sessions: [SessionRow { id: "1-2", station: "one", format: "brp", duration: 5, bytes: 524288 }],
+        users: [AccountRow { name: "ops", login: "Alex", groups: [], disabled: false }],
+    }
+    let view = console_view(data)
+    assert view.users.is_empty() && view.totals == "1 connected · Analytics off"
+    assert view.sessions[0].method == "DELETE" && view.sessions[0].title == "Guest · one"
+    assert view.sessions[0].details == "BRP · 5s · 0.50 MiB"
+    data.manage = true
+    data.disconnect = false
+    view = console_view(data)
+    assert view.sessions[0].action.is_empty() && view.users[0].action.is_empty()
+    assert view.users[0].edit.is_some()
+    let edit = Submission { login: "Alex", original: "Alex", matches: true, passwordBytes: 0 }
+    assert submit_login(edit) == "close"
+    edit.passwordBytes = 10
+    assert submit_login(edit) == "save"
+    edit.matches = false
+    assert submit_login(edit) == "Passwords don’t match."
+    assert amount(1048575) == "1.00 MiB" && amount(0) == "0.00 MiB"
+}

@@ -1,0 +1,158 @@
+namespace bloodlet
+
+// Each pull may retry one range read. A publication or another listener
+// repairing this station makes a failed read obsolete. Never quarantine a
+// recording in the replacement station because an old request failed.
+// 0 abandon, positive wait milliseconds, -1 quarantine, -2 R2 outage,
+// -3 seek on the current station without editing it.
+pub fn mp3_fault(attempt: u32, stopped: u32, current: u32, outage: u32) -> i32 {
+    if stopped != 0 { return 0 }
+    if current == 0 { return -3 }
+    if attempt == 0 { return 80 }
+    if outage != 0 { -2 } else { -1 }
+}
+
+pub fn resume_tick(due: u64, now: u64) -> u64 { std.num.max(due, now) }
+
+test "a cancelled or superseded read cannot quarantine the next rotation" {
+    assert mp3_fault(0, 0, 1, 0) == 80 && mp3_fault(0, 0, 1, 1) == 80
+    assert mp3_fault(1, 0, 1, 0) == -1 && mp3_fault(1, 0, 1, 1) == -2
+    assert mp3_fault(1, 0, 0, 1) == -3 && mp3_fault(0, 1, 0, 0) == 0
+    assert resume_tick(500, 300) == 500 && resume_tick(500, 900) == 900
+}
+
+// A stream's frame cursor is relative to the recording. A retained play
+// may finish before the recording does. Send only complete MPEG frames
+// whose first sample precedes the cut. Never round a per-frame duration.
+priv fn frame_stop(start: u64, end: u64, frames: u64, hz: u64) -> u64 {
+    if frames == 0 || frames > 4294967295 || start >= end ||
+        (hz != 32000 && hz != 44100 && hz != 48000) { return 0 }
+    let length = end - start
+    let duration = ticks(frames * 1152, hz)
+    if length > duration { return 0 }
+    if length == duration { return frames }
+    mp3_frame(length - 1, hz) + 1
+}
+
+// Negative closes a lagging stream, zero reads now, positive waits in
+// ticks. The second output word is the next occurrence tick, or zero when
+// there is still audio in this play. Re-evaluate the epoch after waiting:
+// recovery or a publication can change the source while the host sleeps.
+pub fn pump(start: u64, end: u64, frame: u64, frames: u64, hz: u64,
+            now: u64, lag: u64, burst: u64, mut out: [u64]) -> i64 {
+    if out.len() != 2 || end > 9007199254740991 || lag > 300 || burst > 15 { return -1 }
+    let stop = frame_stop(start, end, frames, hz)
+    if stop == 0 || frame > stop { return -1 }
+    if frame == stop {
+        out[0] = end
+        out[1] = end
+        return 0
+    }
+    let due = frame_due(start, frame, hz)
+    out[0] = due
+    out[1] = 0
+    pace(due, now, lag, burst)
+}
+
+// One plan per read attempt, including the retry. 0 rejects, 1 reuses a
+// verified index, 2 reads an R2 index page, 3 uses the independent mirror,
+// 4 discards the old reader and seeks after an intervening cut.
+// Output: next frame (or seek tick), index byte offset, index byte length,
+// expected total index size. The sentinel after the last frame is required.
+pub fn mp3_read(start: u64, end: u64, frame: u64, frames: u64, hz: u64, epoch: u64,
+                now: u64, base: u64, available: u32, mirrored: u32, fallback: u32,
+                mut out: [u64]) -> u32 {
+    if out.len() != 4 || end > 9007199254740991 { return 0 }
+    let stop = frame_stop(start, end, frames, hz)
+    if frame >= stop { return 0 }
+    let cut = start < epoch && epoch < end
+    let limit = if cut { frame_stop(start, epoch, frames, hz) } else { stop }
+    if frame >= limit {
+        out[0] = std.num.max(now, frame_due(start, frame, hz))
+        return 4
+    }
+    let next = std.num.min(frame + 8, limit)
+    let backup = mirrored != 0 && (fallback != 0 || start < epoch)
+    out[0] = next
+    out[1] = frame * 4
+    out[2] = 0
+    out[3] = (frames + 1) * 4
+    if backup {
+        out[2] = index_count(frame, frames, 1).to_u64() * 4
+        return 3
+    }
+    if base <= frame && next - base < available.to_u64() { return 1 }
+    out[2] = index_count(frame, frames, 0).to_u64() * 4
+    2
+}
+
+// Return the bytes left until the next metadata interval. Negative marks
+// an insertion within this block; the magnitude is the split position.
+pub fn icy_split(remaining: u32, size: u32) -> i32 {
+    if remaining == 0 || remaining > 16384 || size > 16384 { return 0 }
+    if size < remaining { return (remaining - size).to_i32() }
+    -remaining.to_i32()
+}
+
+priv fn same_tag(last: [u8], tag: [u8]) -> bool {
+    if last.len() != tag.len() { return false }
+    for i in 0..last.len() {
+        if last[i] != tag[i] { return false }
+    }
+    true
+}
+
+// The ICY length byte and its payload do not count towards the next
+// interval. Consecutive identical titles consume just one zero byte.
+pub fn icy_insert(block: [u8], split: u32, last: [u8], tag: [u8], mut out: [u8]) -> u32 {
+    let at = split.to_u64()
+    if at == 0 || at > block.len() || block.len() > 16384 ||
+        tag.is_empty() || tag.len() != tag[0].to_u64() * 16 + 1 { return 0 }
+    let repeat = same_tag(last, tag)
+    let length = if repeat { 1u64 } else { tag.len() }
+    if out.len() < block.len() + length { return 0 }
+    for i in 0..at { out[i] = block[i] }
+    if repeat {
+        out[at] = 0
+    } else {
+        for i in 0..length { out[at + i] = tag[i] }
+    }
+    for i in at..block.len() { out[i + length] = block[i] }
+    (block.len() + length).to_u32()
+}
+
+@export("bl_icy_interval")
+pub fn icy_interval() -> u32 { 16384 }
+
+test "MP3 plans stop at the exact sentinel and switch readers across a cut" {
+    let out = [0u64; 4]
+    let start = 85000000000000u64
+    let end = start + ticks(20000 * 1152, 44100)
+    let cut = start + ticks(11 * 1152, 44100)
+    assert mp3_read(start, end, 0, 20000, 44100, start, start, 0, 0, 0, 0, mut out) == 2
+    assert out[0] == 8 && out[1] == 0 && out[2] == 65536 && out[3] == 80004
+    assert mp3_read(start, end, 8, 20000, 44100, cut, start, 0, 12, 0, 0, mut out) == 1
+    assert out[0] == 11 && out[2] == 0
+    assert mp3_read(start, end, 11, 20000, 44100, cut, start, 0, 12, 0, 0, mut out) == 4
+    assert out[0] == cut
+    assert mp3_read(start, end, 8, 20000, 44100, cut, start, 0, 11, 0, 0, mut out) == 2
+    assert out[1] == 32
+    assert mp3_read(start, end, 19999, 20000, 44100, start, start, 0, 0, 1, 1, mut out) == 3
+    assert out[0] == 20000 && out[2] == 8
+    let time = [0u64; 2]
+    assert pump(start, cut, 11, 20000, 44100, cut, 1, 0, mut time) == 0 && time[1] == cut
+    assert pump(start, end, 11, 20000, 44100, start, 1, 0, mut time) == (cut - start).to_i64()
+    assert frame_stop(start, cut + 1, 20000, 44100) == 12
+}
+
+test "ICY intervals preserve both sides of the split and suppress duplicate titles" {
+    let tag = [0u8; 17]
+    tag[0] = 1
+    let block = [2u8, 3, 4]
+    let out = [0u8; 20]
+    assert icy_split(4, 3) == 1 && icy_split(1, 3) == -1 && icy_split(3, 3) == -3
+    assert icy_insert(block, 1, tag[0..0], tag, mut out) == 20
+    assert out[0] == 2 && out[1] == 1 && out[18] == 3 && out[19] == 4
+    assert icy_insert(block, 3, tag, tag, mut out) == 4
+    assert out[0] == 2 && out[1] == 3 && out[2] == 4 && out[3] == 0
+}

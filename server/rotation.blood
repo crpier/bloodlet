@@ -1,0 +1,121 @@
+namespace bloodlet
+
+// Compile a catalog once, without putting titles, artwork or R2 keys on
+// the per-cycle path. Missing album tags mean an independent recording.
+@derive(std.Json)
+priv struct RotationTrack {
+    priv duration: u64
+    priv artist: str = ""
+    priv album: str = ""
+    priv albumArtist: str = ""
+    priv disc: u64 = 0
+    priv number: u64 = 0
+}
+
+@derive(Copy)
+priv struct AlbumEntry {
+    priv group: u64
+    priv disc: u64
+    priv number: u64
+    priv index: u64
+}
+
+priv fn group_entries(tracks: Vec<RotationTrack>, albums: bool) -> Vec<AlbumEntry> {
+    let rows = Vec.with_capacity<AlbumEntry>(tracks.len())
+    let groups = std.BTreeMap.new<str, u64>()
+    let count = 0u64
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        let group = count
+        if albums && !t.album.is_empty() {
+            let artist = if t.albumArtist.is_empty() { t.artist.clone() } else { t.albumArtist.clone() }
+            // Length prefix separates e.g. ["a:b","c"] from ["a","b:c"].
+            let key = "${artist.len()}:$artist${t.album}"
+            group = groups.get_cloned(key) ?? count
+            if group == count { groups.insert(key, group) }
+        }
+        if group == count { count += 1 }
+        rows.push(AlbumEntry { group, disc: std.num.max(1u64, t.disc), number: t.number, index: i })
+    }
+    if albums {
+        rows.sort_by { a, b =>
+            if a.group != b.group { a.group.cmp(b.group) }
+            else if a.disc != b.disc { a.disc.cmp(b.disc) }
+            else { a.number.cmp(b.number) }
+        }
+    }
+    rows
+}
+
+// Header: total ticks, number of groups. Three n-word planes follow:
+// exclusive group ends, sorted track indices and corresponding durations.
+priv fn build_program(tracks: Vec<RotationTrack>, albums: bool, mut out: [u64]) -> u32 {
+    let n = tracks.len()
+    if n == 0 || out.len() != 2 + n * 3 { return 0 }
+    let rows = group_entries(tracks, albums)
+    let total = 0u64
+    for i in 0..n {
+        let row = rows[i]
+        let duration = tracks[row.index].duration
+        if duration == 0 || duration > 9007199254740991 - total { return 0 }
+        total += duration
+        out[2 + row.group] = i + 1
+        out[2 + n + i] = row.index
+        out[2 + n * 2 + i] = duration
+    }
+    out[0] = total
+    out[1] = rows[n - 1].group + 1
+    1
+}
+
+// Generate one absolute cycle. Output is split into order and exclusive
+// end ticks, so the existing binary search works without copying a catalog.
+priv fn rotate(program: [u64], randomized: u32, seed: u64, cycle_id: u64, mut out: [u64]) -> u32 {
+    let n = out.len() / 2
+    if n == 0 || out.len() != n * 2 || program.len() != 2 + 3 * n { return 0 }
+    let count = program[1]
+    if count == 0 || count > n { return 0 }
+    let groups = Vec.with_capacity<u64>(count)
+    for i in 0..count { groups.push(i) }
+    if randomized != 0 { shuffle_order(mut groups.items.slice_mut(0, count), seed, cycle_id) }
+    let pos = 0u64
+    let tick = 0u64
+    for group in groups {
+        let first = if group == 0 { 0u64 } else { program[1 + group] }
+        let stop = program[2 + group]
+        if stop > n || first >= stop || stop - first > n - pos { return 0 }
+        for i in first..stop {
+            let index = program[2 + n + i]
+            let duration = program[2 + 2 * n + i]
+            if index >= n || duration == 0 || duration > 9007199254740991 - tick { return 0 }
+            tick += duration
+            out[pos] = index
+            out[n + pos] = tick
+            pos += 1
+        }
+    }
+    if pos == n && tick == program[0] { 1 } else { 0 }
+}
+
+test "album artist groups compilations with stable ties, untagged tracks stay separate" {
+    let tracks = r#"[{"album":"Live","artist":"A","albumArtist":"Band","disc":2,"duration":2},
+        {"duration":1},{"album":"Live","artist":"B","albumArtist":"Band","number":1,"duration":4},
+        {"album":"Live","artist":"Band","number":1,"duration":8},{"duration":16}]"#
+    let program = [0u64; 17]
+    let out = [0u64; 10]
+    let rows = std.json.decode<Vec<RotationTrack>>(tracks)?
+    assert build_program(rows, true, mut program) == 1
+    assert program[0] == 31 && program[1] == 3
+    assert rotate(program, 0, 0, 0, mut out) == 1
+    assert out[0] == 2 && out[1] == 3 && out[2] == 0 && out[3] == 1 && out[4] == 4
+    assert out[5] == 4 && out[6] == 12 && out[9] == 31
+    for cycle_id in 0..32u64 {
+        assert rotate(program, 1, 42, cycle_id, mut out) == 1
+        for i in 0..5u64 {
+            if out[i] == 2 { assert i <= 2 && out[i + 1] == 3 && out[i + 2] == 0 }
+        }
+    }
+    assert build_program(rows, false, mut program) == 1
+    assert rotate(program, 0, 0, 0, mut out) == 1
+    assert out[0] == 0 && out[1] == 1 && out[2] == 2
+}

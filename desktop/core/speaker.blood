@@ -1,0 +1,99 @@
+namespace bloodlet
+
+// All claims outside callbacks hold the thread-loop lock. Callbacks run
+// under the same lock (no RT_PROCESS), so contention never skips a block.
+// Stop and join the loop before destroying the box or its preallocated ring.
+priv struct Speaker {
+    priv stream: u64 = 0
+    priv ring: Vec<f32>
+    priv delivery: Delivery = Delivery {}
+    priv rendered: u64 = 0
+    priv delivered: u64 = 0
+    priv gain: f32
+    priv latency: f64 = 0.0
+    priv failed: bool = false
+    priv interrupted: bool = false
+}
+
+priv fn pipe_gain(d: Device, volume: u32) needs { Pipe } {
+    if d.running == 0 { return }
+    Pipe.lock(d.thread)
+    defer Pipe.unlock(d.thread)
+    let sink = std.hot.box_take<Speaker>(d.owner)
+    sink.gain = std.num.min(volume, 100u32).to_f32() / 100.0
+    std.hot.box_put<Speaker>(d.owner, move sink)
+}
+
+priv fn pipe_status(d: Device, timeout: bool) -> i32 needs { Pipe } {
+    if d.running == 0 { return 4 }
+    Pipe.lock(d.thread)
+    defer Pipe.unlock(d.thread)
+    let sink = std.hot.box_take<Speaker>(d.owner)
+    defer std.hot.box_put<Speaker>(d.owner, move sink)
+    if sink.failed || (timeout && sink.rendered == 0) { return 4 }
+    if sink.interrupted { 0 } else { -1 }
+}
+
+@export("bl_pipe_failed")
+pub fn pipe_failed(owner: u64) {
+    let sink = std.hot.box_take<Speaker>(owner)
+    sink.failed = true
+    std.hot.box_put<Speaker>(owner, move sink)
+}
+
+@export("bl_pipe_stream")
+pub fn pipe_stream(owner: u64) -> u64 {
+    let sink = std.hot.box_take<Speaker>(owner)
+    defer std.hot.box_put<Speaker>(owner, move sink)
+    sink.stream
+}
+
+priv fn pipe_latency(previous: f64, queued: u64, buffered: u64, delay: i64, num: u32, denom: u32) -> f64 {
+    if denom == 0 { return previous }
+    let queue = (queued.to_f64() + buffered.to_f64()) / 48000.0
+    std.num.clamp(queue + delay.to_f64() * num.to_f64() / denom.to_f64(), 0.0, 1.0)
+}
+
+priv fn fill_speaker(mut sink: Speaker, mut samples: [f32], requested: u64, now: u64) -> u64 {
+    let previous = sink.delivery.cursor
+    let start = output_tick(previous, now)
+    if realign_pcm(mut sink.ring, previous, start) != 0 {
+        sink.delivery.count = 0
+        sink.interrupted = true
+    }
+    let frames = std.num.min(samples.len() / 2, if requested == 0 { 512u64 } else { requested })
+    render_pcm(mut sink.ring, start, sink.gain, mut samples[0..2 * frames])
+    sink.delivered += advance_delivery(mut sink.delivery, start, frames)
+    sink.rendered += frames
+    frames
+}
+
+@export("bl_pipe_render")
+pub fn pipe_render(owner: u64, mut samples: [f32], requested: u64, queued: u64, buffered: u64,
+                  delay: i64, num: u32, denom: u32) -> u64 {
+    let now = provide { Dispatch } { boottime() }
+    let sink = std.hot.box_take<Speaker>(owner)
+    defer std.hot.box_put<Speaker>(owner, move sink)
+    sink.latency = pipe_latency(sink.latency, queued, buffered, delay, num, denom)
+    fill_speaker(mut sink, mut samples, requested, now)
+}
+
+test "PipeWire callback claims, scales and drains a shared speaker without allocation" {
+    let sink = Speaker { gain: 0.5, ring: Vec.filled<f32>(2048, 0.0) }
+    assert queue_pcm(mut sink.delivery, mut sink.ring, 101, 101, [0.25f32, 0.5]) == 1
+    let owner = std.hot.box_new_shared<Speaker>(move sink)
+    let block = [0.0f32; 1031]
+    let before = std.perf.heap_allocs()
+    let s = std.hot.box_take<Speaker>(owner)
+    assert fill_speaker(mut s, mut block, 0, 101) == 512
+    assert block[0] == 0.125 && block[1] == 0.25
+    assert fill_speaker(mut s, mut block, 1024, 614) == 515
+    assert s.delivery.cursor == 1128 && s.delivered == 1 && s.rendered == 1027
+    assert fill_speaker(mut s, mut block, 1, 26000) == 1 && s.interrupted
+    std.hot.box_put<Speaker>(owner, move s)
+    assert before == std.perf.heap_allocs()
+    std.hot.box_drop<Speaker>(owner)
+    assert pipe_latency(0.1, 0, 0, 50, 1, 0) == 0.1
+    assert pipe_latency(0.0, 12000, 12000, 1, 1, 4) == 0.75
+    assert pipe_latency(0.0, 0, 0, -100, 1, 48000) == 0.0
+}

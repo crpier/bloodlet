@@ -1,0 +1,123 @@
+namespace bloodlet
+
+// Keep the compressed image and the decoded pixels on the JVM. The
+// BitmapFactory bounds pass must succeed before allocating a pixel buffer.
+priv fn checked_bitmap(env: jni.JniEnv, image: jni.JObject) -> jni.JObject
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    if image.raw() == 0 { fail jni.JniError.Failed { code: -1 } }
+    image
+}
+
+priv fn read_bitmap(env: jni.JniEnv, raw: u64, small: u32) -> jni.JObject
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let data = jni.JByteArray.from_raw(raw)
+    let size = jni.get_array_length(env, data)?
+    if size < 8 || size > 2097152 { return jni.JObject.null() }
+    let factory = jni.find_class(env, "android/graphics/BitmapFactory")?
+    let options = jni.find_class(env, r"android/graphics/BitmapFactory$Options")?
+    let init = jni.get_method_id(env, options, "<init>", "()V")?
+    let settings = checked_bitmap(env, jni.new_object_a(env, options, init, [])?)?
+    let bounds = jni.get_field_id(env, options, "inJustDecodeBounds", "Z")?
+    let width = jni.get_field_id(env, options, "outWidth", "I")?
+    let height = jni.get_field_id(env, options, "outHeight", "I")?
+    let sample = jni.get_field_id(env, options, "inSampleSize", "I")?
+    let decode = jni.get_static_method_id(env, factory, "decodeByteArray",
+        r"([BIILandroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;")?
+    let args = [jni.JValue.from_obj(data.as_object()), jni.JValue.from_i32(0),
+        jni.JValue.from_i32(size), jni.JValue.from_obj(settings)]
+    jni.set_boolean_field(env, settings, bounds, true)?
+    let _ = jni.call_static_object_method_a(env, factory, decode, args)?
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    let w = jni.get_int_field(env, settings, width)?
+    let h = jni.get_int_field(env, settings, height)?
+    let divisor = image_sample(w, h, small)
+    if divisor == 0 { return jni.JObject.null() }
+    jni.set_int_field(env, settings, sample, divisor)?
+    jni.set_boolean_field(env, settings, bounds, false)?
+    checked_bitmap(env, jni.call_static_object_method_a(env, factory, decode, args)?)?
+}
+
+// Both the cache and the upload path use the actual sampled dimensions.
+// The cache never upscales; the Vulkan upload must have an exact extent.
+priv fn square_bitmap(env: jni.JniEnv, image: jni.JObject, target: i32, exact: bool) -> jni.JObject
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let cls = jni.find_class(env, "android/graphics/Bitmap")?
+    let width = jni.get_method_id(env, cls, "getWidth", "()I")?
+    let height = jni.get_method_id(env, cls, "getHeight", "()I")?
+    let w = jni.call_int_method_a(env, image, width, [])?
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    let h = jni.call_int_method_a(env, image, height, [])?
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    let side = std.num.min(w, h)
+    if side <= 0 || w > 4096 || h > 4096 { return jni.JObject.null() }
+    let square = image
+    if w != h {
+        let crop = jni.get_static_method_id(env, cls, "createBitmap",
+            "(Landroid/graphics/Bitmap;IIII)Landroid/graphics/Bitmap;")?
+        square = checked_bitmap(env, jni.call_static_object_method_a(env, cls, crop, [
+            jni.JValue.from_obj(image), jni.JValue.from_i32((w - side) / 2),
+            jni.JValue.from_i32((h - side) / 2), jni.JValue.from_i32(side), jni.JValue.from_i32(side)])?)?
+    }
+    if side == target || (!exact && side < target) { return square }
+    let scale = jni.get_static_method_id(env, cls, "createScaledBitmap",
+        "(Landroid/graphics/Bitmap;IIZ)Landroid/graphics/Bitmap;")?
+    checked_bitmap(env, jni.call_static_object_method_a(env, cls, scale, [
+        jni.JValue.from_obj(square), jni.JValue.from_i32(target), jni.JValue.from_i32(target),
+        jni.JValue.from_bool(true)])?)?
+}
+
+@export("Java_org_bloodlet_radio_Core_bitmap")
+pub fn java_bitmap(raw: u64, instance: u64, bytes: u64, small: u8) -> u64 {
+    let _ = instance
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let image = read_bitmap(env, bytes, small.to_u32()) ?? return 0
+        if image.raw() == 0 || small == 0 { return image.raw() }
+        let thumb = square_bitmap(env, image, 144, false) ?? return 0
+        thumb.raw()
+    } }
+}
+
+priv fn rgba_bitmap(env: jni.JniEnv, cls: jni.JClass, image: jni.JObject) -> jni.JObject
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let config = jni.find_class(env, r"android/graphics/Bitmap$Config")?
+    let lookup = jni.get_static_method_id(env, config, "valueOf", r"(Ljava/lang/String;)Landroid/graphics/Bitmap$Config;")?
+    let name = jni.new_string_utf(env, "ARGB_8888")?
+    let rgba = checked_bitmap(env, jni.call_static_object_method_a(env, config, lookup,
+        [jni.JValue.from_obj(name.as_object())])?)?
+    let get = jni.get_method_id(env, cls, "getConfig", r"()Landroid/graphics/Bitmap$Config;")?
+    let actual = jni.call_object_method_a(env, image, get, [])?
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    if jni.is_same_object(env, actual, rgba)? { return image }
+    let copy = jni.get_method_id(env, cls, "copy", r"(Landroid/graphics/Bitmap$Config;Z)Landroid/graphics/Bitmap;")?
+    checked_bitmap(env, jni.call_object_method_a(env, image, copy,
+        [jni.JValue.from_obj(rgba), jni.JValue.from_bool(false)])?)?
+}
+
+// BloodView copies the JVM array once when posting to the render thread.
+// Write pixels directly after the UTF-8 key, without a native pixel copy.
+priv fn texture_frame(env: jni.JniEnv, image: jni.JObject, key: str, small: bool) -> jni.JObject
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let side = if small { 144i32 } else { 384i32 }
+    let scaled = square_bitmap(env, image, side, true)?
+    if scaled.raw() == 0 { return scaled }
+    let cls = jni.find_class(env, "android/graphics/Bitmap")?
+    let rgba = rgba_bitmap(env, cls, scaled)?
+    let count = jni.get_method_id(env, cls, "getByteCount", "()I")?
+    let size = jni.call_int_method_a(env, rgba, count, [])?
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    if size != side * side * 4 { return jni.JObject.null() }
+    let offset = key.len().to_i32()
+    let frame = jni.new_byte_array(env, offset + size)?
+    jni.set_byte_array_region(env, frame, 0, key)?
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    let buffer = jni.find_class(env, "java/nio/ByteBuffer")?
+    let wrap = jni.get_static_method_id(env, buffer, "wrap", "([BII)Ljava/nio/ByteBuffer;")?
+    let pixels = checked_bitmap(env, jni.call_static_object_method_a(env, buffer, wrap, [
+        jni.JValue.from_obj(frame.as_object()), jni.JValue.from_i32(offset), jni.JValue.from_i32(size)])?)?
+    let write = jni.get_method_id(env, cls, "copyPixelsToBuffer", "(Ljava/nio/Buffer;)V")?
+    jni.call_void_method_a(env, rgba, write, [jni.JValue.from_obj(pixels)])?
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    frame.as_object()
+}

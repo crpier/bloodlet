@@ -1,0 +1,75 @@
+namespace bloodlet
+
+// Accept the desktop registry's two- or three-letter languages and optional
+// two-letter region. Only validated codes become catalog filenames.
+@export("bl_language")
+pub fn language_code(bytes: [u8]) -> u32 {
+    valid_language(bytes)
+}
+
+priv fn valid_language(bytes: [u8]) -> u32 {
+    if bytes.len() < 2 || bytes.len() > 6 { return 0 }
+    let base = if bytes.len() >= 5 { bytes.len() - 3 } else { bytes.len() }
+    if base > 3 { return 0 }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if i == base {
+            if b != 45 { return 0 }
+        } else if b < 97 || b > 122 {
+            if i < base || b < 65 || b > 90 { return 0 }
+        }
+    }
+    1
+}
+
+// Whole-count CLDR categories supported by the Omarchy registry. Use the
+// language of the actual catalog entry, including fallback translations.
+priv fn plural_form(code: str, n: u64) -> str {
+    let ones = n % 10
+    let pair = n % 100
+    let million = n != 0 && n % 1000000 == 0
+    let singular = ones == 1 && pair != 11
+    let few = ones >= 2 && ones <= 4 && (pair < 12 || pair > 14)
+    match code {
+        "ja" | "ko" | "zh-CN" | "zh-TW" | "th" | "vi" | "id" | "ms" => "other",
+        "hi" | "bn" | "fa" | "si" => if n <= 1 { "one" } else { "other" },
+        "fr" | "pt-BR" => if n <= 1 { "one" } else if million { "many" } else { "other" },
+        "ca" | "es-MX" | "it" | "pt" => if n == 1 { "one" } else if million { "many" } else { "other" },
+        "fil" => if ones == 4 || ones == 6 || ones == 9 { "other" } else { "one" },
+        "is" => if singular { "one" } else { "other" },
+        "cs" | "sk" => if n == 1 { "one" } else if n >= 2 && n <= 4 { "few" } else { "other" },
+        "pl" => if n == 1 { "one" } else if few { "few" } else { "many" },
+        "ru" | "uk" => if singular { "one" } else if few { "few" } else { "many" },
+        "hr" | "sr" => if singular { "one" } else if few { "few" } else { "other" },
+        "sl" => match pair { 1 => "one", 2 => "two", 3 | 4 => "few", _ => "other" },
+        "lt" => if pair >= 11 && pair <= 19 { "other" } else if ones == 1 { "one" }
+                else if ones >= 2 { "few" } else { "other" },
+        "lv" => if ones == 0 || (pair >= 11 && pair <= 19) { "zero" }
+                else if ones == 1 { "one" } else { "other" },
+        "ro" => if n == 1 { "one" } else if n == 0 || (pair >= 1 && pair <= 19) { "few" } else { "other" },
+        "ar" => match n {
+            0 => "zero", 1 => "one", 2 => "two",
+            _ => if pair >= 3 && pair <= 10 { "few" } else if pair >= 11 { "many" } else { "other" },
+        },
+        "he" => if n == 1 { "one" } else if n == 2 { "two" } else { "other" },
+        "ga" => if n == 1 { "one" } else if n == 2 { "two" } else if n >= 3 && n <= 6 { "few" }
+                else if n >= 7 && n <= 10 { "many" } else { "other" },
+        _ => if n == 1 { "one" } else { "other" },
+    }
+}
+
+@export("bl_plural")
+pub fn plural(bytes: [u8], count: i64, mut out: [u8]) -> i32 {
+    let code = std.text.from_utf8_slice(bytes) ?? "en"
+    let n = if count < 0 { (-(count + 1)).to_u64() + 1 } else { count.to_u64() }
+    write_projection(plural_form(code, n), mut out)
+}
+
+test "regional catalogs, million forms and Slavic teens" {
+    assert language_code("fil") == 1 && language_code("pt-BR") == 1
+    assert language_code("EN") == 0 && language_code("abcd") == 0 && language_code("../en") == 0
+    assert plural_form("pt-BR", 0) == "one" && plural_form("pt", 0) == "other"
+    assert plural_form("fr", 1000000) == "many" && plural_form("ar", 102) == "other"
+    assert plural_form("ru", 112) == "many" && plural_form("ru", 122) == "few"
+    assert plural_form("lv", 11) == "zero" && plural_form("sl", 102) == "two"
+}

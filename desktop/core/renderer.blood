@@ -1,0 +1,172 @@
+namespace bloodlet
+
+// Renderer policy is independent of the child PID, event source and
+// watchdog. 'Reopen' persists until the old child has been reaped.
+@repr(C)
+pub struct Renderer {
+    pub target: u32 = 0
+    pub dirty: u32 = 1
+    pub startup: u32 = 0
+    pub presented: u32 = 0
+    pub result: i32 = 0
+}
+
+priv const WINDOW: u32 = 0
+priv const TRAY: u32 = 1
+priv const REOPEN: u32 = 2
+priv const QUIT: u32 = 3
+
+// Effects: 1 retire, 2 raise, 4 enable artwork, 8 disable artwork,
+// 16 report failure, 32 send a coalesced change notification.
+priv fn renderer_event(mut r: Renderer, event: u32, available: bool, closing: bool) -> u32 {
+    if r.target == QUIT { return 0 }
+    match event {
+        1 | 2 => {
+            if r.target == TRAY || (r.target == WINDOW && closing) {
+                r.target = REOPEN
+                return 4
+            }
+            if event == 2 && available {
+                r.target = TRAY
+                return 9
+            }
+            2
+        },
+        3 => {
+            r.target = QUIT
+            1
+        },
+        4 => {
+            if !available { return 0 }
+            r.target = TRAY
+            9
+        },
+        5 => {
+            r.target = WINDOW
+            r.dirty = 1
+            0
+        },
+        6 | 7 | 8 => {
+            // Normal close, child failure or spawn failure. A requested
+            // teardown never counts as an application exit.
+            if event != 8 && r.target != WINDOW { return 0 }
+            if event == 6 {
+                r.target = QUIT
+                return 0
+            }
+            if available && r.presented != 0 {
+                r.target = TRAY
+                return 24
+            }
+            r.result = 1
+            r.target = QUIT
+            16
+        },
+        9 => {
+            if r.dirty != 0 { return 0 }
+            r.dirty = 1
+            32
+        },
+        _ => 0,
+    }
+}
+
+// 0 exit, 1 dispatch GLib, 2 spawn, 3 wait for restored metadata.
+priv fn renderer_next(r: Renderer, running: u32, waiting: u32, stage: u32) -> u32 {
+    if running != 0 || r.target == TRAY { return 1 }
+    if r.target == QUIT { return 0 }
+    if r.target == WINDOW && r.startup != 0 && waiting != 0 && stage != 2 { return 3 }
+    2
+}
+
+priv fn renderer_snapshot(mut r: Renderer, stage: u32) -> u32 {
+    if r.dirty == 0 { return 0 }
+    r.dirty = 0
+    if stage == 2 { r.startup = 0 }
+    1
+}
+
+test "reopening during teardown waits for the old PID and only a presented window recovers" {
+    let r = Renderer { startup: 1 }
+    assert renderer_next(r, 0, 1, 0) == 3 && renderer_next(r, 0, 0, 1) == 2
+    assert renderer_snapshot(mut r, 1) == 1 && r.startup == 1
+    assert renderer_event(mut r, 9, true, false) == 32
+    assert renderer_event(mut r, 9, true, false) == 0
+    assert renderer_snapshot(mut r, 2) == 1 && r.startup == 0
+    assert renderer_event(mut r, 2, true, false) == 9
+    assert renderer_event(mut r, 1, true, true) == 4
+    assert renderer_next(r, 1, 0, 2) == 1
+    assert renderer_event(mut r, 6, true, true) == 0 && renderer_next(r, 0, 0, 2) == 2
+    assert renderer_event(mut r, 5, true, false) == 0
+    r.presented = 1
+    assert renderer_event(mut r, 7, true, false) == 24 && renderer_next(r, 0, 0, 2) == 1
+    assert renderer_event(mut r, 3, true, false) == 1 && renderer_next(r, 0, 0, 2) == 0
+    r = Renderer {}
+    assert renderer_event(mut r, 8, true, false) == 16 && r.result == 1
+}
+
+// Pixel centers in the largest centered square. Precompute horizontal
+// weights once for a row of 384 pixels and reuse them for all four channels.
+@derive(Copy)
+priv struct Sample {
+    priv first: u64
+    priv second: u64
+    priv weight: f64
+}
+
+priv fn sample_axis(pixel: u64, size: u64, side: u64) -> Sample {
+    let point = (size - side).to_f64() * 0.5 + (pixel.to_f64() + 0.5) * side.to_f64() / 384.0 - 0.5
+    let edge = (size - side).to_f64() * 0.5
+    let v = std.num.clamp(point, edge, edge + (side - 1).to_f64())
+    let first = v.to_u64()
+    Sample { first, second: std.num.min(first + 1, size - 1), weight: v - first.to_f64() }
+}
+
+priv fn interpolate(src: [u8], row: u64, x: Sample) -> f64 {
+    let a = src[row + x.first * 4].to_f64()
+    let b = src[row + x.second * 4].to_f64()
+    a + x.weight * (b - a)
+}
+
+priv fn cover_size(width: i32, height: i32) -> u32 {
+    if width <= 0 || height <= 0 || width > 4096 || height > 4096 || width * height > 4194304 { return 0 }
+    (width * height * 4).to_u32()
+}
+
+priv fn scale_cover(src: [u8], width: i32, height: i32, mut rgba: [u8]) -> u32 {
+    let size = cover_size(width, height)
+    if size == 0 || src.len() != size.to_u64() || rgba.len() < 384 * 384 * 4 { return 0 }
+    if width == 384 && height == 384 {
+        for i in 0..src.len() { rgba[i] = src[i] }
+        return 1
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let side = std.num.min(w, h)
+    let horizontal = [Sample { first: 0, second: 0, weight: 0.0 }; 384]
+    for i in 0..384 { horizontal[i] = sample_axis(i, w, side) }
+    let pos = 0u64
+    for j in 0..384 {
+        let y = sample_axis(j, h, side)
+        let top = y.first * w * 4
+        let bottom = y.second * w * 4
+        for x in horizontal {
+            for c in 0..4 {
+                let a = interpolate(src, top + c, x)
+                let b = interpolate(src, bottom + c, x)
+                rgba[pos] = (a * (1.0 - y.weight) + b * y.weight + 0.5).to_u8()
+                pos += 1
+            }
+        }
+    }
+    1
+}
+
+test "a one pixel crop uses the middle column and preserves alpha" {
+    let out = Vec.filled<u8>(384 * 384 * 4, 0)
+    let image = [0u8, 0, 0, 0, 1, 12, 129, 165, 255, 255, 255, 255]
+    assert scale_cover(image, 3, 1, mut out) == 1
+    for i in 0..out.len() { assert out[i] == image[4 + i % 4] }
+    assert cover_size(4096, 1024) == 16777216 && cover_size(4096, 1025) == 0
+    assert scale_cover(image, 1, 1, mut out) == 0
+}

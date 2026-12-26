@@ -1,26 +1,26 @@
 namespace bloodlet
 
-pub struct BadMp3 { at: u64, reason: str }
+pub struct BadMp3 { pub at: u64, pub reason: str }
 
 @derive(std.Json)
 pub struct Mp3Index {
-    start: u64
-    rate: u64
-    channels: u64
-    duration: u64
+    pub start: u64
+    pub rate: u64
+    pub channels: u64
+    pub duration: u64
     // Relative byte offsets, including one sentinel just past the last frame.
-    offsets: Vec<u64>
+    pub offsets: Vec<u64>
 }
 
-fn marker(data: [u8], at: u64, text: str) -> bool {
+priv fn marker(data: [u8], at: u64, text: str) -> bool {
     if at + text.len() > data.len() { return false }
-    for i in 0u64..text.len() {
+    for i in 0..text.len() {
         if data[at + i] != text.byte(i) { return false }
     }
     true
 }
 
-fn skip_id3(data: [u8]) -> u64 fails { BadMp3 } {
+priv fn skip_id3(data: [u8]) -> u64 fails { BadMp3 } {
     if !marker(data, 0, "ID3") { return 0 }
     if data.len() < 10 || data[3] < 2 || data[3] > 4 {
         fail BadMp3 { at: 0, reason: "invalid ID3v2 header" }
@@ -44,7 +44,7 @@ pub fn index_mp3(data: [u8]) -> Mp3Index fails { BadMp3 } {
     let at = start
     let rate = 0u64
     let channels = 0u64
-    let offsets = Vec.new<u64>()
+    let offsets: Vec<u64> = []
     while at < end {
         if end - at < 4 || data[at] != 255 || data[at + 1] / 2 != 125 {
             fail BadMp3 { at, reason: "expected MPEG-1 Layer III frame" }
@@ -85,9 +85,9 @@ test "tagged VBR preserves frame lengths and strips file metadata" {
     let bytes = std.bytes.Bytes.new()
     bytes.push_str("ID3")
     bytes.push_byte(4)
-    for _ in 0u64..6 { bytes.push_byte(0) }
+    for _ in 0..6 { bytes.push_byte(0) }
     let headers = [148u8, 148u8, 230u8]
-    for frame in 0u64..3 {
+    for frame in 0..3 {
         let header = headers[frame]
         bytes.push_byte(255)
         bytes.push_byte(251)
@@ -101,7 +101,7 @@ test "tagged VBR preserves frame lengths and strips file metadata" {
         }
     }
     bytes.push_str("TAG")
-    for _ in 0u64..125 { bytes.push_byte(0) }
+    for _ in 0..125 { bytes.push_byte(0) }
     let result = index_mp3(bytes.view_of())?
     assert result.start == 394
     assert result.offsets[1] == 384

@@ -1,0 +1,134 @@
+namespace bloodlet
+
+// RadioService retains the Android objects. Resolve them on the main
+// looper for one operation at a time; no global JNI references are needed.
+priv fn field_object(p: Peer, name: str, signature: str) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let id = jni.get_field_id(p.env, p.cls, name, signature)?
+    let value = jni.get_object_field(p.env, p.target, id)?
+    peer_check(p)?
+    jni.JValue.from_obj(value)
+}
+
+priv fn peer_flag(p: Peer, name: str, signature: str, args: [jni.JValue]) -> bool
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let method = jni.get_method_id(p.env, p.cls, name, signature)?
+    let answer = jni.call_boolean_method_a(p.env, p.target, method, args)?
+    peer_check(p)?
+    answer
+}
+
+priv fn system_service(p: Peer, path: str) -> Peer
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let cls = jni.find_class(p.env, path)?
+    let service = java_call(p, "getSystemService", "(Ljava/lang/Class;)Ljava/lang/Object;",
+        [jni.JValue.from_obj(cls.as_object())])?
+    peer(p.env, service.raw())?
+}
+
+priv fn music_attributes(env: jni.JniEnv) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let attributes = builder(env, "android/media/AudioAttributes", "()V", [])?
+    configure(attributes, "setUsage", "I", [arg(1)])?
+    configure(attributes, "setContentType", "I", [arg(2)])?
+    built(attributes)?
+}
+
+priv fn attach_devices(p: Peer, handler: jni.JValue, callback: jni.JValue)
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let power = system_service(p, "android/os/PowerManager")?
+    let lock = java_call(power, "newWakeLock", r"(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;",
+        [arg(1), peer_text(p, "Bloodlet:radio")?])?
+    peer_send(peer(p.env, lock.raw())?, "setReferenceCounted", "(Z)V", [jni.JValue.from_bool(false)])?
+    let focus = builder(p.env, "android/media/AudioFocusRequest", "(I)V", [arg(1)])?
+    configure(focus, "setAudioAttributes", "Landroid/media/AudioAttributes;", [music_attributes(p.env)?])?
+    configure(focus, "setWillPauseWhenDucked", "Z", [jni.JValue.from_bool(true)])?
+    let context = jni.JValue.from_obj(p.target)
+    configure(focus, "setOnAudioFocusChangeListener", r"Landroid/media/AudioManager$OnAudioFocusChangeListener;Landroid/os/Handler;",
+        [context, handler])?
+    let manager = system_service(p, "android/app/NotificationManager")?
+    let channel = java_object(p.env, "android/app/NotificationChannel", "(Ljava/lang/String;Ljava/lang/CharSequence;I)V",
+        [peer_text(p, "radio")?, peer_text(p, "Radio playback")?, arg(2)])?
+    peer_send(manager, "createNotificationChannel", "(Landroid/app/NotificationChannel;)V",
+        [jni.JValue.from_obj(channel.target)])?
+    let session = java_object(p.env, "android/media/session/MediaSession", "(Landroid/content/Context;Ljava/lang/String;)V",
+        [context, peer_text(p, "Bloodlet")?])?
+    peer_send(session, "setCallback", r"(Landroid/media/session/MediaSession$Callback;Landroid/os/Handler;)V",
+        [callback, handler])?
+    peer_send(p, "attach", r"(Landroid/os/PowerManager$WakeLock;Landroid/media/AudioFocusRequest;Landroid/media/session/MediaSession;)V",
+        [lock, built(focus)?, jni.JValue.from_obj(session.target)])?
+}
+
+@export("Java_org_bloodlet_radio_Core_attach")
+pub fn android_attach(raw: u64, instance: u64, service: u64, handler: u64, callback: u64) -> u8 {
+    let _ = instance
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let p = peer(jni.JniEnv.from_raw(raw), service) ?? return 0
+        attach_devices(p, jni.JValue.from_obj(jni.JObject.from_raw(handler)),
+            jni.JValue.from_obj(jni.JObject.from_raw(callback))) ?? return 0
+        1
+    } }
+}
+
+priv fn audio_focus(p: Peer, acquire: bool) -> bool
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let audio = system_service(p, "android/media/AudioManager")?
+    let request = field_object(p, "focus", "Landroid/media/AudioFocusRequest;")?
+    let method = if acquire { "requestAudioFocus" } else { "abandonAudioFocusRequest" }
+    let result = peer_ask(audio, method, "(Landroid/media/AudioFocusRequest;)I", [request])?
+    let held = acquire && result == 1
+    let id = jni.get_field_id(p.env, p.cls, "focusHeld", "Z")?
+    jni.set_boolean_field(p.env, p.target, id, held)?
+    held
+}
+
+priv fn wake_lock(p: Peer) -> Peer needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    peer(p.env, field_object(p, "lock", r"Landroid/os/PowerManager$WakeLock;")?.raw())?
+}
+
+priv fn renewal(p: Peer, duration: u32, interval: u32)
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    if duration == 0 || interval == 0 { return }
+    peer_send(wake_lock(p)?, "acquire", "(J)V", [jni.JValue.from_i64(duration.to_i64())])?
+    let handler = peer(p.env, field_object(p, "handler", "Landroid/os/Handler;")?.raw())?
+    let _ = peer_flag(handler, "postDelayed", "(Ljava/lang/Runnable;J)Z",
+        [jni.JValue.from_obj(p.target), jni.JValue.from_i64(interval.to_i64())])?
+}
+
+// Always recheck the current listener. A paused or detached service must
+// never renew a lease even if Android has already dequeued the runnable.
+@export("Java_org_bloodlet_radio_Core_renew")
+pub fn android_renew(raw: u64, instance: u64, service: u64, handle: u64) {
+    let _ = instance
+    let .Some(m) = std.hot.try_box_take<Mobile>(handle) else { return }
+    let plan = [0u32; 4]
+    service_media(m.phone.listener, mut plan)
+    std.hot.box_put<Mobile>(handle, move m)
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let p = peer(jni.JniEnv.from_raw(raw), service) ?? return
+        renewal(p, plan[2], plan[3]) ?? ()
+    } }
+}
+
+priv fn media_session(p: Peer) -> Peer needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    peer(p.env, field_object(p, "media", "Landroid/media/session/MediaSession;")?.raw())?
+}
+
+priv fn stop_devices(p: Peer, release: bool)
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    peer_send(p, "closeStream", "()V", [])?
+    if release { let _ = audio_focus(p, false)? }
+    let handler = peer(p.env, field_object(p, "handler", "Landroid/os/Handler;")?.raw())?
+    peer_send(handler, "removeCallbacks", "(Ljava/lang/Runnable;)V", [jni.JValue.from_obj(p.target)])?
+    let lock = wake_lock(p)?
+    if peer_flag(lock, "isHeld", "()Z", [])? { peer_send(lock, "release", "()V", [])? }
+    peer_send(p, "stopForeground", "(I)V", [arg(1)])?
+    peer_send(p, "stopSelf", "()V", [])?
+}
+
+priv fn reset_devices(p: Peer, held: bool) needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    stop_devices(p, held)?
+    let session = media_session(p)?
+    peer_send(session, "setActive", "(Z)V", [jni.JValue.from_bool(false)])?
+    peer_send(session, "setMetadata", "(Landroid/media/MediaMetadata;)V", [jni.JValue.null()])?
+}

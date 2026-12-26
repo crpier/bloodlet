@@ -1,0 +1,125 @@
+namespace bloodlet
+
+// Only names and the two cover keys for each visible station survive a
+// snapshot. The same schedule parser protects drawer and full player.
+priv fn snapshot_tile(track: Song) -> Tile {
+    Tile { title: tile_label(track.title), artist: tile_label(track.artist), artwork: tile_art(track.artwork) }
+}
+
+@derive(std.Json)
+priv struct DrawerStation { priv name: str, priv track: Tile }
+
+@derive(std.Json)
+priv struct DrawerPictures { priv covers: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct StationPanel {
+    priv page: str = "stations"
+    priv playing: bool = false
+    priv selected: u32
+    priv audible: u32
+    priv first: u32
+    priv total: u32
+    priv rows: Vec<DrawerStation> = []
+    priv data: DrawerPictures = DrawerPictures {}
+}
+
+priv struct DrawerEffects {
+    priv wait: i64
+    priv jobs: Vec<DrawerJob>
+    priv store: str
+    priv cancel: Vec<u32>
+    priv evict: Vec<str> = []
+    priv ready: u32 = 0
+    priv count: u32 = 0
+    priv panel: str = ""
+    priv visible: Vec<str> = []
+}
+
+priv fn drawer_load(m: Mobile, mut event: DrawerEvent, bytes: [u8]) {
+    if bytes.is_empty() || bytes.len() > 65536 || !document(bytes) { return }
+    let id = m.stations[event.index.to_u64()].id
+    let .Some(s) = read_schedule(bytes, id, 0) ?? .None else { return }
+    event.track = snapshot_tile(s.track)
+    if !s.upcoming.is_empty() { event.next = tile_art(s.upcoming[0].track.artwork) }
+    event.remaining = s.end.to_i64() - s.tick.to_i64()
+}
+
+// A hidden view suspends transfers immediately, retaining only the small
+// cache until the release timer fires. An old detach cannot clear a new view.
+priv fn drawer_suspend(mut m: Mobile, generation: u64, release: bool) {
+    if generation != m.drawer_id { return }
+    m.requests.clear()
+    if release {
+        m.drawer.clear()
+        m.thumbnails.clear()
+        m.drawer_id = 0
+    }
+}
+
+priv fn drawer_step(mut m: Mobile, generation: u64, now: i64, first: u32, active: bool, completed: i32,
+                    size: u32, data: [u8]) -> Option<DrawerEffects> {
+    if now < 0 || now > 9007199254740991 { return .None }
+    if m.drawer_id != generation {
+        if completed >= 0 { return .None }
+        let previous = m.drawer_id
+        drawer_suspend(mut m, previous, true)
+        m.drawer_id = generation
+    }
+    let s = m.phone.listener
+    let d = Drawer { first, count: s.stations, shown: s.shown, now, pending: [], images: [], cache: [] }
+    if completed >= 0 {
+        let .Some(job) = m.requests.remove(completed.to_u32()) else { return .None }
+        let next = DrawerEvent { index: job.index, kind: job.kind, path: job.path, bytes: size }
+        if next.kind == "load" { drawer_load(m, mut next, data) }
+        d.event = .Some(next)
+    }
+    for index in m.requests.keys_view() { d.pending.push(index) }
+    d.images = std.mem.take(mut m.thumbnails)
+    if m.tracks.get_view(s.shown) is .Some(live) { d.live = .Some(snapshot_tile(live.schedule.track)) }
+    d.cache = std.mem.take(mut m.drawer)
+    let plan = drawer_view(d)
+    let result = DrawerEffects { wait: plan.wait, jobs: plan.jobs, store: plan.store,
+        cancel: plan.cancel, count: plan.cache.len().to_u32() }
+    for index in result.cancel { let _ = m.requests.remove(index) }
+    for job in mut result.jobs {
+        m.requests.insert(job.index, job.clone())
+        if job.kind == "load" { job.path = m.stations[job.index.to_u64()].id.clone() }
+    }
+    if !result.store.is_empty() && !d.images.contains(result.store) { d.images.push(result.store.clone()) }
+    for path in d.images {
+        if plan.keep.contains(path) { m.thumbnails.push(path.clone()) }
+        else { result.evict.push(path.clone()) }
+    }
+    m.drawer = plan.cache
+    for row in m.drawer {
+        if m.thumbnails.contains(row.track.artwork) { result.ready += 1 }
+    }
+    if active {
+        let panel = StationPanel { selected: s.shown, audible: s.playing, first: plan.first, total: s.stations }
+        for i in 0..plan.tracks.len() {
+            let track = plan.tracks[i]
+            let path = track.artwork
+            if !path.is_empty() && (m.covers.ready.contains(path) || m.thumbnails.contains(path)) &&
+                !panel.data.covers.contains(path) { panel.data.covers.push(path.clone()) }
+            panel.rows.push(DrawerStation { name: m.stations[plan.first.to_u64() + i].name.clone(), track: track.clone() })
+        }
+        result.visible = panel.data.covers.clone()
+        let json = std.json.encode(panel)
+        result.panel = json[1..json.len() - 1].clone()
+    }
+    .Some(result)
+}
+
+test "a detached drawer cannot complete, cancel or evict the replacement drawer's jobs" {
+    let m = mobile_session([Listing { id: "one", name: "One", stream: "", brp: true },
+        Listing { id: "two", name: "Two", stream: "", brp: true }])
+    let _ = drawer_step(mut m, 1, 100, 0, false, -1, 0, "")
+    assert m.requests.len() == 2
+    let _ = drawer_step(mut m, 2, 101, 0, true, -1, 0, "")
+    drawer_suspend(mut m, 1, true)
+    assert drawer_step(mut m, 1, 102, 0, false, 1, 0, "").is_none()
+    assert m.drawer_id == 2 && m.requests.len() == 2
+    drawer_suspend(mut m, 2, false)
+    assert m.requests.is_empty()
+}

@@ -83,8 +83,13 @@ test("protected directory, keyboard switching and live admin disconnect",async t
   await consolePage.goto(server.origin+"/admin",{waitUntil:"domcontentloaded"});
   await consolePage.fill("[name=username]","operator");
   await consolePage.fill("[name=password]",password);
+  const dashboard=consolePage.waitForResponse(r=>r.url().endsWith("/admin/api/admin/dashboard"));
   await consolePage.click("button[type=submit]");
   await consolePage.waitForSelector("#sessions button");
+  const view=await (await dashboard).json();
+  assert.equal(view.totals.active,view.sessions.length);
+  assert.equal(view.stations.find(s=>s.id==="two").active,1);
+  assert.equal(view.sessions.some(s=>"through" in s || "state" in s),false);
   assert.match(await consolePage.textContent("#sessions"),/operator · two/);
   const stopped=consolePage.waitForResponse(r=>r.request().method()==="DELETE");
   await consolePage.locator("#sessions li",{hasText:"operator · two"}).getByRole("button").click();
@@ -142,6 +147,12 @@ test("cached listener and separate admin login, credential edits, revocation and
     await page.click("#save-login");
   };
   const next="Voilà: "+randomBytes(12).toString("hex");
+  await page.locator("#users li",{hasText:"listener"}).getByText("Edit login").click();
+  await page.fill("#edit-password",next);
+  await page.click("#save-login");
+  assert.match(await page.textContent("#edit-error"),/match/);
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#login-dialog",{state:"hidden"});
   await edit("listener","admin",next);
   await page.waitForSelector("#edit-error:not(:empty)");
   await page.click("#cancel-login");

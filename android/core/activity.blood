@@ -1,0 +1,184 @@
+namespace bloodlet
+
+// Activity state is shorter lived than the audio service. Bind, resume
+// and discovery are independent: consume a launcher intent only when
+// both service and foreground are ready. Rotation doesn't create intent.
+priv struct Screen {
+    priv foreground: bool = false
+    priv resume: bool
+    priv connected: bool = false
+    priv page: str = ""
+    priv saved: str = ""
+    priv origin: str = ""
+    priv guest: bool = false
+    priv optional: bool = false
+    priv serial: u32 = 0
+    priv pending: bool = false
+    priv restoring: bool = false
+}
+
+@derive(std.Json)
+priv struct ScreenFields {
+    priv page: str
+    priv playing: bool = false
+    priv origin: str
+    priv notice: str = ""
+    priv guest: bool
+    priv optional: bool
+}
+
+priv struct ScreenEffects {
+    priv serial: u32 = 0
+    priv model: str = ""
+    priv mount: bool = false
+    priv player: bool = false
+    priv resume: bool = false
+    priv connect: bool = false
+    priv restore: bool = false
+    priv sign: bool = false
+    priv accept: bool = false
+    priv expire: bool = false
+    priv disconnect: bool = false
+    priv toast: str = ""
+    priv wait: u32 = 0
+}
+
+priv fn screen_page(mut s: Screen, mut e: ScreenEffects, page: str, message: str = "") {
+    e.mount = s.page != page
+    s.page = page.clone()
+    if page == "player" {
+        e.player = true
+        return
+    }
+    let fields = ScreenFields { page: page.clone(), origin: if page == "connect" { s.saved.clone() } else { s.origin.clone() },
+        guest: s.guest, optional: s.optional, notice: message.clone() }
+    let body = std.json.encode(fields)
+    e.model = body[1..body.len() - 1].clone()
+}
+
+priv fn request_login(mut s: Screen, mut e: ScreenEffects, saved: bool, signed: bool) {
+    s.serial += 1
+    s.pending = true
+    s.restoring = !signed && saved && s.origin == s.saved
+    e.restore = s.restoring
+    e.connect = true
+    e.sign = signed
+    e.serial = s.serial
+}
+
+priv fn complete_login(mut s: Screen, mut e: ScreenEffects, result: u32, guest: bool, optional: bool, temporary: bool) {
+    s.pending = false
+    let form = if s.page == "login" { "login" } else { "connect" }
+    match result {
+        0 => {
+            s.connected = true
+            s.resume = s.restoring
+            s.saved = s.origin.clone()
+            s.guest = guest
+            s.optional = optional
+            e.accept = true
+            if temporary { e.toast = "Signed in for now. Android couldn’t save your login." }
+            screen_page(mut s, mut e, "player")
+        },
+        1 => {
+            e.expire = true
+            screen_page(mut s, mut e, "login", "Please sign in again.")
+        },
+        2 => {
+            let message = if form == "login" { "Check your username and password." } else { "" }
+            screen_page(mut s, mut e, "login", message)
+        },
+        3 => screen_page(mut s, mut e, form, "No BRP stations are available."),
+        _ => screen_page(mut s, mut e, form, "Couldn’t open this Bloodlet server."),
+    }
+}
+
+// 0 bind, 1 submit origin, 2 submit credentials, 3 optional login,
+// 4 back, 5 sign out, 6 account, 7 discovery, 8 invalid input, 9 slow
+// restore, 10 resume, 11 pause, 12 user departure/launcher.
+priv fn activity_event(mut s: Screen, event: u32, serial: u32, value: u32, flags: u32, origin: str) -> ScreenEffects {
+    let e = ScreenEffects {}
+    let saved = flags & 1 != 0
+    let guest = flags & 2 != 0
+    let optional = flags & 4 != 0
+    match event {
+        0 => {
+            s.origin = origin.clone()
+            s.saved = origin.clone()
+            if value != 0 {
+                s.guest = guest
+                s.optional = optional
+                s.connected = true
+                screen_page(mut s, mut e, "player")
+            } else {
+                s.resume = false
+                if saved && !origin.is_empty() {
+                    screen_page(mut s, mut e, "waiting")
+                    e.wait = 500
+                    request_login(mut s, mut e, true, false)
+                } else { screen_page(mut s, mut e, "connect") }
+            }
+        },
+        1 if s.page == "connect" && !s.pending => {
+            s.origin = origin.clone()
+            request_login(mut s, mut e, saved, false)
+        },
+        2 if s.page == "login" && !s.pending => request_login(mut s, mut e, false, true),
+        3 if s.page == "account" && s.optional => screen_page(mut s, mut e, "login"),
+        4 => {
+            s.pending = false
+            screen_page(mut s, mut e, if s.connected { "player" } else { "connect" })
+        },
+        5 if s.page == "account" => {
+            s.connected = false
+            s.resume = false
+            s.optional = false
+            e.disconnect = true
+            let message = if value != 0 { "" } else { "Couldn’t remove the saved login. Clear app storage before reopening." }
+            screen_page(mut s, mut e, "connect", message)
+        },
+        6 if s.connected => screen_page(mut s, mut e, "account"),
+        7 if s.pending && serial == s.serial => complete_login(mut s, mut e, value, guest, optional, flags & 8 != 0),
+        8 => {
+            s.pending = false
+            if s.page == "login" { screen_page(mut s, mut e, "login", "Enter a username and password.") }
+            else { screen_page(mut s, mut e, "connect", "Enter an HTTPS server address.") }
+        },
+        9 if s.pending && serial == s.serial && s.page == "waiting" =>
+            screen_page(mut s, mut e, "waiting", "Connecting…"),
+        10 => s.foreground = true,
+        11 => s.foreground = false,
+        12 if s.page == "player" => s.resume = true,
+        _ => return e,
+    }
+    if s.connected && s.resume && s.foreground && event != 12 {
+        s.resume = false
+        e.resume = true
+    }
+    e
+}
+
+test "background restore waits for resume and a stale login cannot replace the player" {
+    let s = Screen { resume: true }
+    let start = activity_event(mut s, 0, 0, 0, 1, "https://one")
+    assert start.wait == 500 && start.restore
+    let done = activity_event(mut s, 7, start.serial, 0, 6, "")
+    assert done.accept && !done.resume && done.player
+    assert activity_event(mut s, 10, 0, 0, 0, "").resume
+    assert !activity_event(mut s, 10, 0, 0, 0, "").resume
+    let _ = activity_event(mut s, 6, 0, 0, 0, "")
+    let _ = activity_event(mut s, 3, 0, 0, 0, "")
+    let login = activity_event(mut s, 2, 0, 0, 1, "")
+    assert login.sign && !login.restore
+    assert activity_event(mut s, 4, 0, 0, 0, "").player
+    assert !activity_event(mut s, 7, login.serial, 1, 0, "").expire
+}
+
+test "manual server changes cannot automatically decrypt the last login" {
+    let s = Screen { resume: false }
+    let _ = activity_event(mut s, 0, 0, 0, 0, "https://one")
+    let start = activity_event(mut s, 1, 0, 0, 1, "https://two")
+    assert start.connect && !start.restore
+    let challenge = activity_event(mut s, 7, start.serial, 2, 0, "")
+    assert challenge.mount && challenge.model.contains("https://two") && s.page == "login"
+}

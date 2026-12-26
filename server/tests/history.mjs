@@ -5,7 +5,7 @@ import {mkdtemp,rm,writeFile} from "node:fs/promises";
 import {randomBytes} from "node:crypto";
 import {chromium} from "playwright-core";
 import {start} from "../tools/local.mjs";
-import {store} from "../tools/publish.mjs";
+import {store} from "./operator.mjs";
 
 test("private covers preserve the clock and the player follows upcoming and recent plays",async t=>{
   const dir=await mkdtemp(".local/history-");

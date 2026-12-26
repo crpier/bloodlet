@@ -1,0 +1,224 @@
+namespace bloodlet
+
+// Only server-wide grants apply to administrative actions. A monitoring
+// grant is required to list users in addition to the management grant.
+priv fn permitted_action(action: str, mask: u8, method: str, console: bool) -> bool {
+    let monitor = mask & permission_bit("monitor") != 0
+    let manage = mask & permission_bit("manage") != 0
+    match action {
+        "home" | "stats" | "stations" | "sessions" => monitor,
+        "dashboard" => monitor && console,
+        "users" => monitor && manage,
+        "disconnect" => mask & permission_bit("disconnect") != 0,
+        "credentials" => manage && console,
+        "enable" | "disable" | "retry" => manage,
+        "missing" => method != "GET" || monitor,
+        _ => false,
+    }
+}
+
+// Project a single coordinator turn, so a connection can't disappear
+// between counting listeners and listing sessions. Neither controller
+// objects nor the BRP delivery horizon belong in an admin response.
+@derive(std.Json)
+priv struct ActiveSession {
+    priv id: str
+    priv station: str
+    priv format: str
+    @std.Json(omit_empty)
+    priv user: str = ""
+    priv started: u64
+    priv bytes: u64
+    priv duration: u64 = 0
+    @std.Json(omit_empty)
+    priv busy: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct MonitorRequest {
+    priv now: u64
+    priv sessions: Vec<ActiveSession>
+    priv dashboard: Option<MonitorPanel> = .None
+}
+
+@derive(std.Json)
+priv struct MonitorPanel {
+    priv name: str
+    priv mask: u8
+    priv analytics: bool = false
+    priv meters: Vec<Meter> = []
+    priv stations: Vec<HealthRow>
+    priv roster: Option<Roster> = .None
+}
+
+priv fn monitor_response(mut request: MonitorRequest) -> str {
+    for session in mut request.sessions {
+        let start = session.started
+        session.duration = (std.num.max(request.now, start) - start) / 1000
+    }
+    let .Some(panel) = request.dashboard else { return std.json.encode(request.sessions) }
+    if !permitted_action("dashboard", panel.mask, "GET", true) { return "" }
+    let manage = permitted_action("users", panel.mask, "GET", true)
+    let counters = Counters {
+        listeners: [], stations: [], analytics: panel.analytics, now: request.now, meters: panel.meters.clone(),
+    }
+    for row in panel.stations { counters.stations.push(row.id.clone()) }
+    for session in request.sessions { counters.listeners.push(session.station.clone()) }
+    let counts = traffic_counts(counters)
+    let total = counts.total
+    let view = Dashboard {
+        name: panel.name.clone(), manage, disconnect: permitted_action("disconnect", panel.mask, "DELETE", true),
+        totals: Summary { active: total.active, analytics: panel.analytics, tuneIns: total.tuneIns,
+            bytes: total.bytes, bitsPerSecond: total.bitsPerSecond },
+        stations: panel.stations.clone(), sessions: [], users: [],
+    }
+    for i in 0..view.stations.len() { view.stations[i].active = counts.stations[i].active }
+    if manage {
+        let .Some(roster) = panel.roster else { return "" }
+        for u in roster_rows(roster) {
+            view.users.push(AccountRow {
+                name: u.name.clone(), login: u.login.clone(), groups: u.groups.clone(), disabled: u.disabled,
+            })
+        }
+    }
+    for s in request.sessions {
+        view.sessions.push(SessionRow {
+            id: s.id.clone(), station: s.station.clone(), user: s.user.clone(), format: s.format.clone(),
+            bytes: s.bytes, duration: s.duration,
+        })
+    }
+    std.json.encode(view)
+}
+
+test "monitor snapshot drops the roster for operators without manage and bounds elapsed time" {
+    let r = MonitorRequest { now: 5000, sessions: [
+        ActiveSession { id: "ab", station: "one", format: "mp3", started: 1001, bytes: 42 },
+    ] }
+    let text = monitor_response(mut r)
+    assert !text.contains("user") && !text.contains("busy") && r.sessions[0].duration == 3
+    let panel = MonitorPanel { name: "ops", mask: 2, analytics: false, meters: [],
+        stations: [HealthRow { id: "one", name: "One", health: "healthy", reason: "", changed: 0, reindex: 0 }],
+        roster: .Some(Roster { users: [Member { name: "hidden", groups: [], limit: 0 }], aliases: [], disabled: [] }) }
+    r.dashboard = .Some(panel.clone())
+    r.now = 999
+    let view = std.json.decode<Dashboard>(monitor_response(mut r))?
+    assert view.users.is_empty() && !view.manage && view.sessions[0].duration == 0
+    assert !view.totals.analytics && view.stations[0].active == 1 && view.totals.active == view.sessions.len()
+    panel.mask = 14
+    panel.analytics = true
+    panel.meters.push(Meter { station: "one", tuneIns: 3, bytes: 42, traffic: [] })
+    r.dashboard = .Some(panel)
+    let manager = std.json.decode<Dashboard>(monitor_response(mut r))?
+    assert manager.users[0].name == "hidden" && manager.disconnect && manager.totals.tuneIns == 3
+    assert !permitted_action("dashboard", 14, "GET", false)
+}
+
+@derive(std.Json)
+priv struct Roster {
+    priv users: Vec<Member>
+    priv aliases: Vec<Alias>
+    priv disabled: Vec<str>
+}
+
+@derive(std.Json)
+priv struct AccountInfo {
+    priv name: str
+    priv login: str
+    priv groups: Vec<str>
+    priv limit: u64
+    priv disabled: bool
+}
+
+priv fn roster_rows(roster: Roster) -> Vec<AccountInfo> {
+    let aliases = std.BTreeMap.new<str, str>()
+    for row in roster.aliases { aliases.insert(row.id.clone(), row.login.clone()) }
+    let disabled = std.BTreeSet.new<str>()
+    for id in roster.disabled { disabled.insert(id.clone()) }
+    let rows = Vec.with_capacity<AccountInfo>(roster.users.len())
+    for u in roster.users {
+        rows.push(AccountInfo {
+            name: u.name.clone(), login: aliases.get_cloned(u.name) ?? u.name.clone(),
+            groups: u.groups.clone(), limit: u.limit, disabled: disabled.contains(u.name),
+        })
+    }
+    rows
+}
+
+// Password material stays in the Worker. Only its UTF-8 length and the
+// result of the host's character check are needed to plan a login change.
+@derive(std.Json)
+priv struct AccountEdit {
+    priv action: str
+    priv actor: str
+    priv target: str
+    priv manager: bool
+    priv roster: Roster
+    priv login: str = ""
+    priv passwordBytes: u64 = 0
+    priv valid: bool = false
+}
+
+@derive(std.Json)
+priv struct EditResult {
+    priv status: u32
+    priv error: str = ""
+    priv disabled: Vec<str> = []
+    priv signInAgain: bool = false
+}
+
+priv fn account_edit(e: AccountEdit) -> EditResult {
+    let found = for u in e.roster.users {
+        if u.name == e.target { break true }
+    } else { false }
+    if !found { return EditResult { status: 404 } }
+    let own = e.target == e.actor
+    if e.action == "credentials" {
+        if !own && e.manager { return EditResult { status: 403 } }
+        if !e.valid || !valid_edit(e.login, e.passwordBytes) {
+            return EditResult { status: 400, error: "Enter a valid username and password." }
+        }
+        for u in roster_rows(e.roster) {
+            if u.name != e.target && u.login == e.login {
+                return EditResult { status: 409, error: "Username already in use." }
+            }
+        }
+        return EditResult { status: 200, signInAgain: own }
+    }
+    if e.action != "enable" && e.action != "disable" { return EditResult { status: 404 } }
+    if own { return EditResult { status: 409, error: "Cannot disable yourself" } }
+    let disabled: Vec<str> = []
+    for id in e.roster.disabled {
+        if id != e.target { disabled.push(id.clone()) }
+    }
+    if e.action == "disable" { disabled.push(e.target.clone()) }
+    EditResult { status: 200, disabled }
+}
+
+test "administration observes server grants, account IDs and edited login names" {
+    assert permitted_action("stats", 2, "GET", false)
+    assert !permitted_action("users", 2, "GET", true) && permitted_action("users", 6, "GET", true)
+    assert !permitted_action("credentials", 6, "POST", false) && permitted_action("credentials", 6, "POST", true)
+    assert permitted_action("disconnect", 8, "DELETE", false) && !permitted_action("disconnect", 6, "DELETE", true)
+    let roster = Roster {
+        users: [Member { name: "host", groups: [], limit: 0 }, Member { name: "one", groups: [], limit: 1 }],
+        aliases: [Alias { id: "host", login: "Host" }], disabled: ["one"],
+    }
+    let edit = AccountEdit {
+        roster, action: "credentials", actor: "host", target: "one", login: "Host", manager: false, valid: true,
+    }
+    assert account_edit(edit).status == 409
+    edit.login = "New.Listener"
+    assert account_edit(edit).status == 200
+    edit.manager = true
+    assert account_edit(edit).status == 403
+    edit.target = "host"
+    assert account_edit(edit).signInAgain
+    edit.login = "x:y"
+    assert account_edit(edit).status == 400
+    edit.action = "disable"
+    assert account_edit(edit).status == 409
+    edit.target = "one"
+    assert account_edit(edit).disabled.len() == 1
+    edit.action = "enable"
+    assert account_edit(edit).disabled.is_empty()
+}

@@ -1,211 +1,135 @@
-#include "stream.h"
-#include "backend.h"
+// A line-oriented driver for desktop.py. Exercise the real event loop,
+// request owners and Blood window snapshots without requiring a display.
 #include "media.h"
-#include "theme.h"
-#include "translator.h"
-#include <QDBusConnection>
-#include <QQmlApplicationEngine>
-#include <QQmlContext>
-#include <QQuickStyle>
-#include <QQuickWindow>
-#include <QTcpServer>
-#include <QTcpSocket>
-#include <QUrl>
-#include <QQuickItem>
-#include <ctime>
-#include <QtTest>
+#include <set>
+#include <iostream>
+#include <sstream>
+#include <fstream>
+#include <poll.h>
+#include <unistd.h>
 
-class Playback : public QObject {
-    Q_OBJECT
-    const QString origin = qEnvironmentVariable("BLOODLET_STAGING_ORIGIN");
-    bool hasStagingOrigin() const {
-        const QUrl url(origin, QUrl::StrictMode);
-        return url.isValid() && url.scheme() == "https" && !url.host().isEmpty() &&
-               !origin.contains('@') && origin == "https://" + url.authority();
+namespace {
+Text line() {
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    while (true) {
+        const auto until = g_get_monotonic_time() + 4000;
+        while (g_main_context_iteration(nullptr, false) && g_get_monotonic_time() < until) {}
+        int ready = poll(&input, 1, 5);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready != 0) break;
     }
+    Text request;
+    std::getline(std::cin, request);
+    return request;
+}
 
-    void command(QString action) {
-        QProcess p;
-        p.start("busctl", {"--user", "call", "org.mpris.MediaPlayer2.bloodletTest", "/org/mpris/MediaPlayer2",
-                           "org.mpris.MediaPlayer2.Player", action});
-        QTRY_COMPARE_WITH_TIMEOUT(p.state(), QProcess::NotRunning, 3000);
-        QCOMPARE(p.exitCode(), 0);
+Text result;
+int ended = -1;
+int receive(void *p) {
+    std::vector<uint8_t> body(524288);
+    int n = bl_test_receive(uintptr_t(p), body.data(), body.size());
+    if (blood_last_trap_code()) std::abort();
+    if (n < 0) ended = -n - 1;
+    if (n > 0) result += text(body.data(), n);
+    return 0;
+}
+
+void network(const Text &origin) {
+    Runtime app("", "", receive);
+    while (true) {
+        auto cmd = line();
+        if (cmd.empty()) break;
+        if (cmd == "status") {
+            int64_t v[7];
+            bl_test_status(app.id, v, 7);
+            std::cout << ended << " " << v[3] << " " << 1+v[4] << " " << result;
+        } else if (cmd == "read" || cmd == "next" || cmd == "control")
+            std::cout << bl_test_request(app.id, origin.c_str(), cmd.c_str());
+        else if (cmd == "events" || cmd == "cancel" || cmd == "art")
+            bl_test_request(app.id, origin.c_str(), cmd.c_str());
+        else std::cout << result;
+        std::cout << std::endl;
     }
+}
 
-    void measure() {
-        QEventLoop loop;
-        QTimer::singleShot(8000, Qt::PreciseTimer, &loop, &QEventLoop::quit);
-        auto start = std::clock();
-        loop.exec();
-        qInfo() << "CPU % of one core:" << (std::clock() - start) * 100.0 / CLOCKS_PER_SEC / 8;
-        QFile mem("/proc/self/smaps_rollup");
-        if (mem.open(QIODevice::ReadOnly)) {
-            for (auto line : mem.readAll().split('\n'))
-                if (line.startsWith("Rss:") || line.startsWith("Pss:") || line.startsWith("Private_Dirty:"))
-                    qInfo() << line;
+void audio(const Text &origin, const Text &station, bool brp) {
+    Runtime app("", "");
+    bl_test_audio(app.id, origin.c_str(), line().c_str(), station.c_str(), brp);
+    std::cout << "started" << std::endl;
+    while (!line().empty()) {
+        int64_t v[9];
+        bl_test_status(app.id, v, 9);
+        std::cout << "[" << v[0] << "," << v[1] << "," << v[7] << "," << v[8] << "," << v[2] << "]" << std::endl;
+    }
+}
+
+void player(bool bus) {
+    Runtime app("listener.ini", "");
+    const auto radio = app.id;
+    int window = 0;
+    Media media(radio, [&](int request) { window = request; });
+    if (bus && !media.open()) std::abort();
+    bl_style_start(radio, false);
+    std::vector<uint8_t> buffer(1048576);
+    while (true) {
+        auto input = line();
+        if (input.empty()) return;
+        std::istringstream args(input);
+        Text cmd, value;
+        args >> cmd;
+        std::getline(args >> std::ws, value);
+        if (cmd == "demo") event(radio, 20);
+        if (cmd == "connect") event(radio, 1, 0, 0, value);
+        if (cmd == "login" || cmd == "remember") {
+            auto pos = value.find(' ');
+            event(radio, 2, cmd == "remember", 0, value.substr(0, pos), value.substr(pos + 1));
         }
+        if (cmd == "account") event(radio, std::stoi(value));
+        if (cmd == "restore") event(radio, 0);
+        if (cmd == "sleep") event(radio, 12, !std::stoi(value));
+        if (cmd == "online") event(radio, 12, 2);
+        if (cmd == "volume") event(radio, 11, 0, 0, {}, {}, std::stod(value));
+        if (cmd == "scroll") event(radio, 11, 1, 0, {}, {}, std::stod(value));
+        if (cmd == "transport") {
+            unsigned action = 0, handle = 0;
+            std::istringstream(value) >> action >> handle;
+            event(radio, 10, action, handle);
+        }
+        if (cmd == "artwork") event(radio, 13, value == "on");
+        if (cmd == "cover") {
+            std::cout << bl_test_view(radio, value.c_str(), buffer.data(), buffer.size()) << std::endl;
+            continue;
+        }
+        if (cmd == "image") {
+            std::ifstream file(value, std::ios::binary);
+            Text data(std::istreambuf_iterator<char>(file), {});
+            bool ok = bl_decode_cover(bytes(data), data.size(), buffer.data(), buffer.size());
+            std::cout << "[" << ok << "," << int(buffer[0]) << "," << int(buffer[1]) << ","
+                      << int(buffer[2]) << "," << int(buffer[3]) << "]" << std::endl;
+            continue;
+        }
+        if (cmd == "forms") {
+            std::set<Text> forms{"other"};
+            for (int i = 0; i <= 1001; ++i) {
+                int n = bl_plural(bytes(value), value.size(), i == 1001 ? 1000000 : i, buffer.data(), buffer.size());
+                if (n > 0) forms.insert(text(buffer.data(), n));
+            }
+            for (auto &form : forms) std::cout << form << ' ';
+            std::cout << std::endl;
+            continue;
+        }
+        int64_t v[7];
+        bl_test_status(radio, v, 7);
+        int n = bl_test_view(radio, "", buffer.data(), buffer.size());
+        if (n <= 0 || blood_last_trap_code()) std::abort();
+        std::cout << "{\"window\":" << window << ",\"live\":" << v[5] << ",\"brp\":" << v[6]
+                  << ",\"view\":" << text(buffer.data(), n) << "}" << std::endl;
     }
-  private slots:
-    void listener() {
-        QVERIFY2(hasStagingOrigin(), "Set BLOODLET_STAGING_ORIGIN to an HTTPS origin without a trailing slash");
-        QTemporaryDir dir;
-        const auto path = dir.filePath("test.ini");
-        const auto password = qgetenv("STAGING_LISTENER");
-        QVERIFY(!password.isEmpty());
-        Backend b(path);
-        QQuickStyle::setStyle("Material");
-        Theme theme(dir.path());
-        Translator translator(dir.filePath("language"));
-        QQmlApplicationEngine engine;
-        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
-        engine.rootContext()->setContextProperty("backend", &b);
-        engine.rootContext()->setContextProperty("theme", &theme);
-        engine.rootContext()->setContextProperty("translator", &translator);
-        engine.load(QUrl("qrc:/Main.qml"));
-        QVERIFY(!engine.rootObjects().isEmpty());
-        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
-        QVERIFY(window);
-        auto bus = QDBusConnection::sessionBus();
-        Media media(&b);
-        MediaRoot root(&b, window);
-        Tray tray(&b, window);
-        QVERIFY(bus.registerService("org.mpris.MediaPlayer2.bloodletTest"));
-        QVERIFY(bus.registerObject("/org/mpris/MediaPlayer2", &b, QDBusConnection::ExportAdaptors));
-        b.setVolume(0);
-        const auto address = window->findChild<QObject *>("server");
-        QVERIFY(address);
-        QVERIFY(!window->findChild<QObject *>("password"));
-        address->setProperty("text", origin);
-        QVERIFY(QMetaObject::invokeMethod(address, "accepted"));
-        QTRY_VERIFY_WITH_TIMEOUT(!b.busy(), 13000);
-        QVERIFY2(!b.loginServer().isEmpty(), qPrintable(b.message()));
-        const auto login = window->findChild<QObject *>("username");
-        const auto secret = window->findChild<QObject *>("password");
-        QVERIFY(login && secret);
-        login->setProperty("text", "listener");
-        secret->setProperty("text", QString::fromUtf8(password));
-        QVERIFY(QMetaObject::invokeMethod(secret, "accepted"));
-        QTRY_VERIFY_WITH_TIMEOUT(!b.busy(), 13000);
-        QVERIFY2(b.shown() == 0, qPrintable(b.message()));
-        QCOMPARE(b.playing(), -1);
-        QTRY_VERIFY_WITH_TIMEOUT(b.data().contains("track"), 7000);
-        auto start = b.data()["start"].toLongLong();
-        command("Play");
-        QTRY_VERIFY_WITH_TIMEOUT(b.live(), 9000);
-        QCOMPARE(QSettings(path, QSettings::IniFormat).value("lastStation").toString(), "signal-check");
-        QVERIFY(b.usingBrp());
-        QCOMPARE(media.status(), "Playing");
-        QCOMPARE(media.metadata()["xesam:album"].toString(), "Signal check");
-        QTRY_VERIFY_WITH_TIMEOUT(b.data()["start"].toLongLong() > start, 14000);
-        measure();
-        QVERIFY(b.live() && b.usingBrp());
-        command("Pause");
-        QCOMPARE(b.playing(), -1);
-        QTest::qWait(500);
-        command("PlayPause");
-        QTRY_VERIFY_WITH_TIMEOUT(b.live(), 9000);
-        QVERIFY(b.usingBrp());
-        window->hide();
-        measure();
-        QVERIFY(b.live() && b.usingBrp());
-        b.suspend(true);
-        QVERIFY(!b.live());
-        QTest::qWait(500);
-        b.suspend(false);
-        QTRY_VERIFY_WITH_TIMEOUT(b.live(), 9000);
-        QVERIFY(b.usingBrp());
-        b.signOut();
-        QCOMPARE(media.status(), "Stopped");
-        QTest::qWait(500);
-        QFile file(path);
-        QVERIFY(file.open(QIODevice::ReadOnly));
-        auto text = file.readAll();
-        QVERIFY(!text.contains(password));
-        QVERIFY(!text.contains(("listener:" + password).toBase64()));
-        QCOMPARE(warnings.count(), 0);
-    }
-    void fallback_data() {
-        QTest::addColumn<int>("code");
-        QTest::newRow("companion unavailable") << 404;
-        QTest::newRow("denied") << 403;
-        QTest::newRow("listener limit") << 429;
-    }
-    void fallback() {
-        QFETCH(int, code);
-        QTemporaryDir dir;
-        QTcpServer server;
-        QVERIFY(server.listen(QHostAddress::LocalHost));
-        int upgrades = 0, streams = 0;
-        connect(&server, &QTcpServer::newConnection, this, [&] {
-            auto *socket = server.nextPendingConnection();
-            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
-                if (!socket->peek(16384).contains("\r\n\r\n"))
-                    return;
-                auto path = socket->readAll().split(' ').value(1);
-                if (path == "/api/stations") {
-                    socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
-                                  "[{\"id\":\"test\",\"name\":\"Test\",\"brp\":true}]");
-                } else if (path.endsWith("/events")) {
-                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
-                                  "data: {\"station\":\"test\",\"tick\":8,\"track\":{\"title\":\"A\","
-                                  "\"artwork\":\"/api/stations/test/art/one\"}}\n\n");
-                    return;
-                } else if (path.endsWith("/art/one")) {
-                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n");
-                    QImage img(2, 2, QImage::Format_RGB32);
-                    img.fill(Qt::red);
-                    img.save(socket, "PNG");
-                } else {
-                    if (path.endsWith("/control"))
-                        ++upgrades;
-                    if (path == "/test.mp3")
-                        ++streams;
-                    socket->write("HTTP/1.1 " + QByteArray::number(path.endsWith("/control") ? code : 403) +
-                                  " Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                }
-                socket->disconnectFromHost();
-            });
-        });
-        Backend b(dir.filePath("test.ini"));
-        b.connectServer("http://127.0.0.1:" + QString::number(server.serverPort()));
-        QTRY_COMPARE(b.shown(), 0);
-        QTRY_VERIFY(b.covers().value("/api/stations/test/art/one").toString().startsWith("data:image/png;base64,"));
-        b.select(0);
-        QTRY_COMPARE_WITH_TIMEOUT(b.playing(), -1, 6000);
-        QCOMPARE(upgrades, 1);
-        QCOMPARE(streams, code == 404 ? 1 : 0);
-    }
-    void staging_data() {
-        QTest::addColumn<bool>("brp");
-        QTest::newRow("BRP") << true;
-        QTest::newRow("MP3") << false;
-    }
-    void staging() {
-        QFETCH(bool, brp);
-        QVERIFY2(hasStagingOrigin(), "Set BLOODLET_STAGING_ORIGIN to an HTTPS origin without a trailing slash");
-        auto pw = qgetenv("STAGING_LISTENER");
-        QVERIFY(!pw.isEmpty());
-        Endpoint ep{origin, "Basic " + ("listener:" + pw).toBase64()};
-        Stream s(ep, "signal-check", brp);
-        s.output.gain = 0;
-        QSignalSpy failure(&s, &Stream::failed);
-        s.start();
-        QTRY_VERIFY_WITH_TIMEOUT(s.started || !failure.isEmpty(), 15000);
-        if (!failure.isEmpty())
-            qWarning() << failure.first();
-        QVERIFY(s.started);
-        auto start = s.output.rendered.load();
-        auto delivered = s.output.delivered.load();
-        QTRY_VERIFY_WITH_TIMEOUT(s.output.rendered.load() > start + 48000 * 12 || !failure.isEmpty(), 16000);
-        if (!failure.isEmpty())
-            qWarning() << failure.first();
-        QVERIFY(failure.isEmpty());
-        auto frames = s.output.delivered.load() - delivered;
-        qInfo() << "Seconds of decoded frames delivered:" << frames / 48000.;
-        QVERIFY(frames >= 48000 * 11);
-        if (brp)
-            QVERIFY(s.clockOffset() > 0);
-    }
-};
-QTEST_MAIN(Playback)
-#include "playback.moc"
+}
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && Text(argv[1]) == "network") network(argv[2]);
+    else if (argc == 5 && Text(argv[1]) == "audio") audio(argv[2], argv[3], Text(argv[4]) == "brp");
+    else player(argc > 1 && Text(argv[1]) == "bus");
+}

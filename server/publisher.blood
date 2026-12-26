@@ -1,0 +1,161 @@
+namespace bloodlet
+
+// Native publication holds only one source and its companion at a time.
+// The cache shared across stations contains catalog rows, never audio.
+@derive(std.Json)
+priv struct PublishedRelease {
+    priv version: u64 = 1
+    priv stations: Vec<PublishedStation> = []
+    priv settings: Settings
+    priv roles: Vec<Role>
+    priv grants: Vec<Grant>
+    priv users: Vec<PublishedUser>
+}
+
+@derive(std.Json)
+priv struct Validation { priv id: str, priv tracks: u64 }
+
+// The disposable runner can supply prebuilt demo companions and prepared
+// test rotations. Remote publication always uses the compiled radio().
+@derive(std.Json)
+priv struct ImportRequest {
+    priv config: Radio
+    priv peaks: Map<str, Vec<u64>>
+    priv prepared: Map<str, str>
+}
+
+priv fn account_verifiers(users: Vec<User>) -> Vec<PublishedUser>
+    needs { std.sys.Random, std.sys.Env } fails { InvalidConfig } {
+    let rows: Vec<AccountInput> = []
+    for user in users {
+        let password = std.os.env(user.secret) ?? ""
+        rows.push(AccountInput { user: user.clone(), salt: random_hex()?, password })
+    }
+    derive_accounts(rows)?
+}
+
+priv fn publish_image(op: Operator, image: LocalImage) -> ImageObject
+    needs { http.Client, std.sys.Fs } fails { std.sys.IoError, InvalidConfig } {
+    let data = std.sys.Fs.read(image.path)?
+    ImageObject { key: store_object(op, "art", data)?, type: image.format.clone() }
+}
+
+priv fn publish_pair(op: Operator, audio: [u8], duration: u64, mut text: std.bytes.Bytes)
+    needs { http.Client, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, InvalidConfig } {
+    let size = companion_size(duration)?
+    let path = "${op.dir}/frames.mp3"
+    private_write(path, audio)?
+    let waveform = measure_file(path, duration)?
+    let packets = convert(opus_command(path, duration), size)?
+    std.sys.Fs.remove(path)?
+    if packets.len() != size || waveform.len() != 192 {
+        fail InvalidConfig { message: "Opus length mismatch" }
+    }
+    let key = store_object(op, "opus", packets)?
+    text.push_str(",\"waveform\":\"$waveform\",\"opus\":\"$key\"")
+}
+
+priv fn publish_recording(op: Operator, job: ImportJob, peaks: Map<str, Vec<u64>>) -> str
+    needs { http.Client, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, InvalidConfig, BadMp3 } {
+    let path = job.path
+    let before = std.sys.Fs.stat(path)?
+    let bytes = std.sys.Fs.read(path)?
+    let mp3 = index_mp3(bytes)?
+    let frames = mp3.offsets.len() - 1
+    let size = mp3.offsets[frames]
+    let index = binary_index(mp3)?
+    let tags = inspect_file(path)?
+    let label = label_plan(path, tags.tags)?
+    let image = if label.embedded is .Some(i) { attached_image(path, tags.streams[i])? } else { [] }
+    if before != std.sys.Fs.stat(path)? || before.len != bytes.len() {
+        fail InvalidConfig { message: "$path: source changed while indexing" }
+    }
+    let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+    let id = digest[0..24]
+    let audio = bytes[mp3.start..mp3.start + size]
+    let key = store_object(op, "mp3", audio)?
+    let index_key = store_object(op, "index", index)?
+    let bitrate = (size * 8 * 48000 + mp3.duration / 2) / mp3.duration
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"id\":\"$id\",\"key\":\"$key\",\"rate\":${mp3.rate},\"channels\":${mp3.channels}")
+    text.push_str(",\"duration\":${mp3.duration},\"size\":$size,\"indexKey\":\"$index_key\",\"frames\":$frames")
+    text.push_str(",\"codec\":\"mp3\",\"title\":${std.json.encode(label.title)},\"artist\":${std.json.encode(label.artist)}")
+    append_tags(mut text, tags)
+    text.push_str(",\"bitrate\":$bitrate")
+    if label.embedded is .Some(i) {
+        let art = ImageObject { key: store_object(op, "art", image)?, type: tags.tags.pictures[i].clone() }
+        text.push_str(",\"art\":${std.json.encode(art)}")
+    } else {
+        for candidate in label.adjacent {
+            if !std.sys.Fs.exists(candidate.path)? { continue }
+            let art = publish_image(op, candidate)?
+            text.push_str(",\"art\":${std.json.encode(art)}")
+            break
+        }
+    }
+    if peaks.get_view(path) is .Some(levels) {
+        if !path.ends_with(".mp3") { fail InvalidConfig { message: "Expected demo MP3" } }
+        let base = path[0..path.len() - 4]
+        let packets = std.sys.Fs.read("$base.brp")?
+        if packets.len() != companion_size(mp3.duration)? { fail InvalidConfig { message: "Mismatched demo pair" } }
+        let opus = store_object(op, "opus", packets)?
+        text.push_str(",\"peaks\":${std.json.encode(levels)},\"opus\":\"$opus\"")
+    } else if job.brp { publish_pair(op, audio, mp3.duration, mut text)? }
+    text.push_byte(125)
+    text.to_str() ?? ""
+}
+
+priv fn station_catalog(op: Operator, spec: ImportStation, tracks: Vec<str>, prepared: Map<str, str>) -> str
+    needs { http.Client, std.sys.Fs } fails { std.sys.IoError, InvalidConfig } {
+    let input = std.bytes.Bytes.new()
+    input.push_str("{\"spec\":${std.json.encode(spec)}")
+    if spec.artwork is .Some(image) {
+        let art = publish_image(op, image)?
+        input.push_str(",\"defaultArt\":${std.json.encode(art)}")
+    }
+    if spec.fallback is .Some(index) { input.push_str(",\"fallback\":${tracks[index]}") }
+    if prepared.get_view(spec.id) is .Some(rows) {
+        input.push_str(",\"prepared\":true,\"tracks\":")
+        input.push_str(rows)
+    } else {
+        input.push_str(",\"tracks\":[")
+        let comma = false
+        for i in spec.tracks {
+            if comma { input.push_byte(44) }
+            input.push_str(tracks[i])
+            comma = true
+        }
+        input.push_byte(93)
+    }
+    input.push_byte(125)
+    assemble_catalog(input)?
+}
+
+priv fn publish_radio(op: Operator, request: ImportRequest) -> str
+    needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, InvalidConfig, BadMp3 } {
+    let plan = publication(request.config, (std.sys.Clock.wall().ns / 1000000).to_u64())?
+    let release = PublishedRelease {
+        settings: plan.settings, roles: plan.roles, grants: plan.grants, users: account_verifiers(plan.users)?,
+    }
+    let library = plan_library(LibraryInput {
+        stations: plan.stations.clone(), generated: request.peaks.keys(), prepared: request.prepared.keys(),
+    })?
+    let tracks = Vec.with_capacity<str>(library.jobs.len())
+    for job in library.jobs { tracks.push(publish_recording(op, job, request.peaks)?) }
+    let summary: Vec<Validation> = []
+    for i in 0..library.stations.len() {
+        let spec = library.stations[i]
+        let s = plan.stations[i]
+        let catalog = station_catalog(op, spec, tracks, request.prepared)?
+        let key = store_object(op, "catalog", catalog)?
+        release.stations.push(PublishedStation {
+            id: s.id.clone(), name: s.name.clone(), access: s.access.clone(), listed: s.listed,
+            key, limit: s.limit, history: s.history,
+        })
+        summary.push(Validation { id: spec.id.clone(), tracks: spec.tracks.len() })
+    }
+    if op.origin.is_empty() { return std.json.encode(summary) }
+    let revision = store_object(op, "release", std.json.encode(release))?
+    exchange(op, "POST", "activate", "{\"revision\":\"$revision\"}")?
+}

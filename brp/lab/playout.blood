@@ -3,34 +3,32 @@ namespace playout
 // One tick is 100 ms of station time. All intervals are half-open.
 // The model stores time ranges, never a library of previously played audio.
 pub struct Run {
-    kbps: u64 = 320,
-    budget: u64 = 2_400_000,
-    target: u64 = 600,
-    adaptive: bool = false,
-    warning: bool = false,
-    cut: u64 = 600,
-    outage: u64 = 300,
+    pub kbps: u64 = 320
+    pub budget: u64 = 2_400_000
+    pub target: u64 = 600
+    pub adaptive: bool = false
+    pub warning: bool = false
+    pub cut: u64 = 600
+    pub outage: u64 = 300
     // At this instant music is replaced by a live broadcast.
-    takeover: u64 = 100_000,
+    pub takeover: u64 = 100_000
     // The listener has been told in advance when the rotation stops.
-    announced: bool = false,
-    control_delay: u64 = 2,
+    pub announced: bool = false
+    pub control_delay: u64 = 2
     // Zero lets the entire buffer play without a schedule refresh.
-    valid_for: u64 = 0,
+    pub valid_for: u64 = 0
 }
 
 @derive(Copy)
 pub struct ResultRow {
-    reserve: u64 = 0,
-    peak_bytes: u64 = 0,
-    silent: u64 = 0,
-    stale: u64 = 0,
-    discarded: u64 = 0,
-    first_live: u64 = 100_000,
-    first_return: u64 = 100_000,
+    pub reserve: u64 = 0
+    pub peak_bytes: u64 = 0
+    pub silent: u64 = 0
+    pub stale: u64 = 0
+    pub discarded: u64 = 0
+    pub first_live: u64 = 100_000
+    pub first_return: u64 = 100_000
 }
-
-fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
 // Modes: 1600 kbps clear link, 640 kbps during the warning, zero offline.
 // Use byte credit for partial ticks. The playhead advances even in silence.
@@ -43,7 +41,7 @@ pub fn simulate(r: Run) -> ResultRow {
     // Revision 1 is the music rotation. Revision 2 replaces it at takeover.
     let revision = 1u64
     let row = ResultRow {}
-    for now in 0u64..end {
+    for now in 0..end {
         let online = now < r.cut || now >= resume
         let weak = r.warning && now + 300 >= r.cut && now < r.cut
         if now == r.cut { row.reserve = queue / bytes }
@@ -52,7 +50,7 @@ pub fn simulate(r: Run) -> ResultRow {
         let reconnecting = r.outage > 0 && now >= resume && now < resume + r.control_delay
         if online && !reconnecting {
             if revision == 1 && now >= r.takeover + r.control_delay {
-                row.discarded = row.discarded + queue
+                row.discarded += queue
                 queue = 0
                 revision = 2
             }
@@ -64,7 +62,7 @@ pub fn simulate(r: Run) -> ResultRow {
                 if row.first_live == 100_000 { row.first_live = now }
                 if now >= resume && row.first_return == 100_000 { row.first_return = now }
             } else {
-                row.silent = row.silent + 1
+                row.silent += 1
             }
             continue
         }
@@ -72,31 +70,32 @@ pub fn simulate(r: Run) -> ResultRow {
         if online && !reconnecting {
             let rate = if weak { 640u64 } else { 1600u64 }
             let target = if r.adaptive && !weak { 150u64 } else { r.target }
-            let capacity = smaller(target * bytes, r.budget)
+            let capacity = std.num.min(target * bytes, r.budget)
             if r.announced {
-                let until_live = r.takeover - smaller(now, r.takeover)
-                capacity = smaller(capacity, until_live * bytes)
+                let until_live = r.takeover - std.num.min(now, r.takeover)
+                capacity = std.num.min(capacity, until_live * bytes)
             }
             // Do not discard an existing reserve when the target decreases.
             if queue < capacity {
-                queue = smaller(capacity, queue + rate * 100 / 8)
+                queue = std.num.min(capacity, queue + rate * 100 / 8)
             }
             if queue > row.peak_bytes { row.peak_bytes = queue }
         }
-        let music_end = if r.announced { smaller(end, r.takeover) } else { end }
+        let music_end = if r.announced { std.num.min(end, r.takeover) } else { end }
         if r.valid_for > 0 {
-            music_end = smaller(music_end, last_confirmed + 1 + r.valid_for)
+            music_end = std.num.min(music_end, last_confirmed + 1 + r.valid_for)
         }
         let can_play = queue >= bytes && offset(revision, 1, now, 0, music_end) is .Some(_)
         if can_play {
-            if now >= r.takeover { row.stale = row.stale + 1 }
+            if now >= r.takeover { row.stale += 1 }
             if now >= resume && row.first_return == 100_000 { row.first_return = now }
         } else {
-            row.silent = row.silent + 1
+            row.silent += 1
         }
         // Drop the expired interval even if it wasn't heard. Never replay it.
-        if !can_play { row.discarded = row.discarded + smaller(bytes, queue) }
-        queue = queue - smaller(bytes, queue)
+        let expired = std.num.min(bytes, queue)
+        if !can_play { row.discarded += expired }
+        queue -= expired
     }
     row
 }
@@ -108,7 +107,7 @@ pub fn offset(current: u64, revision: u64, now: u64, start: u64, duration: u64) 
     .Some(now - start)
 }
 
-fn report(name: str, run: Run) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn report(name: str, run: Run) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let s = simulate(run)
     let delay = if s.first_live == 100_000 { "-" } else { "${(s.first_live - run.takeover) * 100}" }
     std.sys.Stdio.write_out("${name},${run.kbps},${run.outage * 100},${s.reserve * 100},${s.silent * 100},${s.stale * 100},${s.peak_bytes},${s.discarded},${delay}\n")?

@@ -1,0 +1,126 @@
+namespace bloodlet
+
+// Each station keeps ten one-second buckets in memory. Persist cumulative
+// bytes and tune-ins only. A restart begins a fresh throughput window.
+@derive(Copy, std.Json)
+priv struct Bucket { priv second: u64, priv bytes: u64 }
+
+@derive(std.Json)
+priv struct Meter {
+    priv station: str
+    priv bytes: u64
+    priv tuneIns: u64
+    priv traffic: Vec<Bucket>
+}
+
+@derive(std.Json)
+priv struct Counters {
+    priv stations: Vec<str>
+    priv listeners: Vec<str>
+    priv meters: Vec<Meter>
+    priv now: u64
+    priv analytics: bool
+}
+
+@derive(Copy, std.Json)
+priv struct Traffic {
+    priv active: u64 = 0
+    priv tuneIns: u64 = 0
+    priv bytes: u64 = 0
+    priv bitsPerSecond: u64 = 0
+}
+
+@derive(Copy, std.Json)
+priv struct LiveCount { priv active: u64, priv analytics: bool = false }
+
+@derive(std.Json)
+priv struct Reports<T> { priv total: T, priv stations: Vec<T> }
+
+priv fn bitrate(bytes: u64) -> u64 {
+    // Round after summing, including in the server-wide report.
+    (bytes * 8 + 5) / 10
+}
+
+priv fn traffic_counts(c: Counters) -> Reports<Traffic> {
+    let active = std.BTreeMap.new<str, u64>()
+    for id in c.listeners {
+        let count = active.get_cloned(id) ?? 0u64
+        active.insert(id.clone(), count + 1)
+    }
+    let total = Traffic { active: c.listeners.len() }
+    let recent = 0u64
+    let totals = std.BTreeMap.new<str, Traffic>()
+    let now = c.now / 1000
+    for meter in c.meters {
+        if !c.analytics { break }
+        let window = 0u64
+        for bucket in meter.traffic {
+            if bucket.second <= now && now - bucket.second < 10 { window += bucket.bytes }
+        }
+        recent += window
+        total.bytes += meter.bytes
+        total.tuneIns += meter.tuneIns
+        totals.insert(meter.station.clone(), Traffic {
+            tuneIns: meter.tuneIns, bytes: meter.bytes, bitsPerSecond: bitrate(window),
+        })
+    }
+    total.bitsPerSecond = bitrate(recent)
+    // Include retired stations in the all-time total. Only return rows
+    // for the active directory, in release order, including empty stations.
+    let rows: Vec<Traffic> = []
+    for id in c.stations {
+        let row = totals.get_cloned(id) ?? Traffic {}
+        row.active = active.get_cloned(id) ?? 0
+        rows.push(row)
+    }
+    Reports<Traffic> { total, stations: rows }
+}
+
+priv fn traffic_report(c: Counters) -> str {
+    let report = traffic_counts(c)
+    if c.analytics { return std.json.encode(report) }
+    let rows: Vec<LiveCount> = []
+    for row in report.stations { rows.push(LiveCount { active: row.active }) }
+    std.json.encode(Reports<LiveCount> {
+        total: LiveCount { active: report.total.active }, stations: rows,
+    })
+}
+
+// An absolute second tags each slot so a dormant station cannot report
+// stale traffic when a new listener joins after a multiple of ten seconds.
+priv fn meter_bytes(mut slots: [u64], now: u64, bytes: u64, saved: u64) -> u32 {
+    if slots.len() != 20 { return 0 }
+    let second = now / 1000
+    let i = (second % 10) * 2
+    if slots[i] != second {
+        slots[i] = second
+        slots[i + 1] = 0
+    }
+    slots[i + 1] += bytes
+    if now > saved && now - saved > 10000 { 1 } else { 0 }
+}
+
+test "traffic window counts listeners once, expires buckets and omits disabled analytics" {
+    let c = Counters {
+        stations: ["one", "two"], listeners: ["two", "two", "one"], analytics: true, now: 21000,
+        meters: [
+            Meter { station: "one", bytes: 100, tuneIns: 3, traffic: [
+                Bucket { second: 11, bytes: 90 }, Bucket { second: 12, bytes: 10 }
+            ] },
+            Meter { station: "old", bytes: 50, tuneIns: 1, traffic: [] },
+        ],
+    }
+    let report = std.json.decode<Reports<Traffic>>(traffic_report(c))?
+    assert report.total.active == 3 && report.total.bytes == 150 && report.total.tuneIns == 4
+    assert report.total.bitsPerSecond == 8 && report.stations[0].active == 1
+    assert report.stations[1].active == 2 && report.stations[1].bytes == 0
+    c.analytics = false
+    let text = traffic_report(c)
+    assert !text.contains("bytes") && !text.contains("tuneIns")
+    let live = std.json.decode<Reports<LiveCount>>(text)?
+    assert live.total.active == 3 && !live.total.analytics
+    let slots = [0u64; 20]
+    assert meter_bytes(mut slots, 11000, 50, 1000) == 0
+    assert meter_bytes(mut slots, 11100, 40, 1000) == 1 && slots[3] == 90
+    assert meter_bytes(mut slots, 21000, 10, 20000) == 0 && slots[3] == 10
+}

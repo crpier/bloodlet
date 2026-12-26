@@ -1,0 +1,43 @@
+namespace bloodlet
+
+// FFmpeg supplies 8 kHz mono signed little-endian PCM. Measure the actual
+// samples in each window; a partial last window must include the final frame.
+priv fn envelope(pcm: [u8], duration: u64) -> str fails { InvalidConfig } {
+    let samples = pcm.len() / 2
+    let ticks = samples * 6
+    if pcm.len() % 2 != 0 || std.num.max(ticks, duration) - std.num.min(ticks, duration) > 4800 {
+        fail InvalidConfig { message: "Duration mismatch" }
+    }
+    let levels = [0.0f64; 144]
+    let peak = 1.0
+    for i in 0..144u64 {
+        let start = i * samples / 144
+        let end = (i + 1) * samples / 144
+        let sum = 0.0
+        for j in start..end {
+            let raw = pcm[2 * j].to_i32() + 256 * pcm[2 * j + 1].to_i32()
+            let value = if raw >= 32768 { raw - 65536 } else { raw }
+            sum += (value * value).to_f64()
+        }
+        let rms = std.f64.sqrt(sum / std.num.max(1u64, end - start).to_f64())
+        levels[i] = rms
+        if rms > peak { peak = rms }
+    }
+    let out = [0u8; 144]
+    for i in 0..144u64 { out[i] = (levels[i] * 255.0 / peak + 0.5).to_u8() }
+    std.enc.base64_str(out, .Standard)
+}
+
+test "RMS windows handle silence, signed extremes and terminal samples" {
+    let bytes = [0u8; 288]
+    bytes[1] = 128
+    bytes[3] = 64
+    bytes[287] = 192
+    let result = std.enc.base64_decode_vec(envelope(bytes, 864)?, .Standard)?
+    assert result.len() == 144 && result[0] == 255 && result[1] == 128
+    assert result[2] == 0 && result[143] == 128
+    assert try {
+        envelope(bytes, 6000)?
+        false
+    } catch { InvalidConfig { .. } => true }
+}

@@ -21,14 +21,16 @@ android {
     sourceSets.main {
         jniLibs.srcDir 'build/libs'
         assets.srcDir 'build/notices'
+        java.srcDir 'build/panel/java'
+        jniLibs.srcDir 'build/panel/libs'
     }
 }
 
 tasks.register('radio', Exec) {
     commandLine 'bash', 'bin/native'
 }
-tasks.named('preBuild') { dependsOn 'radio' }
-
-dependencies {
-    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+tasks.register('panel', Exec) {
+    dependsOn 'radio'
+    commandLine 'bash', 'bin/panel'
 }
+tasks.named('preBuild') { dependsOn 'panel' }

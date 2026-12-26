@@ -1,0 +1,118 @@
+namespace bloodlet
+
+// Keep the binary index representation shared between its writer and both
+// readers (R2 and the Durable Object's independent fallback copy).
+@derive(std.Json)
+priv struct IndexedFile {
+    priv start: u64
+    priv rate: u64
+    priv channels: u64
+    priv duration: u64
+    priv size: u64
+    priv frames: u64
+    priv bitrate: u64
+    priv index: str
+}
+
+priv fn binary_index(mp3: Mp3Index) -> std.bytes.Bytes fails { BadMp3 } {
+    let size = mp3.offsets[mp3.offsets.len() - 1]
+    if size > 4294967295 { fail BadMp3 { at: size, reason: "frame offset exceeds 32 bits" } }
+    let bytes = std.bytes.Bytes.with_capacity(mp3.offsets.len() * 4)
+    for offset in mp3.offsets { bytes.push_u32_le(offset.to_u32()) }
+    bytes
+}
+
+priv fn pack_index(mp3: Mp3Index) -> IndexedFile fails { BadMp3 } {
+    let frames = mp3.offsets.len() - 1
+    let size = mp3.offsets[frames]
+    let bytes = binary_index(mp3)?
+    IndexedFile {
+        start: mp3.start, rate: mp3.rate, channels: mp3.channels, duration: mp3.duration,
+        size, frames, bitrate: (size * 8 * 48000 + mp3.duration / 2) / mp3.duration,
+        index: std.enc.base64_str(bytes, .Standard),
+    }
+}
+
+// Eight complete MPEG frames fit within one ICY metadata interval, even
+// at 320 kbps and 32 kHz. The fallback reader only needs the current run.
+priv fn index_count(frame: u64, frames: u64, backup: u32) -> u32 {
+    if frame >= frames || frames > 4294967295 { return 0 }
+    let cap = if backup == 0 { 16384u64 } else { 9u64 }
+    std.num.min(frames - frame + 1, cap).to_u32()
+}
+
+// Validate an entire index page before any offset becomes a range request
+// or an allocation size. Each page ends with an exclusive sentinel, which
+// is also the starting offset of the next page when it overlaps.
+pub fn valid_index(offsets: [u32], base: u64, frames: u64, size: u64, rate: u64) -> u32 {
+    if offsets.len() < 2 || offsets.len() > 16384 || frames > 4294967295 || base >= frames ||
+        offsets.len() > frames - base + 1 || size > 4294967295 ||
+        (rate != 32000 && rate != 44100 && rate != 48000) { return 0 }
+    let low = 144000 * 32 / rate
+    let high = 144000 * 320 / rate + 1
+    let previous = offsets[0].to_u64()
+    if previous < base * low || previous > base * high { return 0 }
+    for i in 1u64..offsets.len() {
+        let next = offsets[i].to_u64()
+        if next < previous + low || next > previous + high { return 0 }
+        previous = next
+    }
+    let left = frames - base - (offsets.len() - 1)
+    if previous + left * low > size || previous + left * high < size { return 0 }
+    1
+}
+
+@derive(std.Json)
+priv struct Title { priv artist: str, priv title: str }
+
+priv fn display_title(t: Title) -> str {
+    if t.artist.is_empty() { return t.title.clone() }
+    if t.title.is_empty() { return t.artist.clone() }
+    "${t.artist} — ${t.title}"
+}
+
+// ICY length is one byte counting padded groups of 16 bytes, excluding
+// the length byte itself. An unchanged title uses one zero byte.
+priv fn icy_metadata(input: [u8], mut out: [u8]) -> i32 {
+    let track = try { std.json.decode_bytes<Title>(input)? } catch { std.json.Bad { .. } => return 0 }
+    let text = display_title(track)
+    let prefix = "StreamTitle='"
+    let n = text.len()
+    let groups = (prefix.len() + n + 2 + 15) / 16
+    if groups > 255 || out.len() < groups * 16 + 1 { return 0 }
+    out[0] = groups.to_u8()
+    for i in 0..prefix.len() { out[i + 1] = prefix.byte(i) }
+    let start = prefix.len() + 1
+    for i in 0..n {
+        let b = text.byte(i)
+        out[start + i] = if b < 32 || b == 39 || b == 59 { 32u8 } else { b }
+    }
+    out[start + n] = 39
+    out[start + n + 1] = 59
+    for i in start + n + 2..groups * 16 + 1 { out[i] = 0 }
+    (groups * 16 + 1).to_i32()
+}
+
+test "index validation bounds VBR reads and rejects invalid sentinels" {
+    let mp3 = Mp3Index { start: 10, rate: 48000, channels: 2, duration: 2304, offsets: [0, 384, 1345] }
+    let packed = pack_index(mp3)?
+    assert packed.bitrate == 224167 && packed.frames == 2 && packed.size == 1345
+    let raw = std.enc.base64_decode_vec(packed.index, .Standard)?
+    assert raw.len() == 12 && raw[4] == 128 && raw[5] == 1 && raw[8] == 65 && raw[9] == 5
+    let page = [0u32, 384, 1345]
+    assert valid_index(page, 0, 2, 1345, 48000) == 1
+    assert valid_index(page, 0, 2, 1346, 48000) == 0
+    assert valid_index(page, 0, 3, 1441, 48000) == 1
+    page[1] = 2000
+    assert valid_index(page, 0, 2, 1345, 48000) == 0
+    assert index_count(0, 20000, 0) == 16384 && index_count(0, 20000, 1) == 9
+    assert index_count(19999, 20000, 1) == 2
+}
+
+test "ICY preserves UTF-8 while removing delimiters and padding exactly" {
+    let bytes = [255u8; 64]
+    let label = Title { artist: "Zoë", title: "a';\nb" }
+    let n = icy_metadata(std.json.encode(label), mut bytes)
+    assert n == 33 && bytes[0] == 2
+    assert marker(bytes, 1, "StreamTitle='Zoë — a   b';") && bytes[32] == 0
+}

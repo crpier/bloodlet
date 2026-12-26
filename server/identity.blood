@@ -1,0 +1,27 @@
+namespace bloodlet
+
+// Shared between the browser form, credential endpoint and backup restore.
+// Count the name as UTF-16 for HTML maxlength and the request as UTF-8 for
+// the Basic header. Passwords never enter either Wasm module.
+priv fn valid_login(name: str) -> bool {
+    if name.is_empty() || name.trim() != name { return false }
+    let units = 0u64
+    for ch in name.chars() {
+        if ch < 32 || ch == 58 || ch == 127 { return false }
+        units += if ch > 65535 { 2u64 } else { 1u64 }
+    }
+    units <= 128
+}
+
+priv fn valid_edit(login: str, password_bytes: u64) -> bool {
+    valid_login(login) && password_bytes <= 1024 && login.len() + 1 + password_bytes <= 1530
+}
+
+test "login length uses both browser and wire units" {
+    let login = ""
+    for _i in 0..64 { login.push("🌍") }
+    assert valid_edit(login, 1024)
+    login.push("a")
+    assert !valid_edit(login, 1)
+    assert !valid_edit("a:b", 0) && !valid_edit("a ", 1) && !valid_edit("a", 1025)
+}

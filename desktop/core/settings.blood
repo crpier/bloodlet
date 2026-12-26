@@ -1,0 +1,132 @@
+namespace bloodlet
+
+// Recompute the subscription list after each atomic file/symlink swap.
+// The parent of the nearest directory observes a replacement of that
+// directory itself. A first install can start several levels above it.
+priv fn watch_paths(directory: str, files: Vec<str>, parent: bool) -> Vec<str> needs { std.sys.Fs } {
+    let ancestor = directory.clone()
+    while ancestor != "/" && !(std.sys.Fs.exists(ancestor) ?? false) {
+        let next = std.path.parent(ancestor) ?? "/"
+        if next == ancestor || next.is_empty() { break }
+        ancestor = next
+    }
+    let paths: Vec<str> = [ancestor.clone()]
+    if parent && ancestor != "/" { paths.push(std.path.parent(ancestor) ?? "/") }
+    for file in files {
+        if !paths.contains(file) && (std.sys.Fs.exists(file) ?? false) { paths.push(file.clone()) }
+    }
+    paths
+}
+
+@derive(std.Json)
+priv struct ThemeFiles {
+    priv watch: Vec<str>
+    priv palette: Palette
+}
+
+priv fn read_theme(directory: str) -> ThemeFiles needs { std.sys.Fs } {
+    let theme = "$directory/theme"
+    let file = "$theme/colors.toml"
+    let marker = "$theme/light.mode"
+    let paths = watch_paths(directory, [theme, file.clone(), marker.clone()], true)
+    let source = std.sys.Fs.read_text(file) ?? ""
+    ThemeFiles { watch: paths, palette: complete_palette(source, std.sys.Fs.exists(marker) ?? false) }
+}
+
+@derive(std.Json)
+priv struct LanguageFiles {
+    priv watch: Vec<str>
+    priv code: str
+    priv locale: str
+    priv catalogs: Vec<str>
+}
+
+priv fn locale_name(registry: [u8], code: str) -> str fails { std.json.Bad } {
+    let item = std.json.Cursor.new(registry).field(code)?
+    item.str_or("formatLocale", "")?
+}
+
+priv fn read_language(file: str, root: str) -> LanguageFiles needs { std.sys.Fs } {
+    let paths = watch_paths(std.path.parent(file) ?? "/", [file.clone()], false)
+    let source = std.sys.Fs.read_text(file) ?? ""
+    let end = source.find("\n") ?? source.len()
+    let code = source[0..end].trim()
+    if valid_language(code) == 0 { code = "en" }
+    let base = code.split("-")[0].clone()
+    let catalogs: Vec<str> = ["en"]
+    if base != "en" { catalogs.push(base.clone()) }
+    if code != base { catalogs.push(code.clone()) }
+    let registry = if root.is_empty() { "" } else { std.sys.Fs.read_text("$root/default/i18n/locales.json") ?? "" }
+    let locale = locale_name(registry, code) ?? ""
+    if locale.is_empty() { locale = code.clone() }
+    LanguageFiles { watch: paths, code, locale, catalogs }
+}
+
+@derive(std.Json)
+priv struct DesktopAppearance {
+    priv background: u32
+    priv foreground: u32
+    priv light: bool
+    priv labels: Map<str, str>
+}
+
+priv fn rgb(p: Palette, key: str) -> u32 {
+    let c = p.colors.get(key) ?? "#000000"
+    let bytes = std.text.from_hex(c[1..7]) ?? return 0
+    bytes[0].to_u32() << 16 | bytes[1].to_u32() << 8 | bytes[2].to_u32()
+}
+
+priv fn translations(mut labels: Map<str, str>, source: str, language: str, count: u64) fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(source)
+    while true {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        let value = field.value.as_str() ?? ""
+        if value.is_empty() {
+            let fallback = field.value.str_or("other", "") ?? ""
+            value = field.value.str_or(plural_form(language, count), fallback) ?? fallback.clone()
+        }
+        if !value.is_empty() { labels.insert(key, value) }
+    }
+}
+
+priv fn reload_style(mut s: DesktopStyle, callback: u64, context: u64) -> bool
+    needs { Environment, Wire, DBus, std.mem.Arena, std.sys.Fs } {
+    let directory = s.theme.clone()
+    let file = s.language.clone()
+    // The offline demo always uses the built-in palette and English.
+    let preview = directory.is_empty() && file.is_empty()
+    if !preview && (!directory.starts_with("/") || !file.starts_with("/")) { return false }
+    clear_watches(mut s)
+    let style = if preview { ThemeFiles { watch: [], palette: complete_palette("", false) } }
+                else { read_theme(directory) }
+    let lang = if preview { LanguageFiles { watch: [], code: "en", locale: "en", catalogs: ["en"] } }
+               else { read_language(file, s.registry) }
+    for path in style.watch { watch_file(mut s, path, callback, context) }
+    for path in lang.watch {
+        if !style.watch.contains(path) { watch_file(mut s, path, callback, context) }
+    }
+    let labels = Map.new<str, str>()
+    for code in lang.catalogs {
+        try { translations(mut labels, catalog_text(code), code, 1)? } catch { std.json.Bad { .. } => return false }
+    }
+    let view = DesktopAppearance {
+        background: rgb(style.palette, "background"), foreground: rgb(style.palette, "foreground"),
+        light: style.palette.light, labels,
+    }
+    let json = std.json.encode(view)
+    if json == s.appearance || json.len() > 65536 { return false }
+    s.appearance = json
+    true
+}
+
+test "regional overrides keep fallback labels and use the owning catalog's plural rules" {
+    let labels = Map.new<str, str>()
+    translations(mut labels, r#"{"Save":"Guardar","Open":"Abrir"}"#, "pt", 1)?
+    translations(mut labels, r#"{"Save":"Salvar"}"#, "pt-BR", 1)?
+    assert labels.get("Save")? == "Salvar" && labels.get("Open")? == "Abrir"
+    translations(mut labels, r#"{"files":{"one":"file","other":"files"}}"#, "en", 21)?
+    translations(mut labels, r#"{"clips":{"one":"клип","other":"клипов"}}"#, "ru", 21)?
+    assert labels.get("clips")? == "клип" && labels.get("files")? == "files"
+    assert rgb(complete_palette("bg=#fafafa", false), "background") == 0xfafafa
+}

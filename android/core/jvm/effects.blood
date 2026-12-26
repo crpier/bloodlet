@@ -1,0 +1,148 @@
+namespace bloodlet
+
+// Synchronous, thread-local JNI calls only. A view or service may re-enter
+// the app, so restore its Blood session before delivering the first effect.
+@derive(Copy)
+priv struct Peer {
+    priv env: jni.JniEnv
+    priv target: jni.JObject
+    priv cls: jni.JClass
+}
+
+priv fn peer(env: jni.JniEnv, raw: u64) -> Peer
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let target = jni.JObject.from_raw(raw)
+    Peer { env, target, cls: jni.get_object_class(env, target)? }
+}
+
+priv fn peer_check(p: Peer) needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    if jni.exception_check(p.env)? { fail jni.JniError.PendingException }
+}
+
+priv fn peer_send(p: Peer, name: str, signature: str, args: [jni.JValue])
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let method = jni.get_method_id(p.env, p.cls, name, signature)?
+    jni.call_void_method_a(p.env, p.target, method, args)?
+    peer_check(p)?
+}
+
+priv fn peer_ask(p: Peer, name: str, signature: str, args: [jni.JValue]) -> i32
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let method = jni.get_method_id(p.env, p.cls, name, signature)?
+    let answer = jni.call_int_method_a(p.env, p.target, method, args)?
+    peer_check(p)?
+    answer
+}
+
+priv fn peer_bytes(p: Peer, data: [u8]) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    jni.JValue.from_obj(action_field(p.env, data)?)
+}
+
+priv fn arg(value: u32) -> jni.JValue { jni.JValue.from_i32(value.to_i32()) }
+
+// Use an actual UTF-8 constructor for display strings. JNI NewStringUTF
+// uses modified UTF-8 and would corrupt supplementary code points.
+priv fn peer_text(p: Peer, value: str) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let cls = jni.find_class(p.env, "java/lang/String")?
+    let init = jni.get_method_id(p.env, cls, "<init>", "([BLjava/lang/String;)V")?
+    let utf = jni.new_string_utf(p.env, "UTF-8")?
+    let result = jni.new_object_a(p.env, cls, init, [peer_bytes(p, value)?, jni.JValue.from_obj(utf.as_object())])?
+    peer_check(p)?
+    jni.JValue.from_obj(result)
+}
+
+priv fn screen_effects(p: Peer, e: ScreenEffects, connection: u64, user: u64, password: u64, remember: bool, origin: str)
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    if e.expire { let _ = clear_login(p, false)? }
+    if e.disconnect { peer_send(p, "disconnect", "()V", [])? }
+    if e.accept {
+        peer_send(p, "accept", "(Lorg/bloodlet/radio/Connection;)V", [jni.JValue.from_obj(jni.JObject.from_raw(connection))])?
+    }
+    if e.resume { peer_send(p, "resumeRadio", "()V", [])? }
+    if e.mount { peer_send(p, "mount", "(Z)V", [jni.JValue.from_bool(e.player)])? }
+    if !e.model.is_empty() { peer_send(p, "present", "([B)V", [peer_bytes(p, e.model)?])? }
+    if !e.toast.is_empty() { peer_send(p, "toast", "(Ljava/lang/String;)V", [peer_text(p, e.toast)?])? }
+    if !e.connect { return }
+    let header = jni.JValue.null()
+    if e.sign {
+        let name = take_bytes(p.env, user, 8192)?
+        let secret = take_bytes(p.env, password, 8192)?
+        let out = [0u8; 8192]
+        let n = make_basic(name, secret, mut out)
+        if n <= 0 {
+            peer_send(p, "invalid", "()V", [])?
+            return
+        }
+        header = peer_bytes(p, out[0..n.to_u64()])?
+    }
+    let prefs = preferences(p)?
+    let saved = if e.restore { preference_text(prefs, "login")? } else { jni.JValue.null() }
+    peer_send(p, "discover", "(IILjava/lang/String;[BLjava/lang/String;[B[BZ)V",
+        [arg(e.serial), arg(e.wait), peer_text(p, origin)?, header, saved,
+         preference_bytes(prefs, "origin")?, preference_bytes(prefs, "last")?, jni.JValue.from_bool(e.sign && remember)])?
+}
+
+priv struct Subscription {
+    priv id: u32
+    priv station: str
+}
+
+// Resolve numeric handles in the same immutable directory that produced
+// the transition. No second directory or station names live in Kotlin.
+priv struct DeliveryPlan {
+    priv watch: Vec<Subscription> = []
+    priv station: str = ""
+}
+
+priv fn delivery_plan(m: Mobile, e: PhoneEffects) -> DeliveryPlan {
+    let jobs = DeliveryPlan {}
+    for id in e.add {
+        jobs.watch.push(Subscription { id, station: m.stations[id.to_u64() - 1].id.clone() })
+    }
+    if e.delay >= 0 && e.playing != 0 { jobs.station = m.stations[e.playing.to_u64() - 1].id.clone() }
+    jobs
+}
+
+priv fn mobile_effects(p: Peer, event: u32, e: PhoneEffects, jobs: DeliveryPlan) -> i32
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    if e.retry > 0 { return e.retry }
+    if event != 13 {
+        peer_send(p, "project", "(IIZJ[B)V", [arg(e.serial), arg(e.display), jni.JValue.from_bool(e.playing != 0),
+            jni.JValue.from_i64(e.offset), peer_bytes(p, e.view)?])?
+    }
+    if e.retire { stop_devices(p, e.release)? }
+    if !e.remember.is_empty() { remember_station(p, e.remember)? }
+    for id in e.drop { peer_send(p, "watch", "(I[B)V", [arg(id), jni.JValue.null()])? }
+    for sub in jobs.watch { peer_send(p, "watch", "(I[B)V", [arg(sub.id), peer_bytes(p, sub.station)?])? }
+    for key in e.art.remove { peer_send(p, "removeCover", "([B)V", [peer_bytes(p, key)?])? }
+    for key in e.art.cancel { peer_send(p, "cancelCover", "([B)V", [peer_bytes(p, key)?])? }
+    for key in e.art.fetch { peer_send(p, "loadCover", "([B)V", [peer_bytes(p, key)?])? }
+    if e.media {
+        let title = if e.lease == 0 { jni.JValue.null() } else { peer_text(p, e.title)? }
+        let artist = if e.lease == 0 { jni.JValue.null() } else { peer_text(p, e.subtitle)? }
+        let status = peer_ask(p, "media", "(ZIILjava/lang/String;Ljava/lang/String;)I", [jni.JValue.from_bool(e.focus),
+            arg(e.state), arg(e.speed), title, artist])?
+        if status != 0 && e.playing != 0 { return -14 }
+    }
+    if e.focus {
+        if !audio_focus(p, true)? { return -15 }
+        renewal(p, e.lease, e.interval)?
+    }
+    if !jobs.station.is_empty() {
+        peer_send(p, "schedule", "(II[B)V", [arg(e.serial), jni.JValue.from_i32(e.delay), peer_bytes(p, jobs.station)?])?
+    }
+    peer_send(p, "changed", "()V", [])?
+    0
+}
+
+test "a pending Android switch opens the audible station and watches the preview independently" {
+    let m = mobile_session([
+        Listing { id: "one", name: "One", stream: "", brp: true },
+        Listing { id: "two", name: "Two", stream: "", brp: true },
+    ])
+    let jobs = delivery_plan(m, PhoneEffects { playing: 1, display: 2, add: [2], delay: 250 })
+    assert jobs.station == "one" && jobs.watch[0].station == "two"
+    assert delivery_plan(m, PhoneEffects { playing: 1 }).station.is_empty()
+}

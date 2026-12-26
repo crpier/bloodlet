@@ -1,0 +1,209 @@
+namespace bloodlet
+
+// One fixed allocation per continuous stream. Only offsets and the last
+// ICY title survive a pull. R2 chunks and the controller stay in the host.
+// The first four words are the range/delay arguments for the next effect.
+@repr(C)
+pub struct Continuous {
+    pub offset: u64 = 0
+    pub length: u64 = 0
+    pub expected: u64 = 0
+    pub due: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub frames: u64 = 0
+    pub rate: u64 = 0
+    pub size: u64 = 0
+    pub frame: u64 = 0
+    pub next: u64 = 0
+    pub base: u64 = 0
+    pub lag: u64 = 0
+    pub burst: u64 = 0
+    pub available: u32 = 0
+    pub retry: u32 = 0
+    pub mirror: u32 = 0
+    pub phase: u32 = 0
+    pub remaining: u32 = 0
+    pub previous: u32 = 0
+    pub last: [u8; 4081] = [0u8; 4081]
+    pub index: [u32; 16384] = [0u32; 16384]
+}
+
+priv const CLOSE_STREAM: u32 = 0
+priv const SEEK_TRACK: u32 = 1
+priv const SLEEP: u32 = 2
+priv const READ_INDEX: u32 = 3
+priv const MIRROR_INDEX: u32 = 4
+priv const READ_AUDIO: u32 = 5
+priv const MIRROR_AUDIO: u32 = 6
+priv const RETRY: u32 = 7
+priv const QUARANTINE: u32 = 8
+priv const OUTAGE: u32 = 9
+priv const PUSH_AUDIO: u32 = 10
+priv const INSERT_TITLE: u32 = 11
+
+@export("bl_continuous_size")
+pub fn continuous_size() -> u32 { std.mem.size_of<Continuous>().to_u32() }
+
+@export("bl_continuous_open")
+pub fn continuous_open(mut c: Continuous, lag: u32, burst: u32, icy: u32) {
+    c = Continuous { lag: lag.to_u64(), burst: burst.to_u64(), remaining: if icy == 0 { 0 } else { 16384 } }
+}
+
+// A seek discards page state but preserves the connection's ICY interval.
+@export("bl_continuous_track")
+pub fn continuous_track(mut c: Continuous, at: u64, joining: u32, start: u64, end: u64,
+                        frames: u64, rate: u64, size: u64) -> u32 {
+    if start > at || at >= end || end > 9007199254740991 || size == 0 ||
+        size > 4294967295 || frame_stop(start, end, frames, rate) == 0 { return 0 }
+    c.start = start
+    c.end = end
+    c.frames = frames
+    c.rate = rate
+    c.size = size
+    c.available = 0
+    c.frame = join_frame(at - start, rate, joining)
+    c.phase = PUSH_AUDIO
+    1
+}
+
+priv fn seek_stream(mut c: Continuous, at: u64) -> u32 {
+    c.offset = at
+    c.available = 0
+    SEEK_TRACK
+}
+
+priv fn pace_stream(mut c: Continuous, tick: u64) -> u32 {
+    let plan = [0u64; 2]
+    let wait = pump(c.start, c.end, c.frame, c.frames, c.rate, tick, c.lag, c.burst, mut plan)
+    if wait < 0 { return CLOSE_STREAM }
+    if plan[1] != 0 { return seek_stream(mut c, plan[1]) }
+    c.due = plan[0]
+    c.retry = 0
+    c.offset = wait.to_u64()
+    SLEEP
+}
+
+priv fn audio_range(mut c: Continuous) -> u32 {
+    if c.base > c.frame || c.next <= c.frame || c.next - c.base >= c.available.to_u64() { return CLOSE_STREAM }
+    let start = c.index[c.frame - c.base].to_u64()
+    let end = c.index[c.next - c.base].to_u64()
+    if end <= start || end - start > 16384 || end > c.size { return CLOSE_STREAM }
+    c.offset = start
+    c.length = end - start
+    c.expected = c.size
+    if c.mirror != 0 { MIRROR_AUDIO } else { READ_AUDIO }
+}
+
+priv fn stream_read(mut c: Continuous, now: u64, epoch: u64, mirrored: u32, fallback: u32) -> u32 {
+    let plan = [0u64; 4]
+    let mode = mp3_read(c.start, c.end, c.frame, c.frames, c.rate, epoch, now,
+        c.base, c.available, mirrored, fallback, mut plan)
+    if mode == 0 { return CLOSE_STREAM }
+    if mode == 4 { return seek_stream(mut c, plan[0]) }
+    c.next = plan[0]
+    c.mirror = if mode == 3 { 1 } else { 0 }
+    if mode == 1 { return audio_range(mut c) }
+    c.available = 0
+    c.base = c.frame
+    c.offset = plan[1]
+    c.length = plan[2]
+    c.expected = plan[3]
+    if mode == 3 { MIRROR_INDEX } else { READ_INDEX }
+}
+
+priv fn accept_page(mut c: Continuous, bytes: [u8]) -> u32 {
+    if bytes.len() != c.length || bytes.len() % 4 != 0 || bytes.len() > 65536 { return CLOSE_STREAM }
+    let count = bytes.len() / 4
+    for i in 0..count {
+        let j = 4 * i
+        c.index[i] = bytes[j].to_u32() | (bytes[j + 1].to_u32() << 8) |
+            (bytes[j + 2].to_u32() << 16) | (bytes[j + 3].to_u32() << 24)
+    }
+    if valid_index(c.index[0..count], c.base, c.frames, c.size, c.rate) == 0 { return CLOSE_STREAM }
+    c.available = count.to_u32()
+    audio_range(mut c)
+}
+
+priv fn accept_audio(mut c: Continuous, size: u64) -> u32 {
+    if size != c.length { return CLOSE_STREAM }
+    c.frame = c.next
+    if c.remaining == 0 { return PUSH_AUDIO }
+    let split = icy_split(c.remaining, size.to_u32())
+    if split == 0 { return CLOSE_STREAM }
+    if split > 0 {
+        c.remaining = split.to_u32()
+        return PUSH_AUDIO
+    }
+    c.offset = (-split).to_u64()
+    c.remaining = 16384 + c.remaining - size.to_u32()
+    INSERT_TITLE
+}
+
+priv fn failed_range(mut c: Continuous, now: u64, current: u32, outage: u32) -> u32 {
+    let decision = mp3_fault(c.retry, 0, current, outage)
+    if decision > 0 {
+        c.retry = 1
+        c.offset = decision.to_u64()
+        return RETRY
+    }
+    if decision == -3 { return seek_stream(mut c, resume_tick(c.due, now)) }
+    if decision == -2 { OUTAGE } else { QUARANTINE }
+}
+
+// 0 pull; 1 pacing timer; 2 index response; 3 audio response; 4 read
+// failure; 5 retry timer; 6 repair complete. Invalid replies go through
+// the same retry/quarantine path as a missing or truncated R2 object.
+@export("bl_continuous_step")
+pub fn continuous_step(mut c: Continuous, event: u32, now: u64, epoch: u64, flags: u32, data: [u8]) -> u32 {
+    let current = flags & 4
+    let phase = c.phase
+    let next = match event {
+        0 if phase == PUSH_AUDIO => pace_stream(mut c, now),
+        1 if phase == SLEEP => stream_read(mut c, now, epoch, flags & 1, flags & 2),
+        2 if phase == READ_INDEX || phase == MIRROR_INDEX => accept_page(mut c, data),
+        3 if phase == READ_AUDIO || phase == MIRROR_AUDIO => accept_audio(mut c, epoch),
+        4 => failed_range(mut c, now, current, flags & 8),
+        5 if phase == RETRY => {
+            if current == 0 { seek_stream(mut c, resume_tick(c.due, now)) }
+            else { stream_read(mut c, now, epoch, flags & 1, flags & 2) }
+        },
+        6 if phase == OUTAGE || phase == QUARANTINE => seek_stream(mut c, resume_tick(c.due, now)),
+        _ => CLOSE_STREAM,
+    }
+    if next == CLOSE_STREAM && (event == 2 || event == 3) { next = failed_range(mut c, now, current, 0) }
+    c.phase = next
+    next
+}
+
+@export("bl_continuous_title")
+pub fn continuous_title(mut c: Continuous, block: [u8], label: [u8], mut out: [u8]) -> u32 {
+    if c.phase != INSERT_TITLE || block.len() != c.length { return 0 }
+    let tag = [0u8; 4081]
+    let n = icy_metadata(label, mut tag)
+    if n <= 0 { return 0 }
+    let length = n.to_u64()
+    let result = icy_insert(block, c.offset.to_u32(), c.last[0..c.previous.to_u64()], tag[0..length], mut out)
+    if result == 0 { return 0 }
+    for i in 0..length { c.last[i] = tag[i] }
+    c.previous = n.to_u32()
+    c.phase = PUSH_AUDIO
+    result
+}
+
+test "continuous reader retries a bad page then follows a changed publication without quarantining it" {
+    let c = Continuous {}
+    continuous_open(mut c, 10, 2, 1)
+    assert continuous_track(mut c, 1, 1, 0, 2304, 2, 48000, 768) == 1
+    assert continuous_step(mut c, 0, 1, 0, 4, "") == SLEEP
+    assert continuous_step(mut c, 1, 1, 0, 4, "") == READ_INDEX && c.length == 12
+    assert continuous_step(mut c, 2, 1, 0, 4, "") == RETRY && c.offset == 80
+    assert continuous_step(mut c, 5, 4000, 0, 0, "") == SEEK_TRACK && c.offset == 4000
+    assert continuous_track(mut c, 4000, 0, 4000, 6304, 2, 48000, 768) == 1
+    assert continuous_step(mut c, 0, 4000, 0, 4, "") == SLEEP
+    assert continuous_step(mut c, 1, 4000, 4000, 7, "") == MIRROR_INDEX
+    let page = [0u8, 0, 0, 0, 128, 1, 0, 0, 0, 3, 0, 0]
+    assert continuous_step(mut c, 2, 4000, 0, 4, page) == MIRROR_AUDIO && c.length == 768
+    assert continuous_step(mut c, 3, 4000, 768, 4, "") == PUSH_AUDIO
+    assert continuous_step(mut c, 0, 4100, 0, 4, "") == SEEK_TRACK && c.offset == 6304
+}

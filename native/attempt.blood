@@ -1,0 +1,75 @@
+namespace bloodlet
+
+// A single owner serializes grants, music replies and delivery. A clock
+// refresh may arrive while a read is in flight, but never replaces that
+// read's immutable query. The host can copy the query to a socket worker.
+@repr(C)
+pub struct Attempt {
+    pub clock: Receiver = Receiver {}
+    pub query: [u8; 64] = [0u8; 64]
+    pub samples: u32 = 0
+    pub ready: u32 = 0
+    pub retired: u32 = 0
+}
+
+priv fn attempt_grant(mut a: Attempt, offset: f64, revision: u64, until: u64, session: [u8]) -> i32 {
+    if a.retired != 0 { return -1 }
+    let result = refresh_grant(mut a.clock, offset, revision, until, session)
+    if result < 0 { a.retired = 1 }
+    result
+}
+
+priv fn attempt_read(mut a: Attempt, local: u64) -> i32 {
+    if a.retired != 0 || a.samples != 0 { return -1 }
+    let wait = prepare_query(mut a.clock, local, mut a.query)
+    if wait < 0 { a.retired = 1 }
+    wait
+}
+
+// Decode before acquiring the device lock. The only possible handoff
+// is a whole block in the caller's reusable, aligned PCM allocation.
+priv fn attempt_decode(mut a: Attempt, mut codec: [u8], cue: [u8], raw: [u8], mut pcm: [f32]) -> i32
+    needs { Opus } {
+    if a.retired != 0 || a.samples != 0 { return 0 }
+    let n = decode_music(mut a.clock, mut codec, cue, raw, mut pcm)
+    if n <= 0 {
+        a.retired = 1
+        return n
+    }
+    a.samples = n.to_u32()
+    1
+}
+
+priv fn accepted_block(mut a: Attempt, result: i32) -> i32 {
+    if result < 0 {
+        a.retired = 1
+        return -1
+    }
+    if result == 0 || a.ready != 0 { return 0 }
+    a.ready = 1
+    1
+}
+
+// Return 1 only once, after actual delivery. A late first block which
+// the receiver discarded must not save a station or report playback.
+priv fn attempt_submit(mut a: Attempt, mut q: Delivery, mut ring: [f32], pcm: [f32],
+                      cursor: u64, epoch: u64, latency: f64) -> i32 {
+    let n = a.samples.to_u64()
+    if a.retired != 0 || n == 0 || n > pcm.len() { return -1 }
+    a.samples = 0
+    let result = submit_pcm(mut a.clock, mut q, mut ring, pcm[0..n], cursor, epoch, latency)
+    accepted_block(mut a, result)
+}
+
+test "a fresh grant cannot replace a read, revive a retired attempt or announce a late block" {
+    let a = Attempt {}
+    assert attempt_grant(mut a, 300.0, 3, 500000, "one") == 1
+    assert attempt_read(mut a, 20000) == 0
+    let query = a.query
+    assert attempt_grant(mut a, 299.0, 3, 600000, "one") == 0
+    assert a.query == query && a.clock.reading == 1
+    assert accepted_block(mut a, 0) == 0 && a.ready == 0
+    assert accepted_block(mut a, 1) == 1 && accepted_block(mut a, 1) == 0
+    assert attempt_grant(mut a, 300.0, 4, 600000, "two") == -1
+    assert attempt_grant(mut a, 299.0, 3, 600000, "one") == -1
+}

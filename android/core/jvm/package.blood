@@ -1,0 +1,6 @@
+Package {
+    toolchain: "0.0.23"
+    name: "binding"
+    deps: [Dep { name: "jni", source: .Blood, allow_ffi: true }]
+    ffi: Ffi { symbols: ["Java_*", "bl_*", "@indirect"] }
+}

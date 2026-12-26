@@ -1,0 +1,89 @@
+namespace bloodlet
+
+// Keep the installed app's SharedPreferences format. "login" is opaque
+// Keystore ciphertext. Never pass a Basic header to a preference method.
+priv fn preferences(p: Peer) -> Peer needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let prefs = java_call(p, "getSharedPreferences", "(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
+        [peer_text(p, "listener")?, arg(0)])?
+    peer(p.env, prefs.raw())?
+}
+
+priv fn preference_text(prefs: Peer, key: str) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    java_call(prefs, "getString", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+        [peer_text(prefs, key)?, jni.JValue.null()])?
+}
+
+priv fn preference_bytes(prefs: Peer, key: str) -> jni.JValue
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let text = preference_text(prefs, key)?
+    if text.raw() == 0 { return jni.JValue.from_obj(jni.new_byte_array(prefs.env, 0)?.as_object()) }
+    let value = peer(prefs.env, text.raw())?
+    java_call(value, "getBytes", "(Ljava/lang/String;)[B", [peer_text(prefs, "UTF-8")?])?
+}
+
+priv fn edit_preferences(p: Peer) -> Peer needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let editor = java_call(preferences(p)?, "edit", r"()Landroid/content/SharedPreferences$Editor;", [])?
+    peer(p.env, editor.raw())?
+}
+
+priv fn save_text(editor: Peer, key: str, value: jni.JValue)
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let name = peer_text(editor, key)?
+    if value.raw() == 0 {
+        let _ = java_call(editor, "remove", r"(Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;", [name])?
+    } else {
+        let _ = java_call(editor, "putString",
+            r"(Ljava/lang/String;Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;", [name, value])?
+    }
+}
+
+priv fn remember_station(p: Peer, id: str) needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let editor = edit_preferences(p)?
+    save_text(editor, "last", peer_text(p, id)?)?
+    peer_send(editor, "apply", "()V", [])?
+}
+
+priv fn save_account(p: Peer, origin: u64, ciphertext: u64, guest: bool, forget: bool)
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let editor = edit_preferences(p)?
+    save_text(editor, "origin", jni.JValue.from_obj(jni.JObject.from_raw(origin)))?
+    if forget { save_text(editor, "last", jni.JValue.null())? }
+    let _ = java_call(editor, "putBoolean", r"(Ljava/lang/String;Z)Landroid/content/SharedPreferences$Editor;",
+        [peer_text(p, "guest")?, jni.JValue.from_bool(guest && ciphertext == 0)])?
+    save_text(editor, "login", jni.JValue.from_obj(jni.JObject.from_raw(ciphertext)))?
+    peer_send(editor, "apply", "()V", [])?
+}
+
+priv fn clear_login(p: Peer, sign_out: bool) -> bool
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let editor = edit_preferences(p)?
+    save_text(editor, "login", jni.JValue.null())?
+    if sign_out {
+        // Wait for the disk write before releasing the service. Keep the
+        // last server in the address field, including on a failed commit.
+        save_text(editor, "guest", jni.JValue.null())?
+        save_text(editor, "last", jni.JValue.null())?
+        return peer_flag(editor, "commit", "()Z", [])?
+    }
+    peer_send(editor, "apply", "()V", [])?
+    true
+}
+
+priv fn account_event(p: Peer, mut s: Screen, event: u32, serial: u32, value: u32, flags: u32, bytes: u64) -> ScreenEffects
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let origin = ""
+    let action = value
+    let options = flags
+    if event == 0 || event == 1 {
+        let prefs = preferences(p)?
+        let input = if event == 0 && value == 0 { preference_bytes(prefs, "origin")?.raw() } else { bytes }
+        origin = std.text.from_utf8_slice(take_bytes(p.env, input, 8192)?) ?? ""
+        if peer_flag(prefs, "contains", "(Ljava/lang/String;)Z", [peer_text(p, "login")?])? ||
+            peer_flag(prefs, "getBoolean", "(Ljava/lang/String;Z)Z", [peer_text(p, "guest")?, jni.JValue.from_bool(false)])? {
+            options |= 1
+        }
+    }
+    if event == 5 && s.page == "account" { action = if clear_login(p, true)? { 1 } else { 0 } }
+    activity_event(mut s, event, serial, action, options, origin)
+}

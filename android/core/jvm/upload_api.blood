@@ -1,0 +1,88 @@
+namespace bloodlet
+
+@export("Java_org_bloodlet_radio_Core_mount")
+pub fn java_mount(raw: u64, instance: u64, small: u8) -> u64 {
+    let _ = (raw, instance)
+    std.hot.box_new<Upload>(Upload { small: small != 0 })
+}
+
+priv fn post_frame(env: jni.JniEnv, view: jni.JObject, generation: u32, kind: u32, data: jni.JObject) -> bool
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    if data.raw() == 0 { return false }
+    let cls = jni.get_object_class(env, view)?
+    let post = jni.get_method_id(env, cls, "postEvent", "(I[B)Z")?
+    let code = (generation << 2 | kind).to_i32()
+    let sent = jni.call_boolean_method_a(env, view, post, [jni.JValue.from_i32(code), jni.JValue.from_obj(data)])?
+    if jni.exception_check(env)? { fail jni.JniError.PendingException }
+    sent
+}
+
+priv fn upload_picture(env: jni.JniEnv, panel: jni.JObject, view: jni.JObject, mut u: Upload)
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let cls = jni.get_object_class(env, panel)?
+    let find = jni.get_method_id(env, cls, "picture", "([B)Landroid/graphics/Bitmap;")?
+    for i in 0..u.wanted.len() {
+        if u.sent.contains(u.wanted[i]) { continue }
+        let key = u.wanted[i].clone()
+        let bytes = jni.JObject.from_raw(java_bytes(env, key)?)
+        if bytes.raw() == 0 { return }
+        let bitmap = jni.call_object_method_a(env, panel, find, [jni.JValue.from_obj(bytes)])?
+        if jni.exception_check(env)? { fail jni.JniError.PendingException }
+        if bitmap.raw() == 0 { continue }
+        let frame = texture_frame(env, bitmap, key, u.small)?
+        if frame.raw() == 0 { continue }
+        if post_frame(env, view, u.generation, 3, frame)? { posted(mut u, 3, key) }
+        return
+    }
+    u.scan = false
+}
+
+priv fn flush_view(env: jni.JniEnv, panel: jni.JObject, view: jni.JObject, mut u: Upload, now: i64)
+    needs { std.Unsafe, jni.JniCall } fails { jni.JniError } {
+    let kind = next_upload(u, now)
+    if kind == 0 { return }
+    if kind == 3 {
+        upload_picture(env, panel, view, mut u)?
+        return
+    }
+    let payload = if kind == 1 {
+        java_bytes(env, u.snapshot)?
+    } else {
+        let clock = std.bytes.Bytes.with_capacity(8)
+        clock.push_u64_be(now.to_u64())
+        java_bytes(env, clock)?
+    }
+    if post_frame(env, view, u.generation, kind, jni.JObject.from_raw(payload))? { posted(mut u, kind, "") }
+}
+
+// 0 detach, 1 replacement, 2 clock, 3 cache change, 4 renderer ack.
+// Keep the previous owner registered until it acknowledges the last post.
+@export("Java_org_bloodlet_radio_Core_upload")
+pub fn java_upload(raw: u64, instance: u64, handle: u64, panel: u64, view: u64,
+                   event: u32, generation: u32, fields: u64, now: i64) -> u32 {
+    let _ = instance
+    if event == 0 {
+        let _ = std.hot.try_box_drop<Upload>(handle)
+        return 0
+    }
+    provide { std.Unsafe } { provide { jni.JniCall } {
+        let env = jni.JniEnv.from_raw(raw)
+        let .Some(u) = std.hot.try_box_take<Upload>(handle) else { return 0 }
+        let flush = match event {
+            1 if fields != 0 => replace_view(mut u, generation, take_bytes(env, fields, 4194304) ?? []),
+            2 => true,
+            3 => {
+                u.scan = true
+                true
+            },
+            4 => acknowledge(mut u, generation),
+            _ => false,
+        }
+        if flush {
+            flush_view(env, jni.JObject.from_raw(panel), jni.JObject.from_raw(view), mut u, now) ?? ()
+        }
+        let owner = if u.pending != 0 { u.pending } else { u.generation }
+        std.hot.box_put<Upload>(handle, move u)
+        owner
+    } }
+}

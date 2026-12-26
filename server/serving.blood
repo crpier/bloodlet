@@ -1,0 +1,412 @@
+namespace bloodlet
+
+// Installed after SQLite commit, with the same stable account IDs as
+// the verifier. Neither the cache nor its inputs contain credentials.
+@derive(std.Json)
+priv struct SitePolicy {
+    priv limit: u64
+    priv roles: Vec<Role>
+    priv grants: Vec<Grant>
+    priv stations: Vec<MountAccess>
+    priv roster: Roster
+    priv privateOnly: bool
+}
+
+priv struct Site {
+    priv policy: Option<SitePolicy> = .None
+    priv members: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv disabled: std.BTreeSet<str> = std.BTreeSet.new()
+    priv cache: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv access: Vec<DirectoryAccess> = []
+}
+
+priv fn install_site(mut l: Ledger, bytes: [u8]) -> str fails { std.json.Bad } {
+    let policy = std.json.decode_bytes<SitePolicy>(bytes)?
+    let site = Site {}
+    for i in 0..policy.roster.users.len() {
+        site.members.insert(policy.roster.users[i].name.clone(), i)
+    }
+    for id in policy.roster.disabled { let _ = site.disabled.insert(id.clone()) }
+    site.policy = .Some(policy)
+    l.site = move site
+    "true"
+}
+
+// Cache only known accounts and the single guest projection. A disabled
+// manager still counts as a manager for the credential edit restriction.
+priv fn permissions_for(mut site: Site, name: str) -> Option<u64> {
+    if site.cache.get_cloned(name) is .Some(i) { return .Some(i) }
+    let .Some(policy) = site.policy else { return .None }
+    let groups: Vec<str> = []
+    if !name.is_empty() {
+        let .Some(i) = site.members.get_cloned(name) else { return .None }
+        groups = policy.roster.users[i].groups.clone()
+    }
+    let input = Audience {
+        name: name.clone(), groups, roles: policy.roles.clone(), grants: policy.grants.clone(),
+        stations: policy.stations.clone(),
+    }
+    let .Some(view) = directory_access(input) else { return .None }
+    let i = site.access.len()
+    site.access.push(view)
+    site.cache.insert(name.clone(), i)
+    .Some(i)
+}
+
+priv fn live_channel(l: Ledger, id: str) -> Option<view Channel> {
+    let .Some(handle) = l.live.get_cloned(id) else { return .None }
+    l.channels.get_view(handle)
+}
+
+// Use the committed program and roster for every limit. The host supplies
+// the authenticated account, protocol headers and opaque connection handles.
+priv fn admission_scope(mut l: Ledger, a: Admission) -> Option<StreamLimits> {
+    let .Some(index) = permissions_for(mut l.site, a.user) else { return .None }
+    if !l.site.access[index].allowed.contains(a.station) || l.site.disabled.contains(a.user) { return .None }
+    let .Some(policy) = l.site.policy else { return .None }
+    let .Some(c) = live_channel(l, a.station) else { return .None }
+    if a.user.is_empty() && policy.privateOnly { return .None }
+    let user = match l.site.members.get_cloned(a.user) {
+        .Some(i) => policy.roster.users[i].limit,
+        .None => 0u64,
+    }
+    .Some(StreamLimits { brp: c.program.view.info.brp, server: policy.limit, station: c.limit, user })
+}
+
+priv fn site_admission(mut l: Ledger, a: Admission, now: u64) -> StreamPlan {
+    let .Some(limits) = admission_scope(mut l, a) else { return StreamPlan { status: 403 } }
+    let result = ledger_admit(mut l, a, limits, now)
+    result.error = match result.status {
+        404 => "Not found",
+        409 => "Read already in progress",
+        429 => if result.ticket.is_some() { "Too many pending joins" } else { "Listener limit reached" },
+        _ => "",
+    }
+    result
+}
+
+priv fn diagnostic(c: Channel) -> HealthRow {
+    let view = c.program.view
+    HealthRow {
+        id: view.info.id.clone(), name: view.info.name.clone(), health: view.info.health.clone(),
+        reason: view.diagnostics.reason.clone(), changed: view.diagnostics.changed, reindex: view.diagnostics.reindex,
+    }
+}
+
+priv fn join_fields(a: str, b: str) -> str {
+    let left = a[0..a.len() - 1]
+    let right = b[1..b.len()]
+    "$left,$right"
+}
+
+priv fn station_status(c: Channel) -> str {
+    join_fields(std.json.encode(c.program.view.info), std.json.encode(c.program.view.diagnostics))
+}
+
+priv fn live_counts(l: Ledger, now: u64) -> Reports<Traffic> {
+    let c = Counters { now, stations: l.order.clone(), analytics: l.analytics, meters: live_meters(l), listeners: [] }
+    for entry in l.active.values_view() { c.listeners.push(entry.slot.station.clone()) }
+    traffic_counts(c)
+}
+
+priv fn count_fields(row: Traffic, enabled: bool) -> str {
+    if enabled { std.json.encode(row) } else { std.json.encode(LiveCount { active: row.active }) }
+}
+
+priv fn station_report(l: Ledger, now: u64, counts: bool) -> str {
+    let report = if counts { live_counts(l, now).stations } else { Vec.new<Traffic>() }
+    let result = "["
+    for i in 0..l.order.len() {
+        let .Some(c) = live_channel(l, l.order[i]) else { return "" }
+        if i != 0 { result.push(",") }
+        let row = station_status(c)
+        if counts { result.push(join_fields(row, count_fields(report[i], l.analytics))) }
+        else { result.push(row) }
+    }
+    result.push("]")
+    result
+}
+
+@derive(std.Json)
+priv struct Subscriber {
+    priv user: str = ""
+    priv station: str
+    priv format: str
+}
+
+@derive(std.Json)
+priv struct Review {
+    priv publication: bool = false
+    priv station: str = ""
+    priv changed: str = ""
+    priv listeners: Vec<Subscriber>
+}
+
+// Decisions refer to positions in one synchronous host snapshot. A
+// credential change revokes its owner even if the grants did not change.
+priv fn review_listeners(mut l: Ledger, request: Review) -> str {
+    let actions: Vec<u32> = []
+    for sub in request.listeners {
+        if !request.station.is_empty() && request.station != sub.station {
+            actions.push(0)
+            continue
+        }
+        let signed = !sub.user.is_empty()
+        let enabled = !l.site.disabled.contains(sub.user) && (!signed || sub.user != request.changed)
+        let allowed = false
+        if permissions_for(mut l.site, sub.user) is .Some(i) {
+            allowed = l.site.access[i].allowed.contains(sub.station)
+        }
+        if !request.station.is_empty() {
+            let online = match live_channel(l, sub.station) { .Some(c) => c.program.words[5] != 0, .None => false }
+            allowed = allowed && online
+        }
+        actions.push(recheck(if allowed { 1 } else { 0 }, if signed { 1 } else { 0 }, if enabled { 1 } else { 0 },
+            if request.publication { 1 } else { 0 }, if sub.format == "brp" { 1 } else { 0 }))
+    }
+    std.json.encode(actions)
+}
+
+@derive(std.Json)
+priv struct Visit {
+    priv path: str
+    priv method: str = "GET"
+    priv user: str = ""
+    priv console: bool = false
+    priv form: bool = false
+    priv asset: bool = false
+    priv probed: bool = false
+    priv schedule: bool = false
+    priv limit: Option<str> = .None
+    priv origin: str = ""
+    priv etag: str = ""
+    priv verification: u32 = 0
+    priv current: bool = true
+    priv edit: bool = false
+    priv valid: bool = false
+    priv login: str = ""
+    priv passwordBytes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Answer {
+    priv action: str
+    priv status: u32 = 200
+    priv id: str = ""
+    priv body: str = ""
+    priv type: str = "application/json"
+    priv etag: str = ""
+    priv count: u32 = 0
+    priv disabled: Vec<str> = []
+    priv again: bool = false
+}
+
+priv fn response(move body: str) -> Answer { Answer { action: "reply", body } }
+
+priv fn problem(status: u32, message: str) -> Answer {
+    Answer { action: "reply", status, body: "{\"error\":${std.json.encode(message)}}" }
+}
+
+priv fn identity(access: DirectoryAccess, name: str, listener: bool, login: bool) -> Answer {
+    let data = std.json.encode(access.abilities)
+    if !name.is_empty() { data = join_fields(data, "{\"name\":${std.json.encode(name)}}") }
+    if listener { data = join_fields(data, "{\"login\":$login}") }
+    response(data)
+}
+
+priv fn console_entry(v: Visit, access: DirectoryAccess, enabled: bool) -> Answer {
+    let authorized = enabled && access.abilities.admin
+    if v.verification != 0 {
+        let duration = console_duration(if v.current { 1 } else { 0 }, v.verification, if authorized { 1 } else { 0 })
+        if duration > 0 { return Answer { action: "issue", count: duration.to_u32() } }
+        let message = match duration {
+            -1 => "Access changed. Sign in again.",
+            -429 => "Too many attempts. Try again in a minute.",
+            _ => "Check your admin username and password.",
+        }
+        return Answer { action: "login", status: if duration == -429 { 429 } else { 403 }, body: login_page(message) }
+    }
+    let r = console_action(ConsoleRequest { path: v.path.clone(), method: v.method.clone(), form: v.form, authorized })
+    if r.action == "login" { return Answer { action: "login", body: login_page("") } }
+    if r.action == "console" { return Answer { action: "console", body: application_page(true, false, false, "") } }
+    if r.action == "identity" { return identity(access, v.user, false, false) }
+    if r.action == "expired" { return problem(401, "Sign in again") }
+    Answer { action: r.action, id: r.resource }
+}
+
+priv fn administer(l: Ledger, v: Visit, access: DirectoryAccess, path: str, manager: bool, now: u64) -> Answer {
+    let .Some(policy) = l.site.policy else { return Answer { action: "forbidden" } }
+    let route = admin_path(path, v.method)
+    if !permitted_action(route.action, access.mask, v.method, v.console) { return Answer { action: "forbidden" } }
+    match route.action {
+        "home" => Answer { action: "console", body: application_page(true, false, false, "") },
+        "stats" => response(count_fields(live_counts(l, now).total, l.analytics)),
+        "stations" => response(station_report(l, now, true)),
+        "sessions" => response(ledger_report(l, now, .None)),
+        "users" => response(std.json.encode(roster_rows(policy.roster))),
+        "dashboard" => {
+            let panel = MonitorPanel { name: v.user.clone(), mask: access.mask, stations: [] }
+            if access.abilities.manage { panel.roster = .Some(policy.roster.clone()) }
+            for id in l.order {
+                if live_channel(l, id) is .Some(c) { panel.stations.push(diagnostic(c)) }
+            }
+            response(ledger_report(l, now, .Some(panel)))
+        },
+        "credentials" | "disable" | "enable" => {
+            if route.action == "credentials" && !v.edit { return Answer { action: "credentials", id: route.id } }
+            let edit = account_edit(AccountEdit {
+                action: route.action.clone(), actor: v.user.clone(), target: route.id.clone(), manager,
+                roster: policy.roster.clone(), login: v.login.clone(), valid: v.valid, passwordBytes: v.passwordBytes,
+            })
+            match edit.status {
+                404 => Answer { action: "missing" },
+                403 => Answer { action: "forbidden" },
+                200 => Answer { action: if route.action == "credentials" { "save" } else { "disable" },
+                    id: route.id, disabled: edit.disabled, again: edit.signInAgain },
+                _ => problem(edit.status, edit.error),
+            }
+        },
+        "retry" => {
+            let .Some(c) = live_channel(l, route.id) else { return Answer { action: "missing" } }
+            if v.probed { response(station_status(c)) } else { Answer { action: "retry", id: route.id } }
+        },
+        _ => Answer { action: route.action, id: route.id },
+    }
+}
+
+priv fn station_page(mut l: Ledger, index: u64, player: bool, sign_in: bool, tick: u64) -> Answer fails { std.json.Bad } {
+    let hidden = if player { " hidden" } else { "" }
+    let html = "<section id=\"directory\"${hidden}><h1>Stations</h1><div id=\"stations\">"
+    let empty = html.len()
+    for id in l.site.access[index].listed {
+        let .Some(handle) = l.live.get_cloned(id) else { continue }
+        let i = l.channels.index_of(handle) ?? continue
+        let channels = l.channels.values_view_mut()
+        html.push(card_html(channel_card(mut channels[i], tick)?, player, tick))
+    }
+    if html.len() == empty { html.push("No listed stations are available for this account.") }
+    html.push("</div></section>")
+    Answer { action: "reply", body: application_page(false, player, sign_in, html), type: "text/html; charset=utf-8" }
+}
+
+priv fn station_visit(c: Channel, v: Visit, route: Route) -> Answer {
+    let info = c.program.view.info
+    if route.action == "info" { return response(std.json.encode(info)) }
+    if route.action == "history" {
+        let count = match v.limit {
+            .None => history_count(info.history.to_u32(), 0, 0.0),
+            .Some(value) => history_count(info.history.to_u32(), 1, std.num.parse_f64(value.trim()) ?? 0.0),
+        }
+        if count == 0 { return problem(400, "Invalid limit") }
+        return Answer { action: "history", count, id: info.id.clone() }
+    }
+    if route.action == "art" {
+        let .Some(image) = c.pictures.get_view(route.resource) else { return Answer { action: "missing" } }
+        let etag = "\"${image.key.split("/")[1]}\""
+        return Answer { action: "art", status: if etag == v.etag { 304 } else { 200 },
+            id: image.key.clone(), type: image.type.clone(), etag }
+    }
+    if c.program.words[5] == 0 { return problem(503, "Station offline") }
+    if route.action == "playlist" {
+        return Answer { action: "reply", type: "audio/x-mpegurl", body: "#EXTM3U\n${v.origin}${route.resource}\n" }
+    }
+    Answer { action: if v.schedule && route.action == "now" { "schedule" } else { route.action.clone() }, id: info.id.clone() }
+}
+
+priv fn route_visit(mut l: Ledger, v: Visit, now: u64) -> Answer fails { std.json.Bad } {
+    let .Some(index) = permissions_for(mut l.site, v.user) else { return Answer { action: "forbidden" } }
+    let signed = !v.user.is_empty()
+    let enabled = signed && !l.site.disabled.contains(v.user)
+    let admin = ""
+    if v.console {
+        let choice = console_entry(v, l.site.access[index], enabled)
+        if choice.action != "admin" { return choice }
+        admin = choice.id
+    } else {
+        if signed && !enabled { return Answer { action: "challenge" } }
+        let .Some(policy) = l.site.policy else { return Answer { action: "forbidden" } }
+        let access = l.site.access[index]
+        let guest = access.guest && !policy.privateOnly
+        let login = !policy.roster.users.is_empty()
+        let scope = dispatch(v.path, 0, if signed { 1 } else { 0 }, if guest { 1 } else { 0 })
+        match scope {
+            3 => admin = v.path.clone(),
+            4 => return Answer { action: "challenge" },
+            5 => {
+                let ready = for c in l.channels.values_view() {
+                    if c.program.words[5] != 0 { break true }
+                } else { false }
+                return Answer { action: "reply", status: if ready { 200 } else { 503 }, body: "{\"ready\":$ready}" }
+            },
+            6 => {
+                let rows: Vec<StationInfo> = []
+                for id in access.listed {
+                    if live_channel(l, id) is .Some(c) { rows.push(c.program.view.info.clone()) }
+                }
+                return response(std.json.encode(rows))
+            },
+            7 => return station_page(mut l, index, false, !signed && login, now * 48)?,
+            8 => return identity(access, v.user, true, login),
+            _ => {
+                if v.asset { return Answer { action: "asset", id: v.path.clone() } }
+                if l.order.is_empty() { return Answer { action: "missing" } }
+                let route = listener_path(v.path, l.order[0])
+                let .Some(c) = live_channel(l, route.id) else { return Answer { action: "missing" } }
+                if !access.allowed.contains(route.id) {
+                    return Answer { action: if signed { "forbidden" } else { "challenge" } }
+                }
+                if !v.probed && (c.down || !c.bad.is_empty()) { return Answer { action: "probe", id: route.id } }
+                if route.action == "play" { return station_page(mut l, index, true, !signed && login, now * 48)? }
+                return station_visit(c, v, route)
+            },
+        }
+    }
+    let manager = false
+    if v.edit {
+        let target = admin_path(admin, v.method).id
+        if permissions_for(mut l.site, target) is .Some(i) { manager = l.site.access[i].abilities.manage }
+    }
+    administer(l, v, l.site.access[index], admin, manager, now)
+}
+
+priv fn serve(mut l: Ledger, v: Visit, now: u64) -> str fails { std.json.Bad } {
+    std.json.encode(route_visit(mut l, v, now)?)
+}
+
+test "site refresh invalidates guest and account decisions, including console edits and open feeds" {
+    let l = Ledger {}
+    let policy = r#"{"limit":8,"privateOnly":false,"roles":[{"name":"ops","permissions":["monitor","manage"]}],
+        "grants":[{"role":"ops","group":"team","server":true}],
+        "stations":[{"id":"one","access":"public","listed":true}],
+        "roster":{"users":[{"name":"host","groups":["team"],"limit":1},{"name":"other","groups":["team"],"limit":1}],
+        "aliases":[],"disabled":["other"]}}"#
+    assert install_site(mut l, policy)? == "true"
+    let query = Visit { path: "/api/me" }
+    assert route_visit(mut l, query, 10)?.body.contains("\"login\":true")
+    query.user = "ghost"
+    assert route_visit(mut l, query, 10)?.action == "forbidden" && l.site.cache.len() == 1
+    query.user = "other"
+    assert route_visit(mut l, query, 10)?.action == "challenge"
+    let edit = Visit { path: "/admin/api/admin/users/other/credentials", method: "POST",
+        console: true, user: "host", edit: true, valid: true, login: "updated" }
+    assert route_visit(mut l, edit, 10)?.action == "forbidden"
+    edit.path = "/admin/api/admin/users/host/credentials"
+    assert route_visit(mut l, edit, 10)?.again
+    let sign = Visit { path: "/admin/session", console: true, method: "POST", form: true, user: "host", verification: 200 }
+    assert route_visit(mut l, sign, 10)?.action == "issue"
+    sign.current = false
+    assert route_visit(mut l, sign, 10)?.status == 403
+    sign.current = true
+    sign.user = "other"
+    assert route_visit(mut l, sign, 10)?.status == 403
+    let request = Review { publication: true, listeners: [
+        Subscriber { station: "one", format: "events" },
+        Subscriber { station: "one", format: "brp", user: "host" },
+        Subscriber { station: "one", format: "mp3", user: "other" },
+    ] }
+    assert review_listeners(mut l, request) == "[0,2,1]"
+    request.changed = "host"
+    assert review_listeners(mut l, request) == "[0,1,1]"
+    let _ = install_site(mut l, policy.replace("public", "restricted"))?
+    assert l.site.cache.is_empty() && review_listeners(mut l, request) == "[1,1,1]"
+}

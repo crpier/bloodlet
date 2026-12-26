@@ -2,15 +2,29 @@
 // packets. Each subsequent GET continues at the last complete packet.
 const hz = 48000;
 const local = () => Math.round(performance.now()*48);
-const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
+// A healthy queue can sleep for three seconds. A lost grant, suspension
+// or station edit must wake it immediately, even with no HTTP read pending.
+function wait(ms,signal) {
+  return new Promise(resolve=>{
+    if (signal?.aborted) return resolve();
+    const timer=setTimeout(done,ms);
+    signal?.addEventListener("abort",done,{once:true});
+    function done() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort",done);
+      resolve();
+    }
+  });
+}
 
 export class Broadcast {
   static openContext() {
     return new AudioContext({sampleRate:hz, latencyHint:"interactive"});
   }
 
-  constructor(core, volume, status, station="after-hours",context=Broadcast.openContext()) {
+  constructor(core, listener, volume, status, station="after-hours",context=Broadcast.openContext()) {
     this.core = core;
+    this.listener=listener;
     this.status = status;
     this.base = `/brp/1/${station}`;
     this.ctx = context;
@@ -20,22 +34,30 @@ export class Broadcast {
     this.sources=new Set();
     this.ctx.onstatechange=()=>{
       if (!this.closed && this.ctx.state!=="running") {
-        this.discard();
+        this.failure(3);
         this.request?.abort();
         this.socket?.close();
       }
     };
-    this.receiver=core.blood_alloc(core.bl_receiver_size(),16);
-    core.bl_receiver_init(this.receiver);
+    this.size=core.bl_radio_size()+16408;
+    this.output=core.blood_alloc(this.size,16);
+    if (!this.output) throw Error("Receiver allocation failed");
+    this.scratch=this.output+core.bl_radio_size();
+    this.effects=this.scratch+16384;
+    core.bl_radio_open(this.output,listener);
   }
 
-  // Read a fresh view each time: growing Wasm memory detaches old views.
-  get plan() { return new Float64Array(this.core.memory.buffer,this.receiver,5); }
+  // Synchronous scratch space for one message, session ID or read plan.
+  message(text) {
+    if (typeof text!=="string" || text.length>16384) return 0;
+    const bytes=new Uint8Array(this.core.memory.buffer,this.scratch,16384);
+    const {read,written}=new TextEncoder().encodeInto(text,bytes);
+    return read===text.length?written:0;
+  }
 
   discard() {
     for (const source of this.sources) source.stop();
     this.sources.clear();
-    this.core.bl_discard(this.receiver);
   }
 
   stop() {
@@ -48,57 +70,57 @@ export class Broadcast {
     if (this.decoder?.state==="configured") this.decoder.close();
     this.decoder = null;
     this.ctx.close();
-    this.core.blood_free(this.receiver,this.core.bl_receiver_size());
+    this.core.blood_free(this.output,this.size);
   }
 
-  now() { return local()+this.offset; }
+  now() { return this.closed?0:this.core.bl_radio_now(this.output,local()); }
 
-  failure(code,join=false) {
-    const action=this.core.bl_failure(join,code);
-    if (action===1) this.denied=true;
-    if (action===2) this.fallback=true;
+  failure(source,code=0) {
+    if (!this.closed && this.core.bl_radio_failure(this.output,source,code)) this.discard();
   }
 
   async run() {
     // Some browsers expose Web Audio but never start the output device.
-    await Promise.race([this.ctx.resume(),wait(2500)]);
-    if (this.ctx.state!=="running") throw Error("Audio unavailable");
-    let attempts = 0;
+    try {await Promise.race([this.ctx.resume(),wait(2500)]);}
+    catch {this.failure(2);}
+    if (this.closed) return;
+    if (this.ctx.state!=="running") this.failure(2);
     while (!this.closed) {
+      const timeout=this.core.bl_radio_join(this.output,this.listener);
+      if (!timeout) return this.core.bl_radio_retry(this.output,this.listener,0);
       if (this.ctx.state!=="running") {await wait(100);continue;}
       this.request = new AbortController();
       try {
-        await this.sync();
+        await this.sync(timeout);
         while (!this.closed && !this.request.signal.aborted) {
-          const count=this.core.bl_request(this.receiver,BigInt(this.now()));
-          if (count<0) throw Error("Grant expired");
-          if (!count) { await wait(100); continue; }
-          await this.read(this.plan[1],this.core.bl_warm(this.receiver),count);
-          attempts = 0;
+          const delay=this.core.bl_radio_read(this.output,BigInt(local()),this.scratch,64);
+          if (delay<0) throw Error("Grant expired");
+          if (delay) { await wait(delay,this.request.signal); continue; }
+          const bytes=new Uint8Array(this.core.memory.buffer,this.scratch,64);
+          await this.read(new TextDecoder().decode(bytes.subarray(0,bytes.indexOf(0))));
           if (!this.closed) this.status("");
         }
       } catch (error) {
-        if (error.name==="NotSupportedError") this.fallback=true;
-        if (this.fallback || this.denied || error.name==="NotAllowedError") throw error;
+        if (error.name==="NotSupportedError" || error.name==="NotAllowedError") this.failure(2);
       } finally {
         clearTimeout(this.timer);
         this.socket?.close();
         this.request.abort();
       }
       if (this.closed) break;
-      const delay=this.core.bl_retry(0,!!this.started,attempts++,Math.random());
-      if (this.denied || delay<0) throw Error("Station unavailable");
+      const delay=this.core.bl_radio_retry(this.output,this.listener,Math.random());
+      if (delay<0) return delay;
       this.status("Reconnecting…");
       await wait(delay);
     }
   }
 
-  async sync() {
+  async sync(timeout) {
     const request = this.request;
     const join=await fetch(this.base+"/join",{cache:"no-store",redirect:"error",headers:{"X-Bloodlet":"brp"},
-      signal:AbortSignal.any([request.signal,AbortSignal.timeout(5000)])});
+      signal:AbortSignal.any([request.signal,AbortSignal.timeout(timeout)])});
     if (!join.ok) {
-      this.failure(join.status,true);
+      this.failure(0,join.status);
       throw Error(`Join: ${join.status}`);
     }
     const {ticket}=await join.json();
@@ -106,40 +128,31 @@ export class Broadcast {
     const url = new URL(this.base+"/control",location.href);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = this.socket = new WebSocket(url,["brp1",`ticket.${ticket}`]);
-    this.core.bl_sync(this.receiver);
-    let pending;
     return new Promise((resolve,reject) => {
       const fail = () => { request.abort(); reject(Error("Lost clock")); };
       const probe = () => {
         if (request.signal.aborted || ws.readyState!==WebSocket.OPEN) return fail();
         clearTimeout(this.timer);
-        pending = local();
+        const pending = local(),timeout=this.core.bl_radio_ping(this.output,BigInt(pending));
+        if (!timeout) return fail();
         ws.send(String(pending));
-        this.timer = setTimeout(fail,1250);
+        this.timer = setTimeout(fail,timeout);
       };
-      this.timer = setTimeout(fail,3000);
+      this.timer = setTimeout(fail,this.core.bl_timeout(0,0));
       ws.onopen = probe;
       ws.onclose = e => {
-        if (!this.closed && ws===this.socket) {
-          this.failure(e.code);
-          if (this.denied || e.code===4002) this.discard();
-        }
+        if (ws===this.socket) this.failure(1,e.code);
         fail();
       };
       ws.onmessage = ({data}) => {
         if (request.signal.aborted) return;
         const received = local();
-        const s = JSON.parse(data);
-        if (![s.rev,s.received,s.sent,s.until].every(n=>Number.isSafeInteger(n) && n>0) ||
-            !s.session || s.cut !== null || s.type !== "state") return fail();
-        if (s.echo !== String(pending)) return;
-        const delay=this.core.bl_probe(this.receiver,pending,s.received,s.sent,received,BigInt(s.rev),BigInt(s.until));
-        if (!delay) return fail();
-        this.offset=this.plan[0];
-        if (this.rev!==s.rev) this.discard();
-        this.rev=s.rev;
-        this.session=s.session;
-        pending = null;
+        const delay=this.core.bl_radio_reply(this.output,this.scratch,16384,this.message(data),BigInt(received),this.effects,2);
+        if (delay<0) return fail();
+        if (!delay) return;
+        const [n,discard]=new Uint32Array(this.core.memory.buffer,this.effects,2);
+        if (discard) this.discard();
+        if (n) this.session=new TextDecoder().decode(new Uint8Array(this.core.memory.buffer,this.scratch,n));
         clearTimeout(this.timer);
         this.timer = setTimeout(probe,delay);
         resolve();
@@ -147,78 +160,75 @@ export class Broadcast {
     });
   }
 
-  async read(at,warm,countRequested) {
-    const query = new URLSearchParams({at, rev:this.rev, count:countRequested, warm});
+  async read(query) {
     const response = await fetch(`${this.base}/music?${query}`, {
       headers:{"BRP-Session":this.session},redirect:"error",
-      signal:AbortSignal.any([this.request.signal,AbortSignal.timeout(3000)]), cache:"no-store",
+      signal:AbortSignal.any([this.request.signal,AbortSignal.timeout(this.core.bl_timeout(0,2))]), cache:"no-store",
     });
-    if (!response.ok) {
-      this.failure(response.status);
-      throw Error(`Music: ${response.status}`);
-    }
-    const cue = JSON.parse(response.headers.get("BRP-Cue"));
-    const {rev,start,skip,first,count,bytes,samples} = cue;
+    if (this.closed) return;
+    const length=this.core.bl_radio_header(this.output,response.status,Number(response.headers.get("Content-Length")));
+    if (!length) throw Error("Invalid music response");
     this.request.signal.throwIfAborted();
-    const fields=[rev,start,samples,skip,first,count,bytes,Number(response.headers.get("Content-Length"))];
-    const decode=fields.every(n=>Number.isSafeInteger(n) && n>=0) &&
-      this.core.bl_cue(this.receiver,...fields.map(BigInt));
-    if (!decode) throw Error("Invalid cue");
     const raw = new Uint8Array(await response.arrayBuffer());
-    if (raw.length !== count*bytes) throw Error("Truncated music");
     this.request.signal.throwIfAborted();
-    if (decode===2 || this.decoder?.state !== "configured") {
+    const n=this.message(response.headers.get("BRP-Cue"));
+    const decode=this.core.bl_radio_block(this.output,this.scratch,n,raw.length,
+      this.decoder?.state==="configured");
+    if (!decode) throw Error("Invalid cue");
+    // Copy scalars before any further calls can grow Wasm memory.
+    const [count,,bytes,frames,channels,rate,duration]=new Uint32Array(this.core.memory.buffer,this.output,7);
+    const first=new Float64Array(this.core.memory.buffer,this.output+32,1)[0];
+    if (decode===2) {
       if (this.decoder?.state === "configured") this.decoder.close();
-      this.decoder = new AudioDecoder({
+      const decoder = this.decoder = new AudioDecoder({
         output: frame => {
           try {
-            if (frame.numberOfFrames !== 960 || frame.numberOfChannels !== 2) throw Error("Wrong Opus format");
-            // WebCodecs timestamps are microseconds. The Opus decoder
-            // returns frames in order, even if it normalizes timestamps.
-            for(let ch=0;ch<2;ch++) frame.copyTo(this.block.getChannelData(ch).subarray(this.frames*960),
+            if (this.closed || this.decoder!==decoder) return;
+            const offset=this.core.bl_web_frame(this.output,frame.numberOfFrames,frame.numberOfChannels,frame.sampleRate);
+            if (offset<0) throw Error("Wrong Opus format");
+            for(let ch=0;ch<channels;ch++) frame.copyTo(this.block.getChannelData(ch).subarray(offset),
               {format:"f32-planar",planeIndex:ch});
-            this.frames++;
-            if (this.frames===this.expected) this.complete();
+            if (offset+frames===this.block.length) this.complete();
           } catch (error) { this.failed(error); } finally { frame.close(); }
         },
-        error: error => this.failed(error),
+        error: error => {if (!this.closed && this.decoder===decoder) this.failed(error);},
       });
-      this.decoder.configure({codec:"opus",sampleRate:hz,numberOfChannels:2});
+      decoder.configure({codec:"opus",sampleRate:rate,numberOfChannels:channels});
     }
     // Chromium resets Opus prediction on flush(). A transport block is
     // not an end of stream. Wait for one output per 20 ms packet instead.
-    this.frames = 0;
-    this.expected = count;
-    this.block = this.ctx.createBuffer(2,count*960,hz);
+    this.block = this.ctx.createBuffer(channels,count*frames,rate);
     const signal=this.request.signal;
     signal.throwIfAborted();
     const abort=()=>this.failed(Error("Decode interrupted"));
-    const deadline=setTimeout(abort,1500);
+    const deadline=setTimeout(abort,this.core.bl_timeout(0,4));
     try {
       await new Promise((resolve,reject)=>{
         this.complete=resolve;
         this.failed=reject;
         signal.addEventListener("abort",abort,{once:true});
         for(let i=0;i<count;i++) this.decoder.decode(new EncodedAudioChunk({
-          type:"key",timestamp:(first+i)*20000,duration:20000,data:raw.subarray(i*bytes,(i+1)*bytes)
+          type:"key",timestamp:first+i*duration,duration,data:raw.subarray(i*bytes,(i+1)*bytes)
         }));
       });
     } catch (error) {
       if (this.decoder?.state==="configured") this.decoder.close();
-      if (!this.closed) this.discard();
+      this.failure(3);
       throw error;
     } finally {
       clearTimeout(deadline);
       signal.removeEventListener("abort",abort);
     }
     if (this.closed || signal.aborted) return;
-    if (this.core.bl_schedule(this.receiver,this.now(),this.ctx.currentTime,this.ctx.outputLatency||0)) {
+    const result=this.core.bl_radio_finish(this.output,local(),this.ctx.currentTime,this.ctx.outputLatency||0,this.effects,3);
+    if (result<0) throw Error("Incomplete decode");
+    if (result) {
       const source = this.ctx.createBufferSource();
       source.buffer = this.block;
       source.connect(this.gain);
-      const [,,when,from,length]=this.plan;
+      const [when,from,length]=new Float64Array(this.core.memory.buffer,this.effects,3);
       source.start(when,from,length);
-      this.started=true;
+      this.core.bl_radio_ready(this.output,this.listener);
       this.sources.add(source);
       source.onended=()=>this.sources.delete(source);
     }

@@ -1,4 +1,5 @@
 .gradle/
+.blood/
 .kotlin/
 .idea/
 build/

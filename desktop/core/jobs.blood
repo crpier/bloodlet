@@ -1,0 +1,294 @@
+namespace bloodlet
+
+// Only owned messages cross a thread boundary. The owner is a main-context
+// handle. Workers can cancel their token, but cannot open the owning box.
+priv const DIRECTORY_JOB: u32 = 6
+priv const SECRET_JOB: u32 = 7
+priv const IDENTITY_JOB: u32 = 8
+priv const FEED_DATA: u32 = 16
+priv const FEED_JOB: u32 = 17
+priv const COVER_JOB: u32 = 19
+priv const GRANT_DATA: u32 = 30
+priv const MUSIC_JOB: u32 = 32
+priv const MP3_DATA: u32 = 33
+priv const CONTROL_JOB: u32 = 34
+priv const MP3_JOB: u32 = 35
+
+priv struct Endpoint {
+    priv origin: str = ""
+    priv auth: str = ""
+}
+
+@derive(Copy)
+priv struct DestinationSlot {
+    priv owner: u64
+    priv token: u64
+    priv event: u32
+    priv value: u32 = 0
+}
+
+priv struct Work {
+    priv slot: DestinationSlot
+    priv endpoint: Endpoint
+    priv path: str
+    priv session: str = ""
+    priv query: str = ""
+    priv password: str = ""
+}
+
+priv struct Reply {
+    priv slot: DestinationSlot
+    priv slots: u64 = 0
+    priv code: i32 = 0
+    priv offset: f64 = 0.0
+    priv revision: u64 = 0
+    priv until: u64 = 0
+    priv header: Vec<u8> = []
+    priv data: Vec<u8> = []
+    priv path: str = ""
+    priv password: str = ""
+}
+
+priv extern service Dispatch {
+    fn pool(worker: u64, context: u64, max: i32, exclusive: i32, error: u64) -> u64 = "g_thread_pool_new"
+    fn push(pool: u64, job: u64, error: u64) -> i32 = "g_thread_pool_push"
+    fn join(pool: u64, immediate: i32, wait: i32) = "g_thread_pool_free"
+    fn idle(priority: i32, run: u64, data: u64, destroy: u64) -> u32 = "g_idle_add_full"
+    fn timer(priority: i32, ms: u32, callback: u64, handle: u64, destroy: u64) -> u32 = "g_timeout_add_full"
+    fn remove(source: u32) -> i32 = "g_source_remove"
+    fn ref(object: u64) -> u64 = "g_object_ref"
+    fn queue() -> u64 = "g_async_queue_new"
+    fn share(queue: u64) -> u64 = "g_async_queue_ref"
+    fn release(queue: u64) = "g_async_queue_unref"
+    fn wait(queue: u64, us: u64) -> u64 = "g_async_queue_timeout_pop"
+    fn give(queue: u64, value: u64) = "g_async_queue_push"
+    fn attrs(hash: u64, equal: u64) -> u64 = "g_hash_table_new"
+    fn free(table: u64) = "g_hash_table_unref"
+    fn clock(kind: i32, @ptr mut time: [i64]) -> i32 = "clock_gettime"
+}
+
+priv fn boottime() -> u64 needs { Dispatch } {
+    let time = [0i64; 2]
+    if Dispatch.clock(7, mut time) != 0 { return 0 }
+    time[0].to_u64() * 48000 + time[1].to_u64() * 48000 / 1000000000
+}
+
+@repr(C)
+pub struct Callbacks {
+    pub work: u64
+    pub receive: u64
+    pub hash: u64
+    pub equal: u64
+    pub timer: u64
+    pub free: u64
+    pub panel: u64
+    pub child: u64
+    pub file: u64
+    pub config: u64
+    pub radius: u64
+}
+
+priv struct Workers {
+    priv callbacks: Callbacks
+    priv pools: [u64; 4] = [0u64; 4]
+    priv pending: [u32; 4] = [0u32; 4]
+}
+
+priv const CAPACITY: [u32; 4] = [8, 2, 6, 4]
+
+priv fn lane(event: u32) -> u64 {
+    match event {
+        SECRET_JOB => 1,
+        FEED_JOB | MP3_JOB => 2,
+        CONTROL_JOB | MUSIC_JOB => 3,
+        _ => 0,
+    }
+}
+
+priv struct Transfer {
+    priv receive: u64
+    priv hash: u64
+    priv equal: u64
+    priv work: Work
+}
+
+priv fn post_reply(callback: u64, move reply: Reply) needs { Dispatch } {
+    let id = std.hot.box_new_shared<Reply>(move reply)
+    let _ = Dispatch.idle(0, callback, id, 0)
+}
+
+// Count completed but unread replies against the limit too. A stalled
+// main context cannot cause a growing backlog of artwork or credentials.
+priv fn submit_job(mut workers: Workers, move request: Work) -> bool needs { Dispatch } {
+    let index = lane(request.slot.event)
+    if workers.pending[index] >= CAPACITY[index] { return false }
+    if workers.pools[index] == 0 {
+        let pool = Dispatch.pool(workers.callbacks.work, 0, CAPACITY[index].to_i32(), 0, 0)
+        if pool == 0 { return false }
+        workers.pools[index] = pool
+    }
+    workers.pending[index] += 1
+    let _ = Dispatch.ref(request.slot.token)
+    let id = std.hot.box_new_shared<Transfer>(Transfer {
+        receive: workers.callbacks.receive, hash: workers.callbacks.hash, equal: workers.callbacks.equal, work: request,
+    })
+    // GLib queues the task even if growing the pool immediately fails.
+    let _ = Dispatch.push(workers.pools[index], id, 0)
+    true
+}
+
+priv fn finish_workers(w: Workers) needs { Dispatch } {
+    for pool in w.pools {
+        if pool != 0 { Dispatch.join(pool, 0, 1) }
+    }
+}
+
+priv fn cancel_job(token: u64) needs { Wire } {
+    if token == 0 { return }
+    Wire.cancel(token)
+    Wire.unref(token)
+}
+
+@derive(Copy)
+priv struct Producer {
+    priv slot: DestinationSlot
+    priv callback: u64
+    priv slots: u64 = 0
+}
+
+// A synchronous channel callback belongs to the socket worker, never to
+// the listener. Four credits per subscription bound the unread payload.
+@export("bl_job_push")
+pub fn job_push(handle: u64, data: [u8]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Producer>(handle) else { return 0 }
+    defer std.hot.box_put<Producer>(handle, move p)
+    provide { Dispatch, Wire } {
+        while Wire.cancelled(p.slot.token) == 0 {
+            if Dispatch.wait(p.slots, 50000) == 0 { continue }
+            let slot = p.slot
+            slot.event = if slot.event == FEED_JOB { FEED_DATA } else { MP3_DATA }
+            let _ = Dispatch.ref(slot.token)
+            let bytes = std.bytes.Bytes.with_capacity(data.len())
+            bytes.push_bytes(data)
+            post_reply(p.callback, Reply { slot, slots: Dispatch.share(p.slots), code: 200,
+                data: std.bytes.Bytes.into_vec(move bytes) })
+            return 1
+        }
+        0
+    }
+}
+
+@export("bl_job_pulse")
+pub fn job_pulse(handle: u64, offset: f64, revision: u64, until: u64, session: [u8]) -> u64 {
+    let .Some(p) = std.hot.try_box_take<Producer>(handle) else { return 0 }
+    defer std.hot.box_put<Producer>(handle, move p)
+    provide { Dispatch, Wire } {
+        if Wire.cancelled(p.slot.token) != 0 { return 0 }
+        if !session.is_empty() {
+            let slot = p.slot
+            slot.event = GRANT_DATA
+            let _ = Dispatch.ref(slot.token)
+            let bytes = std.bytes.Bytes.with_capacity(session.len())
+            bytes.push_bytes(session)
+            post_reply(p.callback, Reply { slot, offset, revision, until, header: std.bytes.Bytes.into_vec(move bytes) })
+        }
+        boottime()
+    }
+}
+
+priv fn release_reply(r: Reply) needs { Dispatch, Wire } {
+    if r.slots != 0 {
+        Dispatch.give(r.slots, 1)
+        Dispatch.release(r.slots)
+    }
+    Wire.unref(r.slot.token)
+}
+
+priv fn consume_reply(mut workers: Workers, r: Reply) needs { Dispatch, Wire } {
+    if r.slots == 0 && r.slot.event != GRANT_DATA { workers.pending[lane(r.slot.event)] -= 1 }
+    release_reply(r)
+}
+
+@export("bl_job_bind")
+pub fn job_bind(handle: u64) -> u64 {
+    let .Some(t) = std.hot.try_box_take<Transfer>(handle) else { return 0 }
+    defer std.hot.box_put<Transfer>(handle, move t)
+    let slot = t.work.slot
+    if slot.event != FEED_JOB && slot.event != CONTROL_JOB && slot.event != MP3_JOB { return 0 }
+    let p = Producer { slot, callback: t.receive }
+    if slot.event != CONTROL_JOB {
+        provide { Dispatch } {
+            p.slots = Dispatch.queue()
+            for _ in 0..4 { Dispatch.give(p.slots, 1) }
+        }
+    }
+    std.hot.box_new<Producer>(move p)
+}
+
+@export("bl_job_run")
+pub fn job_run(handle: u64, sink: u64, channel: u64, producer: u64) {
+    let .Some(t) = std.hot.try_box_into_inner<Transfer>(handle) else { return }
+    let w = t.work
+    let slot = w.slot
+    let reply = Reply { slot }
+    let token = slot.token
+    let event = slot.event
+    let callback = t.receive
+    provide { Dispatch, Wire } {
+        defer {
+            if std.hot.try_box_into_inner<Producer>(producer) is .Some(p) {
+                if p.slots != 0 { Dispatch.release(p.slots) }
+            }
+            post_reply(callback, move reply)
+        }
+        if Wire.cancelled(token) != 0 { return }
+        match event {
+            CONTROL_JOB | FEED_JOB | MP3_JOB => {
+                if producer == 0 { return }
+                if event == CONTROL_JOB {
+                    reply.code = control_socket(channel, token, 1, w.endpoint.origin, w.path, w.endpoint.auth).to_i32()
+                    Wire.cancel(token)
+                } else {
+                    let code = live_stream(token, sink, bit(event == FEED_JOB), w.endpoint.origin, w.path, w.endpoint.auth)
+                    reply.code = if code < 0 { -code } else { code }
+                }
+            },
+            MUSIC_JOB => {
+                let cue = Vec.filled<u8>(16384, 0)
+                let data = Vec.filled<u8>(60000, 0)
+                let n = fetch_music(token, w.endpoint.origin, w.path, w.endpoint.auth, w.session, w.query, mut cue, mut data)
+                if n <= 0 {
+                    reply.code = -n
+                    return
+                }
+                reply.code = 200
+                reply.header = cue.slice(0, (n >> 16).to_u64())
+                reply.data = data.slice(0, (n & 65535).to_u64())
+            },
+            SECRET_JOB => {
+                let table = Dispatch.attrs(t.hash, t.equal)
+                defer Dispatch.free(table)
+                let data = [0u8; 6137]
+                let n = provide { std.mem.Arena } {
+                    let base = std.ffi.CStr.from_str(w.endpoint.origin) ?? return
+                    let name = std.ffi.CStr.from_str(w.path) ?? return
+                    let password = std.ffi.CStr.from_str(w.password) ?? return
+                    secret(slot.value, table, token, base, name, password, mut data)
+                }
+                if n > 0 {
+                    if slot.value == 0 { reply.password = std.text.from_utf8_slice(data[0..n.to_u64()]) ?? return }
+                    reply.code = 1
+                }
+                provide { LocalChannel } { LocalChannel.clear(mut data) }
+            },
+            _ => {
+                let n = provide { Channel, std.sys.Clock.Live } {
+                    owned_resource(token, w.endpoint.origin, w.path, w.endpoint.auth, mut reply.data)
+                }
+                reply.code = if n > 0 { 200 } else { n }
+                reply.path = w.path
+                reply.password = w.password
+            },
+        }
+    }
+}

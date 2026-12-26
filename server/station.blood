@@ -2,61 +2,61 @@ namespace bloodlet
 
 @derive(std.Json)
 pub struct Station {
-    id: str
-    name: str
-    epoch_ms: u64
-    files: Vec<str> = []
-    directory: str = ""
-    playlist: str = ""
-    fallback: str = ""
-    artwork: str = ""
-    rotation: str = "sequential"
-    seed: u64 = 1
-    access: str = "restricted"
-    listed: bool = true
-    limit: u64 = 0
-    history: u64 = 100
+    pub id: str
+    pub name: str
+    pub epoch_ms: u64
+    pub files: Vec<str> = []
+    pub directory: str = ""
+    pub playlist: str = ""
+    pub fallback: str = ""
+    pub artwork: str = ""
+    pub rotation: str = "sequential"
+    pub seed: u64 = 1
+    pub access: str = "restricted"
+    pub listed: bool = true
+    pub limit: u64 = 0
+    pub history: u64 = 100
     // BRP requires an aligned offline Opus copy for every recording.
-    brp: bool = false
-    demo: bool = false
+    pub brp: bool = false
+    pub demo: bool = false
 }
 
 @derive(std.Json)
 pub struct User {
-    name: str
+    pub name: str
     // Name of a publisher environment variable, never a password.
-    secret: str
-    groups: Vec<str> = []
-    limit: u64 = 0
+    pub secret: str
+    pub groups: Vec<str> = []
+    pub limit: u64 = 0
 }
 
 @derive(std.Json)
 pub struct Role {
-    name: str
-    permissions: Vec<str>
+    pub name: str
+    pub permissions: Vec<str>
 }
 
 @derive(std.Json)
 pub struct Grant {
-    role: str
-    user: str = ""
-    group: str = ""
-    stations: Vec<str> = []
-    server: bool = false
+    pub role: str
+    pub user: str = ""
+    pub group: str = ""
+    pub stations: Vec<str> = []
+    pub server: bool = false
 }
 
 @derive(std.Json)
 pub struct Radio {
-    stations: Vec<Station>
-    users: Vec<User> = []
-    roles: Vec<Role> = []
-    grants: Vec<Grant> = []
-    limit: u64 = 0
-    failures_per_minute: u64 = 8
-    analytics: bool = true
-    burst_seconds: u64 = 3
-    lag_seconds: u64 = 30
-    stall_seconds: u64 = 15
+    pub stations: Vec<Station>
+    pub users: Vec<User> = []
+    pub roles: Vec<Role> = []
+    pub grants: Vec<Grant> = []
+    pub limit: u64 = 0
+    pub failures_per_minute: u64 = 8
+    pub analytics: bool = true
+    pub burst_seconds: u64 = 3
+    pub lag_seconds: u64 = 30
+    pub stall_seconds: u64 = 15
 }
 
 pub fn radio() -> Radio {

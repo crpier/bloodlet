@@ -1,0 +1,166 @@
+namespace bloodlet
+
+// Keep the INI keys compatible with the original Qt client. Only change
+// the saved identity after the new directory has been accepted. A pending
+// secret write never sets remember; its completion owns that transition.
+priv struct DesktopLogin {
+    priv server: str
+    priv username: str
+    priv previousServer: str
+    priv previousUser: str
+    priv lastStation: str
+    priv restoring: bool
+    priv autoplay: bool
+    priv remember: bool
+}
+
+priv struct DesktopResult {
+    // 1..6 share the discovery codes. Empty directories distinguish a
+    // signed-in account (7) from a server offering optional sign-in (8).
+    priv status: u32 = 0
+    priv directory: Option<Arrival> = .None
+}
+
+priv fn desktop_result(bytes: [u8], login: DesktopLogin, status: i32) -> DesktopResult {
+    let response = DesktopResult {}
+    let signed = !login.username.is_empty()
+    let result = resource_discovery(status, signed)
+    if result != 0 {
+        response.status = result
+        return response
+    }
+    let prefs = LoginResult {
+        last: login.lastStation.clone(), sameServer: login.previousServer == login.server,
+        sameUser: login.previousUser == login.username, restoring: login.restoring,
+        signed, remember: login.remember, autoplay: login.autoplay,
+    }
+    let .Some(directory) = arrival(bytes, prefs, status) else {
+        response.status = 6
+        return response
+    }
+    if directory.plan.action != "accept" {
+        response.status = 7
+        return response
+    }
+    if directory.stations.is_empty() { response.status = 8 }
+    response.directory = .Some(directory)
+    response
+}
+
+test "a rejected optional sign-in leaves guest preferences intact, a new account forgets the old station" {
+    let login = DesktopLogin { server: "https://radio.invalid", previousServer: "https://radio.invalid",
+        username: "alex", previousUser: "sam", lastStation: "one", restoring: false, autoplay: false, remember: true }
+    for status in [-1401i32, -401, -403, -429, 0, 200] {
+        let failed = desktop_result("[]", login, status)
+        assert failed.status > 1 && failed.directory.is_none()
+    }
+    let ok = desktop_result(r#"[{"id":"one"}]"#, login, 200)
+    let .Some(result) = ok.directory else {
+        assert false
+        return
+    }
+    assert result.plan.identity && result.plan.forget && result.plan.reset
+    login.username = ""
+    login.restoring = true
+    assert desktop_result("", login, -1401).status == 1 && desktop_result("", login, -401).status == 2
+    let guest = desktop_result("[]", login, 200)
+    let .Some(public) = guest.directory else {
+        assert false
+        return
+    }
+    assert !public.plan.identity && !public.plan.reset && !public.plan.forget
+}
+
+// Sleep, wake and restored connectivity share the same teardown/open
+// effects as the player. A wake also restores feeds for a paused preview.
+priv fn desktop_event(s: Listener, event: u32, asleep: u32, connected: u32, demo: u32) -> u32 {
+    let active = s.playing != 0 && s.blocked == 0 && demo == 0
+    match event {
+        0 => if asleep == 0 { 3 } else { 0 },
+        1 => if asleep == 0 { 0 } else if active { 11 } else { 3 },
+        2 => if active && asleep == 0 && connected == 0 { 11 } else { 0 },
+        _ => 0,
+    }
+}
+
+// Choose the preferred protocol again on wake. The host can keep the
+// station selected while asleep without creating a live transport.
+priv fn desktop_join(mut s: Listener, paired: u32, switching: u32, asleep: u32, demo: u32) -> i32 {
+    if asleep != 0 || demo != 0 || s.playing == 0 { return -1 }
+    if connect_audio(mut s, if paired != 0 { 3 } else { 1 }) == 0 { return -1 }
+    if switching != 0 { timeout_budget(1, 5).to_i32() } else { 0 }
+}
+
+// 1 forget locally, 2 clear the keyring, 4 wait for an outstanding store.
+// The store completion handles deletion when its generation is obsolete.
+priv fn sign_out(busy: u32, demo: u32, signed: u32, storing: u32, remembered: u32) -> u32 {
+    if busy != 0 { return 0 }
+    if demo != 0 { return 8 }
+    if signed == 0 { return 1 }
+    if storing != 0 { 5 } else if remembered != 0 { 3 } else { 1 }
+}
+
+// MPRIS uses fractions; zero delta from a tray scroll has no effect.
+priv fn desktop_volume(s: Listener, source: u32, value: f64) -> i32 {
+    if !(value >= -1.7976931348623157e308 && value <= 1.7976931348623157e308) { return -1 }
+    let level = match source {
+        0 => value * 100.0,
+        1 => {
+            if value == 0.0 { return -1 }
+            s.volume.to_f64() + (if value > 0.0 { 5.0 } else { -5.0 })
+        },
+        _ => return -1,
+    }
+    std.f64.floor(std.num.clamp(level, 0.0, 100.0) + 0.5).to_i32()
+}
+
+test "desktop wake, online events, sign-out and tray volume respect the current session" {
+    let s = Listener { stations: 2, playing: 1, shown: 2, volume: 97 }
+    assert desktop_event(s, 0, 0, 1, 0) == 3 && desktop_event(s, 0, 1, 0, 0) == 0
+    assert desktop_event(s, 2, 1, 0, 0) == 0 && desktop_event(s, 2, 0, 1, 0) == 0
+    assert desktop_event(s, 1, 1, 0, 0) == 11 && desktop_event(s, 2, 0, 0, 0) == 11
+    assert desktop_join(mut s, 1, 0, 1, 0) == -1 && s.transport == 0
+    assert desktop_join(mut s, 1, 1, 0, 0) == 250 && s.transport == 2
+    let before = s.serial
+    assert desktop_join(mut s, 0, 0, 0, 0) == 0 && s.transport == 1
+    assert pending_open(s, before) == 0
+    s.blocked = 1
+    assert desktop_event(s, 2, 0, 0, 0) == 0 && desktop_event(s, 1, 1, 0, 0) == 3
+    assert sign_out(0, 0, 1, 1, 1) == 5 && sign_out(0, 0, 1, 0, 1) == 3
+    assert sign_out(0, 0, 0, 0, 1) == 1 && sign_out(1, 0, 1, 0, 1) == 0
+    assert desktop_volume(s, 1, 1.0) == 100 && desktop_volume(s, 1, -3.0) == 92
+    assert desktop_volume(s, 0, 0.727) == 73 && desktop_volume(s, 1, 0.0) == -1
+}
+
+// Only wait for artwork during automatic startup. When the grace period
+// expires the player can operate without metadata. While the keyring is
+// still answering, the only visible page is Connecting.
+priv fn startup(restoring: u32, shown: u32, notice: u32, track: u32, loading: u32) -> u32 {
+    if restoring != 0 { return 0 }
+    if shown == 0 || notice != 0 || (track != 0 && loading == 0) { return 2 }
+    1
+}
+
+// A sign-out during a successful write must erase that late write.
+// Ignore stale reads entirely; never send their result to a new origin.
+// 0 ignore, 1 clear, 2 unlock UI, 3 authenticate, 4 prompt again,
+// 5 remember, 6 forget, 7 clear completed.
+priv fn keyring_result(operation: u32, current: u32, success: u32, same_origin: u32, password: u32) -> u32 {
+    if operation == 1 {
+        if current == 0 { return if success != 0 { 1 } else { 2 } }
+        return if success != 0 { 5 } else { 6 }
+    }
+    if current == 0 { return 0 }
+    if operation == 2 { return 7 }
+    if operation != 0 { return 0 }
+    if success != 0 && same_origin != 0 && password != 0 { 3 } else { 4 }
+}
+
+test "fast restoration skips connecting, slow covers time out, stale keyring reads are ignored" {
+    assert startup(1, 0, 0, 0, 0) == 0 && startup(0, 1, 0, 1, 1) == 1
+    assert startup(0, 1, 0, 1, 0) == 2 && startup(0, 1, 1, 0, 1) == 2
+    assert keyring_result(0, 0, 1, 1, 1) == 0 && keyring_result(0, 1, 1, 0, 1) == 4
+    assert keyring_result(0, 1, 1, 1, 1) == 3 && keyring_result(0, 1, 1, 1, 0) == 4
+    assert keyring_result(1, 0, 1, 1, 1) == 1 && keyring_result(1, 0, 0, 1, 1) == 2
+    assert keyring_result(1, 1, 1, 1, 1) == 5 && keyring_result(2, 1, 1, 0, 0) == 7
+}

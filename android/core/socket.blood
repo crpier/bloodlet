@@ -1,0 +1,25 @@
+namespace bloodlet
+
+// Each worker passes a thread-local JNI binding. The same binding identifies
+// the Socket throughout the call, including during cancellation.
+priv extern service Wire {
+    fn open(owner: u64, host: [u8], port: u16, tls: u32, ms: u32) -> u64 = "bl_socket_open"
+    fn read(owner: u64, mut data: [u8], ms: u32) -> i32 = "bl_socket_read"
+    fn write(owner: u64, data: [u8], ms: u32) -> i32 = "bl_socket_write"
+    fn close(owner: u64) = "bl_socket_close"
+}
+
+priv fn socket_open(cancel: u64, host: str, port: u16, tls: u32, ms: u32) -> u64 needs { Wire } {
+    Wire.open(cancel, host, port, tls, std.num.min(ms, 6000u32))
+}
+
+priv fn socket_write(stream: u64, cancel: u64, data: [u8], ms: u32) -> bool needs { Wire } {
+    stream == cancel && ms != 0 && Wire.write(stream, data, ms) != 0
+}
+
+priv fn socket_read(stream: u64, cancel: u64, mut data: [u8], ms: u32) -> i32 needs { Wire } {
+    if stream != cancel { return -1 }
+    Wire.read(stream, mut data, ms)
+}
+
+priv fn socket_close(stream: u64) needs { Wire } { Wire.close(stream) }

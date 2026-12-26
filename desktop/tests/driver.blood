@@ -1,0 +1,95 @@
+namespace bloodlet
+
+// Linked into the headless driver only. Use real workers and stream timers,
+// intercepting raw network replies before the decoder in the network suite.
+@export("bl_test_request")
+pub fn test_request(owner: u64, origin: std.ffi.CStr, command: std.ffi.CStr) -> u32 {
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else { return 0 }
+    defer std.hot.box_put<Runtime>(owner, move a)
+    let name = command.to_str() ?? ""
+    let endpoint = Endpoint { origin: origin.to_str() ?? return 0 }
+    provide { Dispatch, Wire } {
+        if a.stream.token == 0 { a.stream.token = Wire.cancel_new() }
+        if a.directory == 0 { a.directory = Wire.cancel_new() }
+        if name == "events" || name == "art" || name == "cancel" {
+            cancel_job(a.probe)
+            a.probe = 0
+            if name == "events" { a.probe = request(mut a, FEED_JOB, 1, endpoint, "test") }
+            if name == "art" { a.probe = request(mut a, COVER_JOB, 0, endpoint, "/api/stations/test/art/one") }
+            return 0
+        }
+        endpoint.auth = "Basic dTpw"
+        let next = name == "next"
+        let slot = DestinationSlot { owner, event: if name == "control" { CONTROL_JOB } else { MUSIC_JOB },
+            token: if next { a.directory } else { a.stream.token } }
+        bit(submit_job(mut a.workers, Work { slot, endpoint, path: if next { "south" } else { "test" },
+            session: if next { "second" } else { "session" }, query: if next { "at=2" } else { "at=1" } }))
+    }
+}
+
+@export("bl_test_receive")
+pub fn test_receive(handle: u64, mut out: [u8]) -> i32 {
+    let .Some(r) = std.hot.try_box_into_inner<Reply>(handle) else { return 0 }
+    let owner = r.slot.owner
+    let .Some(a) = std.hot.try_box_take<Runtime>(owner) else { return 0 }
+    defer std.hot.box_put<Runtime>(owner, move a)
+    provide { Dispatch, Wire } {
+        let stopped = Wire.cancelled(r.slot.token) != 0
+        consume_reply(mut a.workers, r)
+        match r.slot.event {
+            MUSIC_JOB if !stopped => {
+                let cue = std.text.from_utf8_slice(r.header) ?? ""
+                write_projection("${r.code}:$cue:${r.data.len()};", mut out)
+            },
+            COVER_JOB if !stopped => write_projection("${r.code}:${r.data.len()}", mut out),
+            FEED_DATA if !stopped => write_projection("${std.enc.base64_str(r.data, .Standard)};", mut out),
+            CONTROL_JOB | FEED_JOB => -1 - r.code,
+            _ => 0,
+        }
+    }
+}
+
+@export("bl_test_audio")
+pub fn test_audio(owner: u64, origin: std.ffi.CStr, password: std.ffi.CStr, station: std.ffi.CStr, brp: u32) {
+    let a = std.hot.box_take<Runtime>(owner)
+    a.endpoint = Endpoint { origin: origin.to_str() ?? "", auth: authorization("listener", password.to_str() ?? "") }
+    a.state.volume = 0
+    provide { Dispatch, Linux, Wire, Pipe, Mpeg } { start_stream(mut a, station.to_str() ?? "", brp != 0) }
+    std.hot.box_put<Runtime>(owner, move a)
+}
+
+@export("bl_test_status")
+pub fn test_status(owner: u64, mut values: [i64]) -> u64 {
+    let a = std.hot.box_take<Runtime>(owner)
+    defer std.hot.box_put<Runtime>(owner, move a)
+    values[0] = a.stream.failure.to_i64()
+    values[1] = bit(a.stream.ready).to_i64()
+    values[2] = a.stream.offset
+    values[3] = bit(a.stream.token != 0 && provide { Wire } { Wire.cancelled(a.stream.token) != 0 }).to_i64()
+    values[4] = a.workers.pending[3].to_i64()
+    values[5] = bit(a.state.playback == 3).to_i64()
+    values[6] = bit(a.stream.brp).to_i64()
+    if values.len() >= 9 && a.stream.audio != 0 {
+        let d = a.stream.device
+        provide { Pipe } {
+            Pipe.lock(d.thread)
+            defer Pipe.unlock(d.thread)
+            let sink = std.hot.box_take<Speaker>(d.owner)
+            values[7] = sink.delivered.to_i64()
+            values[8] = sink.rendered.to_i64()
+            std.hot.box_put<Speaker>(d.owner, move sink)
+        }
+    }
+    a.stream.audio
+}
+
+@export("bl_test_view")
+pub fn test_view(owner: u64, path: std.ffi.CStr, mut out: [u8]) -> i32 {
+    let a = std.hot.box_take<Runtime>(owner)
+    defer std.hot.box_put<Runtime>(owner, move a)
+    if path.len() == 0 {
+        return write_projection(window_projection(a.desktop, true, a.panel.radius, a.style.appearance), mut out)
+    }
+    let .Some(image) = a.images.get_view(path.to_str() ?? "") else { return 0 }
+    provide { Images } { if decode_cover(image.view_of(), mut out) != 0 { 1 } else { -1 } }
+}

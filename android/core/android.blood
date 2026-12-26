@@ -1,72 +1,206 @@
 namespace bloodlet
 
+// Only regain playback after an interruption that we paused for. An
+// explicit pause, unplug or permanent loss cancels that intent. Repeated
+// transient losses during a call leave the first interruption intact.
+priv fn focus_action(s: Listener, event: i32, interrupted: u32) -> u32 {
+    match event {
+        1 => if interrupted != 0 && s.playing == 0 && s.blocked == 0 { 2 } else { 0 },
+        -1 => 1,
+        -2 | -3 => if s.playing != 0 { 3 } else { 0 },
+        _ => 0,
+    }
+}
+
+test "focus gain only resumes a transient pause" {
+    let s = Listener { stations: 2, playing: 1 }
+    assert focus_action(s, -2, 0) == 3 && focus_action(s, -3, 0) == 3
+    s.playing = 0
+    assert focus_action(s, -2, 1) == 0 && focus_action(s, 1, 1) == 2
+    assert focus_action(s, -1, 1) == 1 && focus_action(s, 1, 0) == 0
+    s.blocked = 1
+    assert focus_action(s, 1, 1) == 0
+}
+
 // Keep transport state independent of Activity and Surface lifetimes. The
 // Android service owns one Listener and one Receiver per active connection.
-@export("bl_android_action")
-pub fn android_action(mut s: Listener, action: u32, value: u32) -> u64 {
-    match action {
-        4 => listener_route(mut s, value, 0),
-        5 => listener_route(mut s, value, 1),
-        _ => listener_transport(mut s, action),
+pub fn android_action(mut s: Listener, action: u32, value: u32) -> u32 {
+    let effects = drive(mut s, if action == 8 { 9 } else { action }, value)
+    if action == 6 { listener_volume(mut s, 100) }
+    if effects & 8 != 0 {
+        let _mode = connect_audio(mut s, 2)
     }
-    s.shown.to_u64() * 4294967296 + s.playing.to_u64()
+    effects
+}
+
+// Event 9 is the audio manager callback. A transient loss preserves
+// the focus request (32); explicit pause abandons it (64). Never let
+// a repeated loss or an unrelated gain disturb an outstanding retry.
+pub fn phone_event(mut phone: Phone, event: u32, value: i32, held: u32, mut plan: [u32]) {
+    if plan.len() != 4 { return }
+    let interrupted = phone.interrupted
+    let s = phone.listener
+    let action = event
+    let preserve = false
+    let argument = std.num.max(0i32, value).to_u32()
+    if event == 9 {
+        let focus = focus_action(s, value, interrupted)
+        if focus == 0 { return }
+        preserve = focus == 3
+        action = if preserve { 1 } else { focus }
+        argument = 0
+    } else if event == 8 {
+        argument |= interrupted & 1
+    }
+    let effects = android_action(mut s, action, argument)
+    if effects & 2 != 0 || event == 6 {
+        if preserve { effects |= 32 } else if held != 0 { effects |= 64 }
+    }
+    plan[0] = s.shown
+    plan[1] = s.playing
+    plan[2] = effects
+    plan[3] = if effects & 16 != 0 { timeout_budget(2, 5) } else { 0 }
+    phone.listener = s
+    if effects & 2 != 0 || event == 6 { phone.interrupted = (effects >> 5) & 1 }
+}
+
+@repr(C)
+pub struct Phone {
+    pub listener: Listener
+    pub interrupted: u32 = 0
+}
+
+test "a preview during a phone call keeps the resume intent until an explicit pause" {
+    let phone = Phone { listener: Listener { stations: 2 } }
+    let out = [0u32; 4]
+    phone_event(mut phone, 5, 1, 0, mut out)
+    phone_event(mut phone, 9, -2, 1, mut out)
+    phone_event(mut phone, 4, 2, 1, mut out)
+    assert phone.interrupted == 1
+    phone_event(mut phone, 9, 1, 1, mut out)
+    assert phone.listener.playing == 1 && phone.listener.shown == 2 && phone.interrupted == 0
+    phone_event(mut phone, 9, -2, 1, mut out)
+    phone_event(mut phone, 1, 0, 1, mut out)
+    assert phone.interrupted == 0
+}
+
+// Android PlaybackState (paused, playing or buffering), playback speed,
+// foreground wake lease and renewal interval. Buffering still needs the
+// foreground service; a paused preview never owns a wake lock.
+pub fn service_media(s: Listener, mut plan: [u32]) {
+    if plan.len() != 4 { return }
+    let state = playback_state(s)
+    plan[0] = match state { 0 | 1 => 2, 3 => 3, _ => 6 }
+    plan[1] = if state == 3 { 1 } else { 0 }
+    plan[2] = if state >= 2 { 120000 } else { 0 }
+    plan[3] = plan[2] / 2
 }
 
 // No alternate transport: a definitive failure stops playback. A transient
 // interruption starts a fresh BRP connection with no retained audio.
-@export("bl_android_retry")
-pub fn android_retry(status: u32, started: u32, attempt: u32, jitter: f64) -> i32 {
-    if brp_failure(1, status) != 0 || status == 502 || status == 4001 { return -1 }
-    retry_delay(0, started, attempt, jitter).to_i32()
+pub fn android_retry(mut s: Listener, serial: u32, status: u32, jitter: f64) -> i32 {
+    let facts = match status {
+        502 => 2u32,
+        4001 => 16u32,
+        _ => classify_failure(1, status),
+    }
+    interrupt_audio(mut s, serial, facts, 0, jitter)
 }
 
-// [at, revision, count, warm] for the next GET. Positive return is the
-// delay before checking again, negative discards an expired clock.
-@export("bl_android_request")
-pub fn android_request(mut r: Receiver, local: u64, mut out: [u64]) -> i32 {
-    if out.len() < 4 || r.probes == 0 { return -1 }
-    let tick = local.to_f64() + r.offset
-    if tick < 0.0 || tick >= r.until.to_f64() { return -1 }
-    let now = tick.to_u64()
-    let count = plan_request(mut r, now)
-    if count < 0 { return -1 }
-    if count == 0 { return wait_ms(r, now).to_i32() }
-    out[0] = r.at.to_u64()
-    out[1] = r.revision
-    out[2] = count.to_u64()
-    out[3] = r.warm.to_u64()
-    0
+pub fn service_retry(mut s: Listener, serial: u32, status: u32, jitter: f64, mut plan: [i32]) {
+    if plan.len() != 2 { return }
+    let delay = android_retry(mut s, serial, status, jitter)
+    plan[0] = delay
+    plan[1] = if delay == -1 {
+        match status { 429 => 1, 401 | 403 | 4003 => 2, _ => 3 }
+    } else if delay >= 0 && playback_state(s) == 4 { 4 } else { 0 }
 }
 
-// The ring is indexed by AudioTrack frame number. The hardware timestamp
-// estimates the local tick for frame zero, including output latency. The
-// writer may have reserved many frames since the last hardware wakeup.
-@export("bl_android_submit")
-pub fn android_submit(mut r: Receiver, mut ring: [f32], pcm: [f32], cursor: u64, epoch: u64) -> i32 {
-    let device = cursor.to_f64() / 48000.0
-    let presentation = (epoch + cursor).to_f64() + r.offset
-    if schedule_block(mut r, presentation, device, 0.0) == 0 { return 0 }
-    let start = (r.when * 48000.0 + 0.5).to_u64()
-    let first = (r.from * 48000.0 + 0.5).to_u64() * 2
-    let last = first + (r.length * 48000.0 + 0.5).to_u64() * 2
-    if first >= last || last > pcm.len() { return -1 }
-    if enqueue(mut ring, cursor, start, pcm[first..last]) == 0 { return -1 }
-    1
+test "foreground service survives buffering, releases on loss and ignores a late focus gain" {
+    let phone = Phone { listener: Listener { stations: 2 } }
+    let plan = [0u32; 4]
+    phone_event(mut phone, 5, 1, 0, mut plan)
+    assert plan == [1u32, 1, 11, 0]
+    service_media(phone.listener, mut plan)
+    assert plan == [6u32, 0, 120000, 60000]
+    let seq = phone.listener.serial
+    assert audio_ready(mut phone.listener, seq) == 1
+    service_media(phone.listener, mut plan)
+    assert plan == [3u32, 1, 120000, 60000]
+    let retry = [0i32; 2]
+    service_retry(mut phone.listener, seq, 0, 0.0, mut retry)
+    assert retry == [50i32, 4]
+    phone_event(mut phone, 9, -2, 1, mut plan)
+    assert plan[2] == 35 && phone.listener.playing == 0
+    service_media(phone.listener, mut plan)
+    assert plan == [2u32, 0, 0, 0]
+    phone_event(mut phone, 8, 0, 1, mut plan)
+    assert phone.listener.playing == 0
+    phone_event(mut phone, 9, 1, 1, mut plan)
+    assert phone.listener.playing == 1 && plan[2] == 75
+    phone_event(mut phone, 4, 2, 1, mut plan)
+    phone_event(mut phone, 0, 0, 1, mut plan)
+    assert plan == [2u32, 2, 91, 250]
+    let next = phone.listener.serial
+    service_retry(mut phone.listener, next, 429, 0.0, mut retry)
+    assert retry == [-1i32, 1]
+    service_retry(mut phone.listener, next, 503, 0.0, mut retry)
+    assert retry == [-4i32, 0]
+    phone_event(mut phone, 1, 0, 1, mut plan)
+    assert plan[2] == 67
+    phone_event(mut phone, 9, 1, 0, mut plan)
+    assert phone.listener.playing == 0
 }
 
-// AudioTrack accepts writes in bursts. Reading a block consumes it exactly
-// once. A short write continues with the remaining samples of that block.
-@export("bl_android_render")
-pub fn android_render(mut ring: [f32], cursor: u64, mut out: [f32]) -> u64 {
-    render_frames(mut ring, cursor, 1.0, mut out)
-    cursor + out.len() / 2
+// AudioTrack reports a monotonic presentation time. Translate a fresh
+// frame position into the BOOTTIME clock used by BRP. Reject driver jumps,
+// old samples and impossible latency before adjusting the live queue.
+priv fn device_epoch(now: i64, age_ns: i64, position: i64, last: i64, written: i64) -> i64 {
+    if position <= last || position <= 0 || position > written || written > 9007199254740991 ||
+        now < 0 || now > 9007199254740991 || age_ns < -500000000 || age_ns > 500000000 { return 0 }
+    let epoch = now - age_ns / 1000 * 48 / 1000 - position
+    let lead = epoch + written - now
+    if epoch <= 0 || lead < -480 || lead > 24000 { return 0 }
+    epoch
 }
 
-@export("bl_android_position")
-pub fn android_position(tick: u64, start: u64, end: u64) -> u32 {
-    if tick <= start || end <= start { return 0 }
-    if tick >= end { return 10000 }
-    ((tick - start).to_f64() * 10000.0 / (end - start).to_f64()).to_u32()
+@derive(Copy)
+@repr(C)
+pub struct Writer {
+    pub epoch: i64 = 0
+    pub position: i64 = 0
+    pub previous: i64 = 0
+}
+
+// The next render can only start once the device has accepted the whole
+// previous block. After a stall, retire this ring before reading more PCM.
+@export("bl_device_block")
+pub fn device_block(mut w: Writer, mut q: Delivery, mut ring: [f32], mut pcm: [f32],
+                    now: i64, age: i64, position: i64) -> i64 {
+    if now <= 0 || now > 9007199254740991 || pcm.len() != 960 { return 0 }
+    if w.previous != 0 && (now < w.previous || now - w.previous >= 24000) { return 0 }
+    w.previous = now
+    if w.epoch == 0 { w.epoch = now }
+    let start = q.cursor
+    let candidate = device_epoch(now, age, position, w.position, start.to_i64())
+    if candidate > 0 {
+        w.epoch = candidate
+        w.position = position
+    }
+    render_frames(mut ring, start, 1.0, mut pcm)
+    let _sent = delivered(mut q, start, pcm.len() / 2)
+    w.epoch
+}
+
+test "device writer consumes once, ignores a stale stamp and stops before rendering after suspend" {
+    let w = Writer {}
+    let q = Delivery {}
+    let ring = [0.0f32; 1920]
+    let pcm = [0.0f32; 960]
+    assert device_block(mut w, mut q, mut ring, mut pcm, 50000, 0, 0) == 50000
+    assert device_block(mut w, mut q, mut ring, mut pcm, 50480, 0, 240) == 50240
+    assert device_block(mut w, mut q, mut ring, mut pcm, 50960, 0, 240) == 50240
+    assert device_block(mut w, mut q, mut ring, mut pcm, 74960, 0, 0) == 0 && q.cursor == 1440
 }
 
 test "opening the app resumes the restored station once and preserves a preview" {
@@ -84,8 +218,8 @@ test "phone previews do not retarget a headset resume" {
     let _a = android_action(mut s, 5, 1)
     let _b = android_action(mut s, 5, 2)
     let _c = android_action(mut s, 1, 0)
-    assert android_action(mut s, 2, 0) == 8589934593
-    assert android_action(mut s, 0, 0) == 8589934594
+    assert android_action(mut s, 2, 0) == 11 && s.shown == 2 && s.playing == 1
+    assert android_action(mut s, 0, 0) == 27 && s.shown == 2 && s.playing == 2
 }
 
 test "device queue and pre-roll are removed once before AudioTrack delivery" {
@@ -98,7 +232,11 @@ test "device queue and pre-roll are removed once before AudioTrack delivery" {
     // sample is frame 1200 + 480 + 312. It plays at writer tick 101200.
     block[3984] = 0.25
     block[3985] = 0.5
-    assert android_submit(mut r, mut ring, block, 0, 100480) == 1
+    let q = Delivery {}
+    r.block_samples = 5760
+    let before = std.perf.heap_allocs()
+    assert native_submit(mut r, mut q, mut ring, block, 0, 100480, 0.0) == 1
+    assert std.perf.heap_allocs() == before
     let out = [0.0f32; 4]
     render_frames(mut ring, 1199, 1.0, mut out)
     assert out[0] == 0.0 && out[2] == 0.25 && out[3] == 0.5
@@ -106,16 +244,29 @@ test "device queue and pre-roll are removed once before AudioTrack delivery" {
     assert out[2] == 0.0 && out[3] == 0.0
 }
 
+test "device samples reject duplicate positions, stale timestamps and implausible latency" {
+    assert device_epoch(900000, 10000000, 4800, 0, 9600) == 894720
+    assert device_epoch(900000, -10000000, 4800, 0, 9600) == 895680
+    assert device_epoch(900000, 0, 4800, 4800, 9600) == 0
+    assert device_epoch(900000, 0, 9601, 0, 9600) == 0
+    assert device_epoch(900000, 500000001, 4800, 0, 9600) == 0
+    assert device_epoch(900000, 0, 1, 0, 24002) == 0
+    assert device_epoch(900000, 11000000, 9600, 0, 9600) == 0
+}
+
 test "AudioTrack bursts never repeat cleared frames or skip queued stereo frames" {
     let ring = [0.0f32; 19200]
     let chunk = [0.0f32; 960]
+    let writer = Writer {}
+    let q = Delivery {}
     let cursor = 0u64
     let submitted = 0u64
+    let before = std.perf.heap_allocs()
     // Alternate 10 to 80 ms writes, with repeated wraps and nonzero frame
     // markers in both channels. A silent station alone cannot detect holes.
-    for burst in 0u64..160 {
+    for burst in 0..160 {
         while submitted < cursor + 8 * 480 {
-            for i in 0u64..480 {
+            for i in 0..480 {
                 let marker = (submitted + i + 1).to_f32()
                 chunk[i * 2] = marker
                 chunk[i * 2 + 1] = -marker
@@ -123,29 +274,42 @@ test "AudioTrack bursts never repeat cleared frames or skip queued stereo frames
             assert enqueue(mut ring, cursor, submitted, chunk) == 1
             submitted += 480
         }
-        for _write in 0u64..(burst % 8 + 1) {
+        for _write in 0..(burst % 8 + 1) {
             let previous = cursor
-            cursor = android_render(mut ring, cursor, mut chunk)
+            assert device_block(mut writer, mut q, mut ring, mut chunk, previous.to_i64() + 1, 0, 0) == 1
+            cursor = q.cursor
             assert cursor == previous + 480
-            for i in 0u64..480 {
+            for i in 0..480 {
                 let expected = (previous + i + 1).to_f32()
                 assert chunk[i * 2] == expected && chunk[i * 2 + 1] == -expected
             }
         }
     }
     assert cursor == 345600
+    assert std.perf.heap_allocs() == before
 }
 
 test "Android never retries denial or unavailable BRP via another transport" {
+    let s = Listener { stations: 1 }
     for code in [401u32, 403, 429, 4003, 404, 502] {
-        assert android_retry(code, 1, 0, 0.0) < 0
+        let _join = android_action(mut s, 5, 1)
+        let seq = s.serial
+        assert android_retry(mut s, seq, code, 0.0) == -1
+        let _pause = android_action(mut s, 1, 0)
     }
-    assert android_retry(0, 1, 0, 0.0) == 50
+    let _start = android_action(mut s, 2, 0)
+    let before = s.serial
+    assert audio_ready(mut s, before) == 1
+    assert android_retry(mut s, before, 0, 0.0) == 50
+    let pending = s.serial
+    let _reset = android_action(mut s, 6, 1)
+    let _again = android_action(mut s, 5, 1)
+    assert audio_ready(mut s, before) == 0 && s.serial != pending
     let r = Receiver {}
     let out = [0u64; 4]
-    assert android_request(mut r, 100000, mut out) < 0
+    assert read_plan(mut r, 100000, mut out) < 0
     assert probe(mut r, 100.0, 1100.0, 1100.0, 100.0, 2, 300000) == 250
-    assert android_request(mut r, 100000, mut out) == 0
+    assert read_plan(mut r, 100000, mut out) == 0
     assert out[0] == 101000 && out[1] == 2 && out[2] == 58 && out[3] == 1
-    assert android_request(mut r, 299000, mut out) < 0
+    assert read_plan(mut r, 299000, mut out) < 0
 }

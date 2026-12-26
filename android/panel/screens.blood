@@ -1,0 +1,191 @@
+namespace directory
+
+priv struct Form {
+    priv address: ui.android.Editor = ui.android.Editor { keyboard: .Link, height: 54.0 }
+    priv user: ui.android.Editor = ui.android.Editor { action: .Next, height: 54.0 }
+    priv password: ui.android.Editor = ui.android.Editor { keyboard: .Password, height: 54.0 }
+    priv remember: bool = true
+    priv busy: bool = false
+}
+
+priv fn field_id(key: str) -> ui.Id {
+    let form = ui.key("form")
+    if key == "password" { form.child("pass").child(key) } else { form.child(key) }
+}
+
+priv fn edit(mut m: Player, ev: ui.engine.HostEvent, bytes: [u8]) {
+    if bytes.len() < 16 || bytes.len() > 8208 || m.form.busy { return }
+    let id = std.bytes.load_u64_le(bytes, 0)
+    let rev = std.bytes.load_u64_le(bytes, 8)
+    let login = m.state.page == "login"
+    if login {
+        let _ = m.form.user.receive(field_id("user"), ev, bytes)
+        let _ = m.form.password.receive(field_id("password"), ev, bytes)
+        if ev.kind == ui.android.EV_SUBMIT && id == field_id("password").bits && rev == m.form.password.revision {
+            m.action = 2
+        }
+    } else if m.state.page == "connect" {
+        let _ = m.form.address.receive(field_id("address"), ev, bytes)
+        if ev.kind == ui.android.EV_SUBMIT && id == field_id("address").bits && rev == m.form.address.revision {
+            m.action = 1
+        }
+    }
+}
+
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(app) = std.hot.try_box_take<Activity>(handle) else { return 0 }
+    let id = app.surface.inner.window.focused()
+    let n = if !app.editing { 0u64 }
+        else if id == field_id("user") { app.player.form.user.write(app.surface, id, mut out) }
+        else if id == field_id("password") { app.player.form.password.write(app.surface, id, mut out) }
+        else if id == field_id("address") { app.player.form.address.write(app.surface, id, mut out) }
+        else { 0u64 }
+    std.hot.box_put<Activity>(handle, move app)
+    n
+}
+
+priv fn send_action(mut m: Player) needs { Phone } {
+    let code = m.action
+    m.action = 0
+    let gen = m.state.generation
+    if code == 1 || code == 2 {
+        m.form.busy = true
+        if code == 1 { Phone.action(gen, code, 0, m.form.address.value, []) }
+        else {
+            Phone.action(gen, code, if m.form.remember { 1 } else { 0 }, m.form.user.value, m.form.password.value)
+            m.form.password.set("", 0, 0)
+            m.form.password.keyboard = .Password
+        }
+    } else { Phone.action(gen, code, m.value, [], []) }
+}
+
+priv fn button_style(mut v: ui.View<Input>, primary: bool = false) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(ink(if primary { 0x111115 } else { 0xf7f5f3 })),
+        bg: .Some(ink(if primary { 0xff7967 } else { 0x27272f })),
+        font: ui.Font.sized(16.0, ui.FACE_MEDIUM), radius: 24.0, pad: ui.Insets.xy(16.0, 12.0),
+    })
+}
+
+priv fn clear_button(mut v: ui.View<Input>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear()),
+        hover_bg: .Some(ui.Color.clear()), hover_color: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+}
+
+priv fn account(m: Player, mut v: ui.View<Input>, a: Appearance) {
+    let s = m.state
+    let f = m.form
+    let login = s.page == "login"
+    let settings = s.page == "account"
+    let base = v.style(ui.Style { bg: .Some(ink(a.background)) })
+    let primary = button_style(mut v, true)
+    let secondary = button_style(mut v)
+    let field = ui.Style { bg: .Some(ink(0x202026)), border: .Some(ink(0x47474e)), border_w: 1.0,
+        radius: 15.0, pad: ui.Insets.xy(14.0, 8.0) }
+    let margin = std.num.max(22.0f32, (v.width() - 420.0) / 2.0)
+    v.scroll("form", ui.Box { style: base, h: .Fill, gap: 14.0, pad: ui.Insets.xy(margin, 26.0) }) { mut v =>
+        caption(mut v, "bloodlet", 24.0, a.red())
+        if s.page == "waiting" {
+            caption(mut v, s.notice, 16.0, a.foreground)
+        } else {
+            v.rect("gap", ui.Box { h: .Fixed(18.0) })
+            caption(mut v, if settings { "Account" } else if login { "Sign in" } else { "Connect to radio" }, 29.0, a.foreground)
+            if settings || login { caption(mut v, s.origin, 15.0, a.shade(75)) }
+            if settings {
+                if s.optional { v.button_box("login", "Sign in", .Fill, .Fixed(52.0), primary, .Press(3, 0)) }
+                v.button_box("leave", if s.guest { "Disconnect" } else { "Sign out" }, .Fill, .Fixed(52.0), secondary, .Press(5, 0))
+            } else if login {
+                caption(mut v, "Username", 15.0, a.shade(80))
+                f.user.declare(mut v, "user", "Username", field)
+                // Keep the editors adjacent in focus order for IME Next.
+                caption(mut v, "Password", 15.0, a.shade(80))
+                v.row("pass", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    f.password.declare(mut v, "password", "Password", field)
+                    v.button_box("reveal", if f.password.keyboard is .Password { "Show" } else { "Hide" },
+                        .Fixed(84.0), .Fixed(48.0), secondary, .Reveal)
+                }
+                ui.kit.switch(mut v, "save", "Stay signed in", f.remember, .Remember(!f.remember), .Dark)
+            } else {
+                caption(mut v, "Enter your Bloodlet server address.", 16.0, a.shade(75))
+                caption(mut v, "Server", 15.0, a.shade(80))
+                f.address.declare(mut v, "address", "https://radio.example.org", field)
+            }
+            if f.busy {
+                caption(mut v, "Connecting…", 16.0, a.foreground)
+            } else {
+                if !s.notice.is_empty() { caption(mut v, s.notice, 15.0, a.red()) }
+                if !settings {
+                    v.button_box("submit", if login { "Sign in" } else { "Connect" }, .Fill, .Fixed(54.0),
+                        primary, .Press(if login { 2 } else { 1 }, 0))
+                }
+                if login || settings {
+                    v.key(.Escape, ui.Mods {}, .Press(4, 0))
+                    v.button_box("back", "Back", .Fill, .Fixed(50.0), secondary, .Press(4, 0))
+                }
+            }
+        }
+    }
+}
+
+priv fn header(mut v: ui.View<Input>, station: str, margin: f32, a: Appearance) {
+    let button = button_style(mut v)
+    v.col("header", ui.Box { gap: 10.0, pad: ui.Insets.xy(margin, 6.0) }) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            caption(mut v, "bloodlet", 25.0, a.red())
+            v.rect("space", ui.Box { w: .Fill })
+            v.button_box("account", "Account", .Fixed(100.0), .Fixed(44.0), button, .Press(6, 0))
+        }
+        v.button_box("picker", "Stations: $station", .Fill, .Fixed(48.0), button, .Press(7, 0))
+    }
+}
+
+priv fn stations(m: Player, mut v: ui.View<Input>, a: Appearance) {
+    let s = m.state
+    let base = v.style(ui.Style { bg: .Some(ink(0x19191f)) })
+    let button = button_style(mut v)
+    let clear = clear_button(mut v)
+    let active = v.style(ui.Style { bg: .Some(ink(0x3c292c)), radius: 16.0 })
+    v.col("drawer", ui.Box { style: base, h: .Fill, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+        v.row("top", ui.Box { align: .Center, h: .Fixed(64.0) }) { mut v =>
+            caption(mut v, "Stations", 23.0, a.foreground)
+            v.rect("space", ui.Box { w: .Fill })
+            v.button_box("close", "Close stations", .Fixed(138.0), .Fixed(44.0), button, .Press(8, 0))
+        }
+        v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+            if s.first > 0 { v.rect("before", ui.Box { h: .Fixed(s.first.to_f32() * 90.0) }) }
+            for i in 0..s.rows.len() {
+                let handle = s.first + i.to_u32() + 1
+                let row = s.rows[i]
+                let selected = handle == s.selected
+                let tap = Input.Press(10, handle.to_i32())
+                v.stack("station-$handle", ui.Box { h: .Fixed(90.0), style: if selected { active } else { base } }) { mut v =>
+                    v.row("info", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                        v.stack("art", ui.Box { w: .Fixed(66.0), h: .Fixed(66.0) }) { mut v =>
+                            sleeve(mut v, m.covers, row.track, 66.0)
+                            for cover in m.covers {
+                                if cover.key == row.track.artwork {
+                                    v.button_box("name", "Cover: ${row.track.title}", .Fill, .Fill, clear, tap)
+                                }
+                            }
+                        }
+                        v.col("text", ui.Box { gap: 3.0 }) { mut v =>
+                            caption(mut v, row.name, 17.0, if selected { a.red() } else { a.foreground })
+                            caption(mut v, row.track.title, 14.0, a.foreground)
+                            caption(mut v, row.track.artist, 13.0, a.shade(75))
+                        }
+                        if s.audible == handle {
+                            v.stack("live", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0) }) { mut v =>
+                                v.rect("dot", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(a.red())), radius: 5.0 }) })
+                                v.button_box("name", "Playing", .Fill, .Fill, clear, tap)
+                            }
+                        }
+                    }
+                    v.button_box("select", row.name, .Fill, .Fill, clear, tap)
+                }
+            }
+            let end = s.first + s.rows.len().to_u32()
+            if end < s.total { v.rect("after", ui.Box { h: .Fixed((s.total - end).to_f32() * 90.0) }) }
+        }
+    }
+}

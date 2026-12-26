@@ -1,0 +1,115 @@
+namespace bloodlet
+
+// Keep the versioned SPA pod and event table in the header-checked host.
+// The PipeWire thread loop serializes the producer with the process callback.
+priv extern service Pipe {
+    fn create(name: std.ffi.CStr, props: u64) -> u64 = "pw_thread_loop_new"
+    fn inner(thread: u64) -> u64 = "pw_thread_loop_get_loop"
+    fn start(thread: u64) -> i32 = "pw_thread_loop_start"
+    fn stop(thread: u64) = "pw_thread_loop_stop"
+    fn lock(thread: u64) = "pw_thread_loop_lock"
+    fn unlock(thread: u64) = "pw_thread_loop_unlock"
+    fn destroy(thread: u64) = "pw_thread_loop_destroy"
+    fn props(text: std.ffi.CStr) -> u64 = "pw_properties_new_string"
+    fn open(inner: u64, name: std.ffi.CStr, props: u64, events: u64, context: u64) -> u64 = "pw_stream_new_simple"
+    fn connect(stream: u64, direction: u32, target: u32, flags: u32, @ptr params: [u64], count: u32) -> i32 = "pw_stream_connect"
+    fn close(stream: u64) = "pw_stream_destroy"
+    fn format(@ptr mut table: [u64]) -> u64 = "bl_host_format"
+}
+
+priv struct Device {
+    priv thread: u64 = 0
+    priv stream: u64 = 0
+    priv owner: u64 = 0
+    priv running: u32 = 0
+}
+
+priv fn pipe_open(mut d: Device, volume: u32) -> bool needs { Pipe } {
+    let table = [0u64; 1]
+    let format = Pipe.format(mut table)
+    if format == 0 || table[0] == 0 || d.thread != 0 { return false }
+    d.owner = std.hot.box_new_shared<Speaker>(Speaker {
+        gain: volume.to_f32() / 100.0, ring: Vec.filled<f32>(6 * 48000 * 2, 0.0),
+    })
+    d.thread = Pipe.create(c"bloodlet", 0)
+    if d.thread == 0 { return false }
+    let props = Pipe.props(c"media.type=Audio media.category=Playback media.role=Music application.name=Bloodlet node.latency=512/48000")
+    if props == 0 { return false }
+    d.stream = Pipe.open(Pipe.inner(d.thread), c"Bloodlet", props, table[0], d.owner)
+    if d.stream == 0 { return false }
+    let sink = std.hot.box_take<Speaker>(d.owner)
+    sink.stream = d.stream
+    std.hot.box_put<Speaker>(d.owner, move sink)
+    // OUTPUT, PW_ID_ANY, AUTOCONNECT | MAP_BUFFERS. No RT_PROCESS.
+    if Pipe.connect(d.stream, 1, std.u32.MAX, 5, [format], 1) < 0 { return false }
+    if Pipe.start(d.thread) == 0 { d.running = 1 }
+    d.running != 0
+}
+
+priv fn pipe_close(mut d: Device) needs { Pipe } {
+    if d.running != 0 { Pipe.stop(d.thread) }
+    if d.stream != 0 { Pipe.close(d.stream) }
+    if d.thread != 0 { Pipe.destroy(d.thread) }
+    if d.owner != 0 { std.hot.box_drop<Speaker>(d.owner) }
+    d = Device {}
+}
+
+priv extern service Mpeg {
+    fn new(name: u64, error: u64) -> u64 = "mpg123_new"
+    fn destroy(decoder: u64) = "mpg123_delete"
+    fn param(decoder: u64, key: i32, value: i64, floating: f64) -> i32 = "mpg123_param2"
+    fn clear(decoder: u64) -> i32 = "mpg123_format_none"
+    fn format(decoder: u64, rate: i64, channels: i32, encoding: i32) -> i32 = "mpg123_format"
+    fn open(decoder: u64) -> i32 = "mpg123_open_feed"
+    fn feed(decoder: u64, data: [u8]) -> i32 = "mpg123_feed"
+    fn read(decoder: u64, @ptr mut out: [f32], bytes: u64, @ptr mut done: [u64]) -> i32 = "mpg123_read"
+    fn check(decoder: u64, @ptr mut rate: [i64], @ptr mut channels: [i32], @ptr mut format: [i32]) -> i32 = "mpg123_getformat"
+}
+
+priv fn mp3_open() -> u64 needs { Mpeg } {
+    let decoder = Mpeg.new(0, 0)
+    if decoder == 0 { return 0 }
+    // ADD_FLAGS: FORCE_STEREO | QUIET; FORCE_RATE; ENC_FLOAT_32.
+    if Mpeg.param(decoder, 2, 0x28, 0.0) != 0 || Mpeg.param(decoder, 3, 48000, 0.0) != 0 ||
+        Mpeg.clear(decoder) != 0 || Mpeg.format(decoder, 48000, 2, 0x200) != 0 || Mpeg.open(decoder) != 0 {
+        Mpeg.destroy(decoder)
+        return 0
+    }
+    decoder
+}
+
+priv fn mp3_close(decoder: u64) needs { Mpeg } { Mpeg.destroy(decoder) }
+
+// Feed only complete stereo float frames to the same playback ring as BRP.
+// Return -2 for a decoder failure and -1 for a queue discontinuity.
+priv fn mp3_feed(decoder: u64, d: Device, data: [u8], mut tail: [u64], now: u64) -> i32 needs { Mpeg, Pipe } {
+    if tail.is_empty() || data.is_empty() { return -2 }
+    let pcm = [0.0f32; 4096]
+    let accepted = 0i32
+    if Mpeg.feed(decoder, data) != 0 { return -2 }
+    loop {
+        let done = [0u64; 1]
+        let capacity = pcm.len() * 4
+        let result = Mpeg.read(decoder, mut pcm, capacity, mut done)
+        if result == -11 {
+            let rate = [0i64; 1]
+            let channels = [0i32; 1]
+            let format = [0i32; 1]
+            if Mpeg.check(decoder, mut rate, mut channels, mut format) != 0 ||
+                rate[0] != 48000 || channels[0] != 2 || format[0] != 0x200 { return -2 }
+        } else if result != -10 && result != 0 { return -2 }
+        if done[0] > 0 {
+            if done[0] > pcm.len() * 4 || done[0] % 8 != 0 { return -2 }
+            if tail[0] < now { tail[0] = now + 4800 }
+            Pipe.lock(d.thread)
+            defer Pipe.unlock(d.thread)
+            let sink = std.hot.box_take<Speaker>(d.owner)
+            defer std.hot.box_put<Speaker>(d.owner, move sink)
+            let played = if sink.delivery.cursor == 0 { now } else { sink.delivery.cursor }
+            if queue_pcm(mut sink.delivery, mut sink.ring, played, tail[0], pcm[0..done[0]/4]) == 0 { return -1 }
+            tail[0] += done[0] / 8
+            accepted = 1
+        }
+        if result == -10 { return accepted }
+    }
+}

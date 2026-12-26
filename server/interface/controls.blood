@@ -1,0 +1,45 @@
+namespace directory
+
+priv fn transport(playing: bool) -> str {
+    if playing { "Tune out" } else { "Tune in" }
+}
+
+// The web host projects these buttons into the DOM. Native windows render
+// the same controls directly, with an independent audible-station marker.
+@derive(Copy)
+priv struct StationColors {
+    priv text: u32 = 0xf6f5f8
+    priv side: u32 = 0x1e1d23
+    priv hover: u32 = 0x302d36
+    priv active: u32 = 0x39343d
+    priv highlight: u32 = 0x48424b
+    priv dot: u32 = 0xff695d
+    priv radius: f32 = 10.0
+}
+
+priv fn station_buttons<Msg>(mut v: ui.View<Msg>, names: Vec<str>, shown: u32, playing: u32, select: |u32| -> Msg,
+                        colors: StationColors = StationColors {}) {
+    let style = ui.Style {
+        pad: ui.Insets.all(12.0), radius: colors.radius, text_align: .Some(.Left),
+        font: ui.Font.sized(15.0, ui.FACE_MEDIUM),
+        color: .Some(ui.Color.from_rgb(colors.text, 1.0)),
+        bg: .Some(ui.Color.from_rgb(colors.side, 1.0)),
+        hover_bg: .Some(ui.Color.from_rgb(colors.hover, 1.0)),
+    }
+    let other = v.style(style)
+    let selected = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(colors.active, 1.0)),
+        hover_bg: .Some(ui.Color.from_rgb(colors.highlight, 1.0)), ..style
+    })
+    let dot = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(colors.dot, 1.0)), radius: 4.0 })
+    for i in 0..names.len() {
+        let handle = i.to_u32() + 1
+        let row = if shown == handle { selected } else { other }
+        v.row("row-$i", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+            if playing == handle {
+                v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+            }
+            v.button_box("station-$i", names[i], .Fill, .Fixed { pt: 42.0 }, row, select(handle))
+        }
+    }
+}

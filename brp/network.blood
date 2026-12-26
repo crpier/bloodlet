@@ -1,0 +1,217 @@
+namespace bloodlet
+
+// Each worker has its own stack and owns its socket. A pulse with an empty
+// session asks for the device clock; zero retires this worker. Nonempty
+// sessions carry a complete immutable clock update for the audio worker.
+priv extern service Channel {
+    fn push(handle: u64, data: [u8]) -> u32 = "bl_push"
+    fn pulse(handle: u64, offset: f64, revision: u64, until: u64, session: [u8]) -> u64 = "bl_pulse"
+}
+
+priv struct Destination {
+    priv origin: str
+    priv station: str
+    priv auth: str
+}
+
+// Only the audio worker mutates its Receiver. Refresh the clock without
+// overwriting in-flight reads, decoder state or a previously committed queue.
+@export("bl_grant")
+pub fn apply_grant(mut r: Receiver, offset: f64, revision: u64, until: u64, session: [u8]) -> i32 {
+    refresh_grant(mut r, offset, revision, until, session)
+}
+
+priv fn refresh_grant(mut r: Receiver, offset: f64, revision: u64, until: u64, session: [u8]) -> i32 {
+    if session.is_empty() || session.len() > 128 || revision == 0 || until == 0 ||
+        revision > 9007199254740991 || until > 9007199254740991 ||
+        !std.f64.is_finite(offset) || std.f64.abs(offset) > 9007199254740991.0 { return -1 }
+    let first = r.session_len == 0
+    if !first && (revision != r.revision || r.session_len != session.len()) { return -1 }
+    for i in 0..session.len() {
+        if !token_char(session[i]) || (!first && session[i] != r.session[i]) { return -1 }
+    }
+    if first {
+        for i in 0..session.len() { r.session[i] = session[i] }
+        r.session_len = session.len()
+    }
+    r.offset = offset
+    r.revision = revision
+    r.until = until
+    r.probes += 1
+    if first { 1 } else { 0 }
+}
+
+test "clock refresh preserves an outstanding music read and rejects a different grant" {
+    let r = Receiver {}
+    let query = [0u8; 64]
+    assert apply_grant(mut r, 1000.0, 3, 500000, "a") == 1
+    assert request_query(mut r, 1000, mut query) == 0
+    assert apply_grant(mut r, 1001.0, 3, 600000, "a") == 0
+    assert apply_grant(mut r, 1002.0, 3, 700000, "b") == -1
+    assert r.reading == 1 && r.offset == 1001.0 && r.until == 600000 && r.at == 2000.0
+}
+
+test "a grant expires at its station tick and only a fresh receiver can change sessions" {
+    let r = Receiver {}
+    let query = [0u8; 64]
+    assert apply_grant(mut r, 1000.0, 2, 4000, "old") == 1
+    for i in 0..16 {
+        assert apply_grant(mut r, 1000.0, 2, 5000 + i, "old") == 0
+    }
+    assert apply_grant(mut r, 1000.0, 3, 9000, "old") == -1
+    assert request_query(mut r, 4015, mut query) == -1 && r.reading == 0
+    begin_sync(mut r)
+    assert apply_grant(mut r, 1000.0, 3, 9000, "new") == 1
+    assert request_query(mut r, 4015, mut query) == 0 && r.reading == 1
+}
+
+priv fn destination(origin: [u8], station: [u8], auth: [u8]) -> Option<Destination> {
+    if station.len() > 128 { return .None }
+    let id = std.text.from_utf8_slice(station) ?? ""
+    if !slug(id, 128) { return .None }
+    let dest = endpoint_address(origin, auth)?
+    dest.station = id
+    .Some(dest)
+}
+
+priv fn endpoint_address(origin: [u8], auth: [u8]) -> Option<Destination> {
+    if origin.len() > 270 || auth.len() > 8192 { return .None }
+    let base = std.text.from_utf8_slice(origin) ?? ""
+    if !operator_origin(base) {
+        let parsed = http.parse_url(base) ?? return .None
+        let secure = base.starts_with("https://")
+        if !parsed.host.starts_with("[") || !parsed.host.ends_with("]") || parsed.target != "/" ||
+            base.contains("#") || base.ends_with("/") ||
+            (!secure && (!base.starts_with("http://") || parsed.host != "[::1]")) { return .None }
+    }
+    for b in auth { if b < 32 || b > 126 { return .None } }
+    let header = std.text.from_utf8_slice(auth) ?? ""
+    if !header.is_empty() && !header.starts_with("Basic ") { return .None }
+    .Some(Destination { origin: base.replace("http://localhost", "http://127.0.0.1"), station: "", auth: header })
+}
+
+priv fn frame_mask() -> Option<[u8; 4]> needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(4) ?? return .None
+    if b.len() != 4 { return .None }
+    .Some([b[0], b[1], b[2], b[3]])
+}
+
+priv fn flush_control(mut ws: http.WsClient, socket: u64, cancel: u64, due: u64) -> bool
+    needs { Wire, std.sys.Clock, std.sys.Random } {
+    while ws.has_pending_reply() {
+        let .Some(mask) = frame_mask() else { return false }
+        if !ws.encode_next_reply(mask) { return false }
+    }
+    let size = ws.tx_view().len()
+    if size == 0 { return true }
+    if !socket_write(socket, cancel, ws.tx_view(), remaining_ms(due)) { return false }
+    ws.consume_tx(size)
+    true
+}
+
+priv fn run_control(dest: Destination, handle: u64, cancel: u64, platform: u32) -> u32
+    needs { Wire, Channel, std.sys.Clock, std.sys.Random } fails { http.WsError } {
+    let authority = dest.origin[if dest.origin.starts_with("http://") { 7u64 } else { 8u64 }..dest.origin.len()]
+    let headers: Vec<(str, str)> = [("Origin", dest.origin.clone())]
+    if !dest.auth.is_empty() { headers.push(("Authorization", dest.auth.clone())) }
+    let seed = std.sys.Random.bytes(16) ?? return 0
+    if seed.len() != 16 { return 0 }
+    let nonce = [0u8; 16]
+    for i in 0..16 { nonce[i] = seed[i] }
+    let ws = http.WsClient.connect(authority, "/brp/1/${dest.station}/control", nonce, headers, .None,
+        http.WsClientConfig { max_frame_bytes: 16384, max_message_bytes: 16384 })?
+    let due = http.read_deadline(std.sys.Clock.now(), timeout_budget(platform, 0).to_u64())
+    let socket = dial(dest, cancel, due)
+    if socket == 0 { return 0 }
+    defer socket_close(socket)
+    let r = Receiver {}
+    let buf = [0u8; 8192]
+    let sent = 0u64
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= due {
+            if sent != 0 || !(ws.phase() is .Open) { return 0 }
+            sent = Channel.pulse(handle, 0.0, 0, 0, [])
+            if sent == 0 { return 0 }
+            let .Some(mask) = frame_mask() else { return 0 }
+            ws.send_text("$sent", mask)?
+            due = http.read_deadline(now, timeout_budget(platform, 1).to_u64())
+        }
+        if !flush_control(mut ws, socket, cancel, due) { return 0 }
+        let ms = remaining_ms(due)
+        if ms == 0 { continue }
+        let n = socket_read(socket, cancel, mut buf, ms)
+        if n == -2 { continue }
+        if n <= 0 { return 0 }
+        let events: Vec<http.WsEvent> = []
+        ws.receive(buf[0..n.to_u64()], mut events)?
+        for event in events {
+            match event {
+                .Opened { .. } => due = 0,
+                .Message(.Text(text)) => {
+                    if sent == 0 { continue }
+                    let received = Channel.pulse(handle, 0.0, 0, 0, [])
+                    if received < sent || !document(text) { return 0 }
+                    let delay = state_message(mut r, text, sent, received) ?? -1
+                    if delay < 0 { return 0 }
+                    if delay == 0 { continue }
+                    sent = 0
+                    due = http.read_deadline(std.sys.Clock.now(), delay.to_u64())
+                    if Channel.pulse(handle, r.offset, r.revision, r.until, r.session[0..r.session_len]) == 0 { return 0 }
+                },
+                .Closed(.Clean(.Status { code, .. })) => {
+                    let _ = flush_control(mut ws, socket, cancel, http.read_deadline(std.sys.Clock.now(), 100))
+                    return code.to_u32()
+                },
+                .Closed(_) => return 0,
+                _ => (),
+            }
+        }
+    }
+}
+
+@export("bl_control")
+pub fn control_socket(handle: u64, cancel: u64, platform: u32, origin: [u8], station: [u8], auth: [u8]) -> u32 {
+    let .Some(dest) = destination(origin, station, auth) else { return 0 }
+    provide { Wire, Channel, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Only a rejected upgrade carries an HTTP status. Report a broken
+        // WebSocket as transport loss (zero) on both native platforms.
+        let result = try run_control(dest, handle, cancel, platform)
+        match result {
+            .Ok(code) => code,
+            .Err(.BadUpgrade { status, .. }) => status.to_u32(),
+            .Err(_) => 0,
+        }
+    }
+}
+
+// Pack the two actual byte counts into one positive result. No response
+// body, request URL or credential is retained between calls.
+@export("bl_fetch_music")
+pub fn fetch_music(cancel: u64, origin: [u8], station: [u8], auth: [u8], session: [u8], query: [u8],
+                   mut cue: [u8], mut raw: [u8]) -> i32 {
+    let .Some(dest) = destination(origin, station, auth) else { return 0 }
+    if session.is_empty() || session.len() > 128 || query.is_empty() || query.len() >= 64 { return 0 }
+    for b in session { if !token_char(b) { return 0 } }
+    for b in query { if !token_char(b) && b != 38 && b != 61 { return 0 } }
+    let id = std.text.from_utf8_slice(session) ?? ""
+    let args = std.text.from_utf8_slice(query) ?? ""
+    if cue.len() < 16384 || raw.len() < 60000 { return 0 }
+    let body = Body {}
+    provide { Wire, Channel, std.sys.Clock.Live } {
+        exchange(dest, "/brp/1/${dest.station}/music?$args", cancel, id,
+                 mut cue[0..16384], mut raw[0..60000], mut body)
+    }
+}
+
+test "native transport pins credentials to a validated origin and station" {
+    assert destination("http://localhost:9000", "north", "") is .Some(_)
+    assert destination("http://[::1]:8000", "north", "") is .Some(_)
+    assert destination("https://[2001:db8::1]", "north", "") is .Some(_)
+    assert destination("http://[2001:db8::1]", "north", "") is .None
+    assert destination("https://example.org", "north", "Basic dTpw") is .Some(_)
+    assert destination("http://example.org", "north", "") is .None
+    assert destination("http://127.0.0.1:80@other", "north", "") is .None
+    assert destination("https://example.org", "../north", "") is .None
+    assert destination("https://example.org", "north", "Basic a\r\nX: b") is .None
+}

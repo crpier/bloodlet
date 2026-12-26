@@ -1,0 +1,421 @@
+namespace bloodlet
+
+// This box belongs to the main context for the entire lifetime of the
+// listener. The window can go away; network and audio workers never borrow it.
+priv struct Desktop {
+    priv prefs: Preferences
+    priv path: str = ""
+    priv temporary: bool
+    priv player: Listener = Listener { stations: 0 }
+    priv rows: Vec<Listing> = []
+    priv names: str = "[]"
+    priv tracks: Map<u32, DesktopTrack> = Map.new()
+    priv first: u32 = 0
+    priv second: u32 = 0
+    priv covers: CoverCache = CoverCache { wanted: [], ready: [], pending: [] }
+    priv artwork: bool = true
+    priv fixture: bool = false
+    priv asleep: bool = false
+    priv signed: bool = false
+    priv optional: bool = false
+    priv busy: bool = false
+    priv restoring: bool = false
+    priv storing: bool = false
+    priv erase_after_store: bool = false
+    priv challenge: str = ""
+    priv notice: str = ""
+    priv login: Option<DesktopLogin> = .None
+}
+
+priv struct DesktopTrack {
+    priv title: str
+    priv artist: str
+    priv record: str
+    priv tick: u64 = 0
+    priv offset: i64
+    priv covers: Vec<str> = []
+}
+
+// One transition per GLib dispatch. Jobs are cancelled before replacements
+// are installed. A negative delay leaves the current retry timer alone.
+priv struct DesktopEffects {
+    pub playback: u32 = 0
+    pub restoring: u32 = 0
+    pub startup: u32 = 2
+    pub volume: u32 = 65
+    pub serial: u32 = 0
+    pub protocol: u32 = 0
+    pub offset: i64 = 0
+    pub use_clock: u32 = 0
+    pub repaint: u32 = 0
+    pub media: u32 = 0
+    pub stop: u32 = 0
+    pub delay: i32 = -1
+    pub reset: u32 = 0
+    pub accept: u32 = 0
+    pub save: u32 = 0
+    pub directory: u32 = 0
+    pub retain: u32 = 0
+    pub key: u32 = 0
+    pub probe: u32 = 0
+    pub drop1: u32 = 0
+    pub drop2: u32 = 0
+    pub add1: u32 = 0
+    pub add2: u32 = 0
+    pub retry: i32 = 0
+}
+
+priv fn bit(value: bool) -> u32 { if value { 1 } else { 0 } }
+priv fn tr(message: str) -> str { message.clone() }
+
+priv fn login_notice(status: u32) -> str {
+    match status {
+        0 | 1 => "",
+        2 => tr("This server requires an unsupported sign-in method."),
+        3 => tr("Sign-in failed. Check your listener login."),
+        4 => tr("Access denied. Check your account."),
+        5 => tr("Too many attempts. Try again in a minute."),
+        7 => tr("No stations are available for this account."),
+        8 => tr("No public stations are available."),
+        _ => tr("Could not reach this Bloodlet server."),
+    }
+}
+
+priv fn startup_stage(d: Desktop) -> u32 {
+    startup(bit(d.restoring), d.player.shown, bit(!d.notice.is_empty()),
+        bit(d.tracks.contains(d.player.shown)), bit(!d.covers.pending.is_empty()))
+}
+
+priv fn publish_state(d: Desktop, mut e: DesktopEffects) {
+    let s = d.player
+    e.playback = playback_state(s)
+    e.restoring = bit(d.restoring)
+    e.startup = startup_stage(d)
+    e.serial = s.serial
+    e.volume = s.volume
+    e.protocol = s.transport
+    e.use_clock = bit(s.shown == s.playing && s.audible != 0 && s.transport == 2)
+    if d.tracks.get_view(s.shown) is .Some(row) { e.offset = row.offset }
+    if d.temporary || d.fixture { e.save = 0 }
+}
+
+priv fn desktop_label(d: Desktop) -> MediaLabel {
+    let id = d.player.playing
+    let label = MediaLabel { station: if id == 0 { "" } else { d.rows[id.to_u64() - 1].name.clone() } }
+    if d.tracks.get_view(id) is .Some(row) {
+        label.title = row.title.clone()
+        label.artist = row.artist.clone()
+    }
+    media_label(mut label)
+    label
+}
+
+priv fn reset_directory(mut d: Desktop, mut e: DesktopEffects) {
+    e.stop = 1
+    e.reset = 1
+    let _ = player_event(mut d.player, 6, 0)
+    d.first = 0
+    d.second = 0
+    d.rows.clear()
+    d.names = "[]"
+    d.tracks.clear()
+    d.covers = CoverCache { wanted: [], ready: [], pending: [] }
+    d.signed = false
+    d.optional = false
+    d.challenge = ""
+    d.notice = ""
+    d.fixture = false
+}
+
+priv fn request_directory(mut d: Desktop, mut e: DesktopEffects, origin: str, user: str, restoring: bool, save: bool) {
+    d.login = .Some(DesktopLogin {
+        server: origin.clone(), username: user.clone(), previousServer: d.prefs.server.clone(),
+        previousUser: d.prefs.username.clone(), lastStation: d.prefs.last.clone(),
+        restoring, autoplay: d.restoring, remember: save && !d.temporary,
+    })
+    d.busy = true
+    d.notice = ""
+    e.directory = 1
+    e.retain = bit(save && !d.temporary)
+}
+
+priv fn prompt(mut d: Desktop, mut e: DesktopEffects, origin: str, saved: bool) {
+    d.challenge = origin.clone()
+    d.notice = ""
+    if restore_login(bit(origin == d.prefs.server), bit(saved && !d.prefs.username.is_empty()),
+                     bit(!d.optional), bit(d.optional)) != 0 {
+        d.busy = true
+        e.key = 1
+    }
+}
+
+priv fn account_event(mut d: Desktop, mut e: DesktopEffects, kind: u32, value: u32, ok: bool, field: str) {
+    if d.busy { return }
+    match kind {
+        1 => {
+            if !d.rows.is_empty() || !d.challenge.is_empty() { return }
+            if field.is_empty() {
+                d.notice = tr("Enter an HTTPS server address without a path.")
+                return
+            }
+            d.restoring = ok
+            d.optional = false
+            request_directory(mut d, mut e, field, "", ok, false)
+        },
+        2 => {
+            if d.challenge.is_empty() { return }
+            if !ok {
+                d.restoring = false
+                d.notice = tr("Enter both a username and a password.")
+                return
+            }
+            let origin = d.challenge.clone()
+            request_directory(mut d, mut e, origin, field, false, value != 0)
+        },
+        3 => {
+            if !d.optional || !d.challenge.is_empty() { return }
+            let origin = d.prefs.server.clone()
+            let saved = d.prefs.remember
+            prompt(mut d, mut e, origin, saved)
+        },
+        4 => {
+            d.challenge = ""
+            d.notice = ""
+        },
+        5 => {
+            let plan = sign_out(0, bit(d.fixture), bit(d.signed), bit(d.storing), bit(d.prefs.remember))
+            if plan & 1 != 0 {
+                d.prefs.remember = false
+                d.prefs.last = ""
+                e.save = 1
+            }
+            reset_directory(mut d, mut e)
+            d.busy = plan & 6 != 0
+            d.erase_after_store = plan & 4 != 0
+            if plan & 2 != 0 { e.key = 3 }
+        },
+        _ => {},
+    }
+}
+
+priv fn secret_reply(mut d: Desktop, mut e: DesktopEffects, op: u32, ok: bool) {
+    let action = keyring_result(op, bit(!d.erase_after_store), bit(ok),
+        bit(!d.challenge.is_empty() && d.prefs.server == d.challenge), bit(ok))
+    if op == 1 {
+        d.storing = false
+        d.erase_after_store = false
+    }
+    match action {
+        1 => {
+            e.key = 3
+            return
+        },
+        2 => {
+            d.busy = false
+            return
+        },
+        3 => {
+            let origin = d.challenge.clone()
+            let user = d.prefs.username.clone()
+            request_directory(mut d, mut e, origin, user, true, false)
+            return
+        },
+        4 => {
+            d.busy = false
+            d.restoring = false
+        },
+        5 | 6 => {
+            d.prefs.remember = action == 5
+            e.save = 1
+        },
+        7 => d.busy = false,
+        _ => return,
+    }
+    if !ok { d.notice = tr("Keyring unavailable. Sign in without saving your password.") }
+}
+
+priv fn reconcile_feeds(mut d: Desktop, mut e: DesktopEffects) {
+    let plan = [0u32; 4]
+    subscriptions(d.player, bit(d.asleep || d.fixture), d.first, d.second, mut plan)
+    e.drop1 = plan[0]
+    e.drop2 = plan[1]
+    for id in [e.drop1, e.drop2] {
+        if id == 0 { continue }
+        let _ = d.tracks.remove(id)
+        if d.first == id { d.first = 0 }
+        if d.second == id { d.second = 0 }
+    }
+    e.add1 = plan[2]
+    e.add2 = plan[3]
+    for id in [e.add1, e.add2] {
+        if id == 0 { continue }
+        if d.first == 0 { d.first = id } else { d.second = id }
+    }
+}
+
+priv fn desktop_drive(mut d: Desktop, mut e: DesktopEffects, effects: u32) {
+    if effects & 4 != 0 { e.save = 1 }
+    if effects & 2 != 0 {
+        e.stop = 1
+        let _ = connect_audio(mut d.player, 0)
+        if effects & 8 != 0 && d.player.playing != 0 {
+            let paired = d.rows[d.player.playing.to_u64() - 1].brp
+            e.delay = desktop_join(mut d.player, bit(paired), effects & 16, bit(d.asleep), bit(d.fixture))
+        }
+    }
+    reconcile_feeds(mut d, mut e)
+}
+
+priv fn navigate(mut d: Desktop, mut e: DesktopEffects, action: u32, value: u32) {
+    if action == 14 {
+        listener_volume(mut d.player, std.num.min(value, 100u32))
+        e.save = 1
+        return
+    }
+    if d.rows.is_empty() { return }
+    let effects = drive(mut d.player, action, value)
+    if effects & 2 != 0 { d.notice = "" }
+    desktop_drive(mut d, mut e, effects)
+}
+
+priv fn directory_reply(mut d: Desktop, mut e: DesktopEffects, data: [u8], status: i32) {
+    let .Some(login) = std.mem.replace(mut d.login, .None) else { return }
+    d.busy = false
+    let response = desktop_result(data, login, status)
+    let .Some(directory) = response.directory else {
+        d.notice = login_notice(response.status)
+        if response.status == 1 { prompt(mut d, mut e, login.server, login.restoring) }
+        if !d.busy { d.restoring = false }
+        return
+    }
+    reset_directory(mut d, mut e)
+    e.accept = 1
+    let p = directory.plan
+    d.signed = !login.username.is_empty()
+    d.prefs.server = login.server.clone()
+    d.notice = login_notice(response.status)
+    if p.forget { d.prefs.last = "" }
+    if p.reset { d.prefs.remember = false }
+    if p.identity { d.prefs.username = login.username.clone() }
+    e.save = 1
+    if p.store {
+        d.storing = true
+        e.key = 2
+    }
+    e.probe = bit(p.probe)
+    d.restoring = false
+    let names: Vec<str> = []
+    for row in directory.stations { names.push(row.name.clone()) }
+    d.names = std.json.encode(names)
+    d.rows = directory.stations
+    let _ = player_event(mut d.player, 6, d.rows.len().to_u32())
+    navigate(mut d, mut e, p.selection, p.initial)
+}
+
+priv fn playback_failure(mut d: Desktop, mut e: DesktopEffects, serial: u32, reason: u32, offline: bool, jitter: f64) {
+    let delay = interrupt_audio(mut d.player, serial, reason, bit(offline), jitter)
+    if delay == -4 { return }
+    e.stop = 1
+    if delay == -2 || delay >= 0 {
+        e.delay = std.num.max(0i32, delay)
+        return
+    }
+    navigate(mut d, mut e, 1, 0)
+    d.notice = match reason {
+        8 => tr("Listener limit reached."),
+        4 => tr("Audio output interrupted. Check PipeWire and tune in again."),
+        1 | 16 => tr("Disconnected by the station."),
+        _ => tr("Stream unavailable. Tune in to retry."),
+    }
+}
+
+priv fn schedule_event(mut d: Desktop, id: u32, data: [u8], now: u64) -> bool {
+    let targets = feed_action(d.player, id, 200)
+    if targets == 0 || data.len() > 262144 || !document(data) { return false }
+    let last = match d.tracks.get_view(id) { .Some(row) => row.tick, .None => 0u64 }
+    let .Some(s) = read_schedule(data, d.rows[id.to_u64() - 1].id, last) ?? .None else { return false }
+    let record = std.json.encode(s)
+    d.tracks.insert(id, DesktopTrack { record, title: s.track.title, artist: s.track.artist,
+        covers: s.covers, tick: s.tick, offset: s.tick.to_i64() - now.to_i64() })
+    if targets & 1 != 0 { d.covers.failed.clear() }
+    true
+}
+
+priv fn feed_closed(mut d: Desktop, mut e: DesktopEffects, id: u32, code: i32, timer: bool) {
+    let action = feed_action(d.player, id, if code > 0 && code != 200 { code.to_u32() } else { 0 })
+    if !timer && action > 0 {
+        e.retry = action
+        return
+    }
+    if d.first == id { d.first = 0 }
+    if d.second == id { d.second = 0 }
+    if timer { reconcile_feeds(mut d, mut e) }
+    e.drop1 = id
+    if action < 0 {
+        if (-action) & 2 != 0 {
+            e.stop = 1
+            let _ = player_event(mut d.player, 1, 0)
+        }
+        let _ = d.tracks.remove(id)
+        d.notice = login_notice(4)
+    }
+}
+
+priv fn reconcile_artwork(mut d: Desktop) -> CoverChanges {
+    d.covers.wanted.clear()
+    if d.artwork {
+        if d.tracks.get_view(d.player.shown) is .Some(row) { d.covers.wanted = row.covers.clone() }
+    }
+    sync_artwork(mut d.covers)
+}
+
+// The first five actions mirror the account panel. Directory and keyring
+// completions can request another job, but never execute I/O in this call.
+priv fn transition(mut d: Desktop, mut e: DesktopEffects, kind: u32, value: u32, status: i32,
+              data: [u8], number: f64, extra: u64, now: u64) {
+    match kind {
+        1 | 2 | 3 | 4 | 5 => account_event(mut d, mut e, kind, value, status != 0, std.text.from_utf8_slice(data) ?? ""),
+        6 => directory_reply(mut d, mut e, data, status),
+        7 => secret_reply(mut d, mut e, value, status != 0),
+        8 => if !d.busy && status == 200 { d.optional = optional_login(data) != 0 },
+        10 => if status >= 0 && value <= 15 { navigate(mut d, mut e, value, status.to_u32()) },
+        11 => {
+            let level = desktop_volume(d.player, value, number)
+            if level < 0 { return }
+            navigate(mut d, mut e, 14, level.to_u32())
+        },
+        12 => {
+            let effects = desktop_event(d.player, value, bit(d.asleep), bit(status != 0), bit(d.fixture))
+            if effects == 0 { return }
+            d.asleep = value == 0
+            desktop_drive(mut d, mut e, effects)
+        },
+        13 => {
+            d.artwork = value != 0
+            return
+        },
+        14 => {
+            let id = audio_ready(mut d.player, value)
+            if id == 0 { return }
+            d.prefs.last = d.rows[id.to_u64() - 1].id.clone()
+            e.save = 1
+            d.notice = ""
+        },
+        15 => playback_failure(mut d, mut e, value, status.to_u32(), extra != 0, number),
+        16 => if !schedule_event(mut d, value, data, now) { return },
+        17 | 18 => feed_closed(mut d, mut e, value, status, kind == 18),
+        19 => {
+            cover_event(mut d.covers, std.text.from_utf8_slice(data) ?? "", status == 200)
+            e.repaint = 1
+            return
+        },
+        20 => {
+            reset_directory(mut d, mut e)
+            demo(mut d, extra, now)
+            navigate(mut d, mut e, 5, 1)
+        },
+        _ => return,
+    }
+    e.repaint = 1
+    e.media = 1
+}

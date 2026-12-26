@@ -1,0 +1,94 @@
+namespace bloodlet
+
+// One mailbox per attached BloodView. While the renderer owns a payload,
+// keep only the latest replacement. Bitmaps stay in the host's caches.
+priv struct Upload {
+    priv small: bool
+    priv generation: u32 = 0
+    priv pending: u32 = 0
+    priv snapshot: str = ""
+    priv wanted: Vec<str> = []
+    priv sent: Vec<str> = []
+    priv scan: bool = false
+}
+
+@derive(std.Json)
+priv struct TextureList { priv covers: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct TextureView { priv data: TextureList = TextureList {} }
+
+priv fn replace_view(mut u: Upload, generation: u32, fields: [u8]) -> bool {
+    if generation == 0 || generation > 536870911 || fields.is_empty() || fields.len() > 4194304 { return false }
+    let text = std.text.from_utf8_slice(fields) ?? return false
+    let snapshot = "{\"generation\":$generation,$text}"
+    let view = std.json.decode<TextureView>(snapshot) ?? return false
+    if view.data.covers.len() > (if u.small { 12u64 } else { 7u64 }) { return false }
+    for path in view.data.covers {
+        if path.is_empty() || path.len() > 4096 { return false }
+    }
+    u.snapshot = move snapshot
+    u.generation = generation
+    u.wanted = view.data.covers
+    u.scan = true
+    true
+}
+
+// Prioritize the new model over textures, and textures over disposable
+// clock corrections. Only a successful post advances the mailbox.
+priv fn next_upload(u: Upload, now: i64) -> u32 {
+    if u.pending != 0 || u.generation == 0 { return 0 }
+    if !u.snapshot.is_empty() { return 1 }
+    if u.scan { return 3 }
+    if now > 0 { 2 } else { 0 }
+}
+
+priv fn posted(mut u: Upload, kind: u32, key: str) {
+    u.pending = u.generation
+    if kind == 1 {
+        u.snapshot = ""
+        let kept: Vec<str> = []
+        for path in u.sent {
+            if u.wanted.contains(path) { kept.push(path.clone()) }
+        }
+        u.sent = move kept
+    } else if kind == 3 {
+        u.sent.push(key.clone())
+    }
+}
+
+priv fn acknowledge(mut u: Upload, owner: u32) -> bool {
+    if owner == 0 || owner != u.pending { return false }
+    u.pending = 0
+    true
+}
+
+test "a pending texture cannot displace the newest station or accept a stale acknowledgment" {
+    let u = Upload { small: false }
+    assert replace_view(mut u, 1, r#""data":{"covers":["a","b"]}"#)
+    assert next_upload(u, 1) == 1
+    posted(mut u, 1, "")
+    assert acknowledge(mut u, 1) && next_upload(u, 1) == 3
+    posted(mut u, 3, "a")
+    assert replace_view(mut u, 2, r#""data":{"covers":["b"]}"#)
+    assert replace_view(mut u, 3, r#""data":{"covers":["c"]}"#)
+    assert next_upload(u, 100) == 0 && !acknowledge(mut u, 2)
+    assert acknowledge(mut u, 1) && next_upload(u, 100) == 1
+    posted(mut u, 1, "")
+    assert u.sent.is_empty() && u.wanted == ["c"] && !acknowledge(mut u, 1)
+    assert acknowledge(mut u, 3) && next_upload(u, 100) == 3
+    u.scan = false
+    assert next_upload(u, 100) == 2 && next_upload(u, 0) == 0
+}
+
+test "panel updates preserve shared covers and account pages release them" {
+    let u = Upload { small: true, sent: ["kept", "removed"] }
+    assert !replace_view(mut u, 0, r#""page":"login""#)
+    assert !replace_view(mut u, 1, r#""data":{"covers":[""]}"#)
+    assert replace_view(mut u, 1, r#""data":{"covers":["kept","new"]}"#)
+    posted(mut u, 1, "")
+    assert u.sent == ["kept"] && acknowledge(mut u, 1)
+    assert replace_view(mut u, 2, r#""page":"login""#)
+    posted(mut u, 1, "")
+    assert u.sent.is_empty() && u.wanted.is_empty()
+}

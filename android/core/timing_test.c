@@ -10,6 +10,8 @@ int main(void) {
     // deliberately end in the middle of an Opus packet and a write.
     const uint64_t epoch = 720000000, station = 84000000000000, length = 11 * RATE + 371;
     bloodlet_Receiver r;
+    bloodlet_Delivery q = {0};
+    bloodlet_Writer writer = {0};
     bl_receiver_init(&r);
     uint64_t cursor = 0, request = 0, reply = 0, probe = 0, previous = 0, checked = 0;
     uint64_t p[4];
@@ -35,19 +37,23 @@ int main(void) {
             }
             // Hardware timestamp noise must not create holes between blocks.
             int jitter = (int)(burst * 31 % 481) - 240;
-            assert(bl_android_submit(&r, ring, RING, pcm, count * 1920, cursor, epoch + jitter) >= 0);
+            r.block_samples = count * 1920;
+            assert(bl_native_submit(&r, &q, ring, RING, pcm, count * 1920, cursor, epoch + jitter, 0) >= 0);
             reply = 0;
             packets += count;
         }
         if (!reply && now >= request) {
-            int delay = bl_android_request(&r, now, p, 4);
+            int delay = bl_read_plan(&r, now, p, 4);
             assert(delay >= 0);
             if (delay) request = now + delay * 48;
             else reply = now + (20 + burst * 37 % 230) * 48;
         }
         for (unsigned n = 0; n < 1 + burst % 8 && cursor < DURATION; ++n) {
             float out[CHUNK * 2];
-            cursor = bl_android_render(ring, RING, cursor, out, CHUNK * 2);
+            uint64_t position = cursor % 12000 == 0 ? now - epoch : 0;
+            assert(bl_device_block(&writer, &q, ring, RING, out, CHUNK * 2, now, 0, position) == epoch);
+            assert(q.cursor == cursor + CHUNK);
+            cursor = q.cursor;
             for (unsigned i = 0; i < CHUNK; ++i) {
                 if (!previous && out[i*2] == 0) continue;
                 assert(out[i*2] == -out[i*2+1]);

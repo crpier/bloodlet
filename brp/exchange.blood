@@ -1,0 +1,190 @@
+namespace bloodlet
+
+// Each operation owns a socket until return. The platform supplies an
+// authenticated byte stream and a cancellation handle, never an HTTP client.
+priv fn remaining_ms(deadline: u64) -> u32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return 0 }
+    ((deadline - now + 999999) / 1000000).to_u32()
+}
+
+priv fn dial(dest: Destination, cancel: u64, deadline: u64) -> u64 needs { Wire, std.sys.Clock } {
+    let url = http.parse_url(dest.origin) ?? return 0
+    let tls = if dest.origin.starts_with("https://") { 1u32 } else { 0u32 }
+    let ms = remaining_ms(deadline)
+    if ms == 0 { return 0 }
+    if url.host.starts_with("[") && url.host.ends_with("]") {
+        return socket_open(cancel, url.host[1..url.host.len()-1].clone(), url.port, tls, ms)
+    }
+    socket_open(cancel, url.host, url.port, tls, ms)
+}
+
+// Only finite replies use caller-owned output. For live streams, consume
+// one bounded read at a time; the sink can apply backpressure or retire.
+priv struct Body {
+    priv sink: u64 = 0
+    priv events: bool = false
+    priv parser: http.SseParser = http.SseParser.new()
+    priv size: u64 = 0
+    priv limit: u64 = 0
+    priv payload: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn accept_bytes(mut body: Body, data: [u8], mut out: [u8]) -> bool needs { Channel } {
+    if data.is_empty() { return true }
+    if body.limit != 0 {
+        if data.len() > body.limit - body.size { return false }
+        body.payload.push_bytes(data)
+        body.size += data.len()
+        return true
+    }
+    if body.sink == 0 {
+        if data.len() > out.len() - body.size { return false }
+        for i in 0..data.len() { out[body.size+i] = data[i] }
+        body.size += data.len()
+        return true
+    }
+    if !body.events { return Channel.push(body.sink, data) != 0 }
+    let at = 0u64
+    while at < data.len() {
+        let next = body.parser.step(data, mut at) ?? return false
+        if body.parser.line.len() > 262144 || body.parser.data.len() > 262144 { return false }
+        let .Some(event) = next else { break }
+        if event.data.len() > 262144 || Channel.push(body.sink, event.data) == 0 { return false }
+    }
+    true
+}
+
+priv fn read_body(socket: u64, cancel: u64, deadline: u64, head: http.ReplyHead, initial: [u8],
+             mut body: Body, mut out: [u8]) -> bool needs { Wire, Channel, std.sys.Clock } {
+    let left = std.u64.MAX
+    if head.framing is .Empty { return true }
+    if head.framing is .Sized { len } {
+        if body.sink == 0 && len > std.num.max(body.limit, out.len()) { return false }
+        left = len
+    }
+    let chunks = http.ChunkedDecoder.new()
+    let decoded = std.bytes.Bytes.new()
+    let buf = [0u8; 16384]
+    let first = true
+    loop {
+        let count = 0u64
+        if !first {
+            let ms = if body.sink == 0 { remaining_ms(deadline) } else if body.events { 24000u32 } else { 7000u32 }
+            if ms == 0 { return false }
+            let got = socket_read(socket, cancel, mut buf, ms)
+            if got < 0 { return false }
+            if got == 0 { return head.framing is .UntilClose }
+            count = got.to_u64()
+        }
+        let data = if first { initial } else { buf[0..count] }
+        first = false
+        if head.framing is .Chunked {
+            decoded.clear()
+            let used = chunks.feed(data, mut decoded) ?? return false
+            if used != data.len() || !accept_bytes(mut body, decoded.view_of(), mut out) { return false }
+            if chunks.is_done() { return true }
+        } else {
+            if data.len() > left || !accept_bytes(mut body, data, mut out) { return false }
+            left -= data.len()
+            if left == 0 { return true }
+        }
+    }
+}
+
+priv fn exchange(dest: Destination, path: str, cancel: u64, session: str, mut cue: [u8],
+            mut out: [u8], mut body: Body) -> i32 needs { Wire, Channel, std.sys.Clock } {
+    let timeout = if !session.is_empty() { timeout_budget(1, 2).to_u64() } else { 10000u64 }
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout)
+    let url = http.parse_url("${dest.origin}$path") ?? return 0
+    let headers = "Accept-Encoding: identity\r\n"
+    if !dest.auth.is_empty() { headers = "${headers}Authorization: ${dest.auth}\r\n" }
+    if !session.is_empty() { headers = "${headers}BRP-Session: $session\r\n" }
+    let request = http.format_request_head(.Get, url, "*/*", headers, 0, false) ?? return 0
+    let socket = dial(dest, cancel, deadline)
+    if socket == 0 { return 0 }
+    defer socket_close(socket)
+    if !socket_write(socket, cancel, request, remaining_ms(deadline)) { return 0 }
+    let rx = std.bytes.Bytes.new()
+    let buf = [0u8; 8192]
+    loop {
+        let ms = remaining_ms(deadline)
+        if ms == 0 || rx.len() >= 65536 { return 0 }
+        let n = socket_read(socket, cancel, mut buf, ms)
+        if n <= 0 { return 0 }
+        let from = if rx.len() > 3 { rx.len() - 3 } else { 0u64 }
+        rx.push_bytes(buf[0..n.to_u64()])
+        let bytes = rx.view_of()
+        for i in from..rx.len() {
+            if i+3 < rx.len() && bytes[i] == 13 && bytes[i+1] == 10 && bytes[i+2] == 13 && bytes[i+3] == 10 {
+                if i+4 > 65536 { return 0 }
+                let head = http.parse_reply_head(bytes, false) ?? return 0
+                let fields = http.from_fetch_headers(head.headers) ?? return 0
+                if head.status == 401 && session.is_empty() && body.sink == 0 {
+                    for value in fields.get_all("www-authenticate") {
+                        if has_basic(value) == 1 { return -1401 }
+                    }
+                }
+                if head.status != 200 { return -head.status.to_i32() }
+                if out.len() == 2097152 || body.limit == 2097152 {
+                    let mime = fields.get("content-type") ?? ""
+                    if mime != "image/webp" && mime != "image/jpeg" && mime != "image/png" { return 0 }
+                }
+                let size = 0u64
+                if !session.is_empty() {
+                    let cues = fields.get_all("brp-cue")
+                    if cues.len() != 1 { return 0 }
+                    size = cues[0].len()
+                    if size == 0 || size > cue.len() { return 0 }
+                    for j in 0..size { cue[j] = cues[0].byte(j) }
+                }
+                if !read_body(socket, cancel, deadline, head, bytes[head.body_start..bytes.len()], mut body, mut out) { return 0 }
+                if body.sink != 0 { return 200 }
+                if body.size == 0 { return 0 }
+                return (size * 65536 + body.size).to_i32()
+            }
+        }
+    }
+}
+
+// Finite resources may transfer ownership to the UI thread. Grow only as
+// bytes arrive so a tiny thumbnail never touches a 2 MiB staging buffer.
+priv fn owned_resource(cancel: u64, origin: [u8], path: str, auth: [u8], mut result: Vec<u8>) -> i32
+    needs { Wire, Channel, std.sys.Clock } {
+    let limit = path_limit(path).to_u64()
+    if limit == 0 { return 0 }
+    let .Some(dest) = endpoint_address(origin, auth) else { return 0 }
+    let body = Body { limit }
+    let cue: Vec<u8> = []
+    let out: Vec<u8> = []
+    let n = exchange(dest, path, cancel, "", mut cue, mut out, mut body)
+    if n > 0 { result = std.bytes.Bytes.into_vec(move body.payload) }
+    n
+}
+
+// Positive = byte count, negative = HTTP status (-1401 for Basic challenge).
+@export("bl_resource")
+pub fn resource(cancel: u64, origin: [u8], path: [u8], auth: [u8], mut out: [u8]) -> i32 {
+    let limit = path_limit(path).to_u64()
+    if limit == 0 || out.len() < limit { return 0 }
+    let .Some(dest) = endpoint_address(origin, auth) else { return 0 }
+    let route = std.text.from_utf8_slice(path) ?? ""
+    let empty: Vec<u8> = []
+    let body = Body {}
+    provide { Wire, Channel, std.sys.Clock.Live } {
+        exchange(dest, route, cancel, "", mut empty, mut out[0..limit], mut body)
+    }
+}
+
+@export("bl_stream")
+pub fn live_stream(cancel: u64, sink: u64, events: u32, origin: [u8], station: [u8], auth: [u8]) -> i32 {
+    let .Some(dest) = destination(origin, station, auth) else { return 0 }
+    if sink == 0 { return 0 }
+    let path = if events != 0 { "/api/stations/${dest.station}/events" } else { "/${dest.station}.mp3" }
+    let body = Body { sink, events: events != 0 }
+    let cue: Vec<u8> = []
+    let out: Vec<u8> = []
+    provide { Wire, Channel, std.sys.Clock.Live } {
+        exchange(dest, path, cancel, "", mut cue, mut out, mut body)
+    }
+}

@@ -5,7 +5,7 @@ blood=${BLOOD:-"$HOME/.blood/bin/blood"}
 if [[ ! -x $blood && -z ${BLOOD:-} ]]; then blood=blood; fi
 mkdir -p build/core
 cp package.blood.in build/core/package.blood
-cp ../server/{clock,receiver}.blood ring.blood build/core/
+cp ../server/{clock,receiver,wire}.blood ring.blood ring_tests.blood build/core/
 (
     cd build/core
     "$blood" check

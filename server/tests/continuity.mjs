@@ -3,18 +3,40 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {fixture} from "../tools/local.mjs";
 
-test("BRP decoder and Web Audio render preserve continuous PCM across HTTP blocks",async t=>{
+test("BRP decoder and Web Audio render preserve continuous PCM across HTTP blocks",t=>continuity(t,false));
+test("BRP rejoins live when the first block arrives too late to play",t=>continuity(t,true));
+
+async function continuity(t,late) {
   const server=process.env.TEST_ORIGIN?{origin:process.env.TEST_ORIGIN}:await fixture();
   t.after(()=>server.close?.());
   const browser=await chromium.launch({executablePath:process.env.CHROMIUM||"/usr/bin/chromium",
     args:["--mute-audio"]});
   t.after(()=>browser.close());
   const page=await browser.newPage();
-  await page.addInitScript(()=>{
+  await page.addInitScript(delayFirst=>{
+    if (delayFirst) {
+      // Outlast even a full first read (58 × 20 ms), within the HTTP deadline.
+      const request=window.fetch;
+      window.fetch=async (...args)=>{
+        const response=await request(...args);
+        if (delayFirst && response.url.includes("/music?")) {
+          delayFirst=false;
+          await new Promise(resolve=>setTimeout(resolve,1200));
+        }
+        return response;
+      };
+    }
     const decode=AudioDecoder.prototype.decode,start=AudioBufferSourceNode.prototype.start;
     let packets=[],decoder;
     window.blocks=[];
+    window.expired=0;
     AudioDecoder.prototype.decode=function(packet){
+      // A late join can retire an entire decoder before the first start().
+      // Its packets never contributed to the next decoder's PCM.
+      if (decoder!==this && packets.length && !blocks.length) {
+        expired+=packets.length;
+        packets=[];
+      }
       decoder=this;
       packets.push(packet);
       return decode.call(this,packet);
@@ -26,11 +48,14 @@ test("BRP decoder and Web Audio render preserve continuous PCM across HTTP block
       return start.call(this,at,from,length);
     };
     window.check=async ()=>{
+      const blocks=window.blocks.slice();
       const last=blocks.at(-1),frames=Math.ceil((last.at+last.length)*48000)+128;
       const ctx=new OfflineAudioContext(1,frames,48000);
       const errors=[];
       let ref,decoded=[],position=0;
       for (const [i,b] of blocks.entries()) {
+        if (b.packets.length*960!==b.channel.length)
+          errors.push({block:i,packets:b.packets.length,frames:b.channel.length});
         if (!i || b.decoder!==blocks[i-1].decoder) {
           ref?.close();
           decoded=[];
@@ -73,10 +98,11 @@ test("BRP decoder and Web Audio render preserve continuous PCM across HTTP block
       }
       return errors;
     };
-  });
+  },late);
   await page.goto(`${server.origin}/play/after-hours`,{waitUntil:"domcontentloaded"});
   await page.click("#play");
-  await page.waitForFunction(()=>blocks.length>=8,null,{timeout:16000});
+  await page.waitForFunction(n=>blocks.length>=n,late?3:8,{timeout:22000});
+  if (late) assert.ok(await page.evaluate(()=>expired>0),"expected a stale decoder before first playback");
   const errors=await page.evaluate(()=>check());
   assert.deepEqual(errors,[]);
-});
+}

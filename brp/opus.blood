@@ -1,0 +1,34 @@
+namespace bloodlet
+
+// Keep the codec ABI out of the standalone BRP library and the web build.
+// Both native clients own aligned state for the lifetime of one connection.
+priv extern service Opus {
+    fn size(channels: i32) -> i32 = "opus_decoder_get_size"
+    fn init(@ptr mut state: [u8], rate: i32, channels: i32) -> i32 = "opus_decoder_init"
+    fn decode(@ptr mut state: [u8], @ptr packet: [u8], len: i32, @ptr mut out: [f32],
+              frames: i32, fec: i32) -> i32 = "opus_decode_float"
+}
+
+@export("bl_opus_size")
+pub fn opus_size() -> i32 needs { Opus } { Opus.size(2) }
+
+// -1 codec failure, 0 invalid response, positive interleaved sample count.
+// Never publish a partial decode. A codec error retires this connection.
+@export("bl_decode")
+pub fn decode_music(mut r: Receiver, mut state: [u8], cue: [u8], raw: [u8], mut pcm: [f32]) -> i32
+    needs { Opus } {
+    let size = Opus.size(2)
+    if size <= 0 || state.len() != size.to_u64() { return -1 }
+    let action = reserve_block(mut r, cue, raw.len())
+    if action == 0 { return 0 }
+    let count = raw.len() / 400
+    if pcm.len() < count * 1920 { return -1 }
+    if action == 2 && Opus.init(mut state, 48000, 2) != 0 { return -1 }
+    for i in 0..count {
+        let packet = raw[i * 400..(i + 1) * 400]
+        if Opus.decode(mut state, packet, 400, mut pcm[i * 1920..(i + 1) * 1920], 960, 0) != 960 {
+            return -1
+        }
+    }
+    (count * 1920).to_i32()
+}

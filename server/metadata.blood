@@ -1,0 +1,309 @@
+namespace bloodlet
+
+// Only these station fields cross into the UI. Reconstruct the local stream
+// path from a validated station ID, even when the response offers a URL.
+@derive(std.Json)
+priv struct Listing {
+    priv id: str
+    priv name: str
+    priv brp: bool
+    priv stream: str
+}
+
+priv fn slug(name: str, max: u64) -> bool {
+    if name.is_empty() || name.len() > max { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 97 && b <= 122 { continue }
+        if i == 0 || (b != 45 && (b < 48 || b > 57)) { return false }
+    }
+    true
+}
+
+priv fn listing_rows(bytes: [u8], brp_only: bool) -> Option<Vec<Listing>> fails { std.json.Bad } {
+    let rows = std.json.Cursor.new(bytes)
+    let ids = std.BTreeSet.new<str>()
+    let items: Vec<Listing> = []
+    let empty = true
+    while true {
+        let row = match rows.next_elem()? {
+            .Some(value) => value,
+            .None => break,
+        }
+        empty = false
+        let id = row.str_or("id", "") ?? ""
+        if !slug(id, 128) { continue }
+        let brp = row.bool_or("brp", false) ?? false
+        if (brp_only && !brp) || !ids.insert(id.clone()) { continue }
+        let name = row.str_or("name", id) ?? id.clone()
+        let stream = "/$id.mp3"
+        items.push(Listing { id, name, brp, stream })
+    }
+    if !empty && !brp_only && items.is_empty() { return .None }
+    .Some(items)
+}
+
+// Negative result requests a larger output buffer. Zero rejects the input.
+priv fn write_projection(text: str, mut out: [u8]) -> i32 {
+    if text.len() > out.len() { return -text.len().to_i32() }
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    text.len().to_i32()
+}
+
+@export("bl_directory")
+pub fn directory(bytes: [u8], brp_only: u32, mut out: [u8]) -> i32 {
+    if bytes.len() > 524288 || !document(bytes) { return 0 }
+    let .Some(rows) = listing_rows(bytes, brp_only != 0) ?? .None else { return 0 }
+    write_projection(std.json.encode(rows), mut out)
+}
+
+@derive(std.Json)
+priv struct Song {
+    priv id: str
+    priv title: str
+    priv artist: str
+    priv album: str
+    priv artwork: str
+    priv waveform: str
+    priv index: u64
+    priv duration: u64
+    priv peaks: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct Occurrence { priv start: u64, priv end: u64, priv track: Song }
+
+@derive(std.Json)
+priv struct Schedule {
+    priv station: str
+    priv tick: u64
+    priv start: u64
+    priv end: u64
+    priv track: Song
+    priv upcoming: Vec<Occurrence>
+    priv recent: Vec<Occurrence>
+    priv covers: Vec<str>
+    priv levels: Vec<f64>
+}
+
+// Keep measured RMS ahead of legacy demo peaks. Only the current record
+// needs the expanded values. No decoder or drawing code runs on feed input.
+priv fn waveform_levels(song: Song) -> Vec<f64> {
+    let bytes = std.enc.base64_decode_vec(song.waveform, .Standard) ?? []
+    if bytes.len() == 144 {
+        let bins = Vec.with_capacity<f64>(144)
+        for b in bytes { bins.push(b.to_f64()) }
+        return bins
+    }
+    let bins: Vec<f64> = []
+    let peak = 255.0f64
+    for level in song.peaks { if level > peak { peak = level } }
+    for level in song.peaks { bins.push(std.num.clamp(level / peak * 255.0, 0.0, 255.0)) }
+    bins
+}
+
+// Only permit an authenticated fetch below this station's artwork route.
+priv fn artwork_path(id: str, path: str) -> bool {
+    let prefix = "/api/stations/$id/art/"
+    if !path.starts_with(prefix) || path.len() == prefix.len() { return false }
+    for i in prefix.len()..path.len() {
+        let b = path.byte(i)
+        if b != 95 && !token_char(b) { return false }
+    }
+    true
+}
+
+priv fn occurrence(row: std.json.Cursor, id: str, mut covers: Vec<str>) -> Occurrence fails { std.json.Bad } {
+    let info = row.field("track")?
+    let start = row.u64_or("start", 0)?
+    let end = row.u64_or("end", 0)?
+    let art = info.str_or("artwork", "") ?? ""
+    if !artwork_path(id, art) {
+        art = ""
+    } else if !covers.contains(art) {
+        covers.push(art.clone())
+    }
+    let waveform = info.str_or("waveform", "") ?? ""
+    if waveform.len() != 192 || (std.enc.base64_decode_vec(waveform, .Standard) ?? []).len() != 144 {
+        waveform = ""
+    }
+    let peaks = try { info.field("peaks")?.decode<Vec<f64>>()? } catch { std.json.Bad { .. } => [] }
+    if peaks.len() > 144 { peaks.clear() }
+    let track = Song {
+        id: info.str_or("id", "")?, title: info.str_or("title", "")?,
+        artist: info.str_or("artist", "") ?? "", album: info.str_or("album", "") ?? "",
+        artwork: art, waveform, peaks, index: info.u64_or("index", 0)?,
+        duration: info.u64_or("duration", if end >= start { end - start } else { 0 })?,
+    }
+    Occurrence { start, end, track }
+}
+
+priv fn adjacent_plays(root: std.json.Cursor, key: str, id: str,
+                  mut covers: Vec<str>) -> Vec<Occurrence> fails { std.json.Bad } {
+    let items: Vec<Occurrence> = []
+    let rows = match root.opt_field(key)? {
+        .Some(value) => value,
+        .None => return items,
+    }
+    while items.len() < 3 {
+        let row = match rows.next_elem()? {
+            .Some(value) => value,
+            .None => break,
+        }
+        let play = occurrence(row, id, mut covers)?
+        if play.start > 9007199254740991 || play.end > 9007199254740991 { return [] }
+        items.push(play)
+    }
+    items
+}
+
+priv fn read_schedule(bytes: [u8], expected: str, last: u64) -> Option<Schedule> fails { std.json.Bad } {
+    let row = std.json.Cursor.new(bytes)
+    let id = row.field("station")?.as_str()?
+    if !slug(id, 128) || id != expected { return .None }
+    let tick = row.u64_or("tick", 0)?
+    if tick < last || tick > 9007199254740991 { return .None }
+    let covers: Vec<str> = []
+    let current = occurrence(row, id, mut covers)?
+    // Older metadata-only feeds may omit the clock. Never trust a partial
+    // interval to advance the player when a clock was supplied.
+    if current.start > 9007199254740991 || current.end > 9007199254740991 ||
+        (tick != 0 && (tick < current.start || tick >= current.end)) { return .None }
+    let upcoming = adjacent_plays(row, "upcoming", id, mut covers)?
+    let recent = adjacent_plays(row, "recent", id, mut covers)?
+    .Some(Schedule {
+        station: id, tick, start: current.start, end: current.end, track: current.track,
+        upcoming, recent, covers, levels: waveform_levels(current.track),
+    })
+}
+
+priv fn schedule_text(bytes: [u8], expected: str, last: u64) -> str fails { std.json.Bad } {
+    let .Some(row) = read_schedule(bytes, expected, last)? else { return "" }
+    std.json.encode(row)
+}
+
+@derive(std.Json)
+priv struct MediaLabel {
+    priv station: str
+    priv title: str = ""
+    priv artist: str = ""
+    priv subtitle: str = ""
+}
+
+priv fn media_label(mut label: MediaLabel) {
+    if label.title.is_empty() { label.title = label.station.clone() }
+    label.subtitle = if label.artist.trim().is_empty() || label.artist == label.station {
+        label.station.clone()
+    } else { "${label.artist} · ${label.station}" }
+}
+
+// Desktop and browser expose station as the album; the phone notification
+// has just two lines, so combine artist and station without repeating either.
+@export("bl_media")
+pub fn media_json(bytes: [u8], mut out: [u8]) -> i32 {
+    let label = try { std.json.decode_bytes<MediaLabel>(bytes)? } catch { std.json.Bad { .. } => return 0 }
+    media_label(mut label)
+    write_projection(std.json.encode(label), mut out)
+}
+
+@derive(std.Json)
+priv struct CoverCache {
+    priv wanted: Vec<str>
+    priv ready: Vec<str>
+    priv pending: Vec<str>
+    priv failed: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct CoverChanges {
+    priv remove: Vec<str> = []
+    priv cancel: Vec<str> = []
+    priv fetch: Vec<str> = []
+    priv forget: Vec<str> = []
+}
+
+// Reconcile only the main player. Sidebar thumbnails have their own budget.
+// The schedule lists current, upcoming, then recent. Limit simultaneous
+// transfers, reusing pending work as a queued recording becomes current.
+// Failed images wait for a fresh feed event instead of spinning on completion.
+priv fn reconcile_covers(c: CoverCache) -> CoverChanges {
+    let changes = CoverChanges {}
+    for path in c.ready { if !c.wanted.contains(path) { changes.remove.push(path.clone()) } }
+    for path in c.pending { if !c.wanted.contains(path) { changes.cancel.push(path.clone()) } }
+    for path in c.failed { if !c.wanted.contains(path) { changes.forget.push(path.clone()) } }
+    let active = c.pending.len() - changes.cancel.len()
+    for path in c.wanted {
+        if active + changes.fetch.len() >= 3 { break }
+        if !c.ready.contains(path) && !c.pending.contains(path) &&
+            !c.failed.contains(path) && !changes.fetch.contains(path) {
+            changes.fetch.push(path.clone())
+        }
+    }
+    changes
+}
+
+@export("bl_covers")
+pub fn cover_changes(bytes: [u8], mut out: [u8]) -> i32 {
+    let cache = try { std.json.decode_bytes<CoverCache>(bytes)? } catch { std.json.Bad { .. } => return 0 }
+    if cache.wanted.len() > 7 || cache.ready.len() > 7 || cache.pending.len() > 7 || cache.failed.len() > 7 { return 0 }
+    write_projection(std.json.encode(reconcile_covers(cache)), mut out)
+}
+
+test "a preview keeps shared covers and cancels abandoned loads" {
+    let changes = reconcile_covers(CoverCache {
+        wanted: ["b", "c", "d", "d"], ready: ["a", "b"], pending: ["c", "e"],
+    })
+    assert changes.remove == ["a"] && changes.cancel == ["e"] && changes.fetch == ["d"]
+}
+
+test "failed covers do not starve queued records or trigger a retry loop" {
+    let cache = CoverCache { wanted: ["a", "b", "c", "d", "e"], ready: [], pending: [] }
+    assert reconcile_covers(cache).fetch == ["a", "b", "c"]
+    cache.pending = ["b", "c", "old"]
+    cache.failed = ["a", "gone"]
+    let next = reconcile_covers(cache)
+    assert next.cancel == ["old"] && next.fetch == ["d"] && next.forget == ["gone"]
+    cache.pending = ["b", "c", "d"]
+    assert reconcile_covers(cache).fetch.is_empty()
+}
+
+test "media keys show the station while waiting for tags and prefer measured samples" {
+    let label = MediaLabel { station: "South", artist: "South" }
+    media_label(mut label)
+    assert label.title == "South" && label.subtitle == "South"
+    label.artist = "Zoë"
+    media_label(mut label)
+    assert label.subtitle == "Zoë · South"
+    let covers: Vec<str> = []
+    let song = occurrence(std.json.Cursor.new(r#"{"track":{"peaks":[1,2,3]}}"#), "one", mut covers)?.track
+    assert waveform_levels(song).len() == 3
+    song.waveform = std.enc.base64_str([91u8; 144], .Standard)
+    assert waveform_levels(song)[143] == 91.0
+}
+
+@export("bl_schedule_json")
+pub fn schedule_json(bytes: [u8], station: [u8], last: u64, mut out: [u8]) -> i32 {
+    if bytes.len() > 262144 || station.len() > 128 || !document(bytes) { return 0 }
+    let id = std.text.from_utf8_slice(station) ?? ""
+    let text = schedule_text(bytes, id, last) ?? ""
+    write_projection(text, mut out)
+}
+
+test "directory deduplicates after transport filtering and discards remote paths" {
+    let input = r#"[{"id":"a","stream":"https://example.org/"},{"id":"a","brp":true},{"id":"../x","brp":true},{"id":"b"}]"#
+    let all = listing_rows(input, false)? ?? []
+    assert all.len() == 2 && !all[0].brp && all[0].stream == "/a.mp3"
+    let only = listing_rows(input, true)? ?? []
+    assert only.len() == 1 && only[0].id == "a" && only[0].brp
+}
+
+test "schedule projects three neighbors and deduplicates same-station covers" {
+    let play = r#"{"start":10,"end":20,"track":{"artwork":"/api/stations/one/art/abc_1"}}"#
+    let text = r#"{"station":"one","start":1,"end":10,"tick":9,"track":{"title":"Hi","artwork":"/api/stations/two/art/x"},"upcoming":[X,X,X,X]}"#.replace("X", play)
+    let view = std.json.decode<Schedule>(schedule_text(text, "one", 9)?)?
+    assert view.track.artwork == "" && view.covers.len() == 1
+    assert view.upcoming.len() == 3 && view.recent.is_empty()
+    assert schedule_text(text, "one", 10)?.is_empty()
+    assert schedule_text(text, "two", 0)?.is_empty()
+    assert !artwork_path("one", "/api/stations/one/art/../x")
+}

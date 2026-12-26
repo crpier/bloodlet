@@ -1,0 +1,33 @@
+namespace bloodlet
+
+// Use the original secret-tool attributes, including the canonical origin.
+// The worker owns all four strings and the attribute table until return.
+priv extern service Secrets {
+    fn insert(table: u64, key: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "g_hash_table_insert"
+    fn store(schema: u64, table: u64, collection: u64, label: std.ffi.CStr, secret: std.ffi.CStr,
+             cancel: u64, error: u64) -> i32 = "secret_password_storev_sync"
+    fn lookup(schema: u64, table: u64, cancel: u64, error: u64) -> Option<std.ffi.CStr> = "secret_password_lookupv_sync"
+    fn clear(schema: u64, table: u64, cancel: u64, error: u64) -> i32 = "secret_password_clearv_sync"
+    fn free(secret: std.ffi.CStr) = "secret_password_free"
+}
+
+@export("bl_secret")
+pub fn secret(operation: u32, table: u64, cancel: u64, origin: std.ffi.CStr, username: std.ffi.CStr,
+              password: std.ffi.CStr, mut out: [u8]) -> i32 {
+    if table == 0 || origin.len() == 0 || username.len() == 0 { return 0 }
+    provide { Secrets } {
+        if Secrets.insert(table, c"application", c"bloodlet") == 0 ||
+            Secrets.insert(table, c"server", origin) == 0 ||
+            Secrets.insert(table, c"username", username) == 0 { return 0 }
+        if operation == 2 { return Secrets.clear(0, table, cancel, 0) }
+        if operation == 1 && password.len() != 0 {
+            return Secrets.store(0, table, 0, c"Bloodlet", password, cancel, 0)
+        }
+        if operation != 0 { return 0 }
+        let .Some(value) = Secrets.lookup(0, table, cancel, 0) else { return 0 }
+        defer Secrets.free(value)
+        if value.len() > out.len() { return 0 }
+        let text = value.to_str() ?? return 0
+        write_projection(text, mut out)
+    }
+}

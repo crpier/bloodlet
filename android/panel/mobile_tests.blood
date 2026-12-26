@@ -1,0 +1,80 @@
+namespace directory
+
+test "the mobile drop activates only the station in the presented frame" {
+    let m = Player { state: Display { generation: 1, playing: true } }
+    let scene = ui.Scene.new<Input>(390.0, 770.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    let id = ui.key("radio").child("player").child("body").child("now").child("control").child("drop")
+    scene.input_with(mut m, .Activate { id }, draw, on)
+    assert m.tapped
+    m.tapped = false
+    m.state.generation = 2
+    scene.input_with(mut m, .Activate { id }, draw, on)
+    assert !m.tapped
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Activate { id }, draw, on)
+    assert m.tapped
+}
+
+test "an empty station update clears album details, clock and cover keys" {
+    let m = std.json.decode<Display>(r#"{"generation":1,"playing":true,"data":{"start":48000,"end":96000,"track":{"album":"A"},"covers":["one"]}}"#)?
+    assert m.data.track.album == "A" && m.data.end == 96000 && m.data.covers.len() == 1
+    m = std.json.decode<Display>(r#"{"generation":2,"playing":false,"data":{}}"#)?
+    assert m.data.track.album.is_empty() && m.data.end == 0 && m.data.covers.is_empty()
+}
+
+test "login rejects old IME submissions and a masked Unicode password stays out of the label" {
+    let m = Player { state: Display { generation: 1, playing: false, page: "login" } }
+    let id = field_id("password")
+    let bytes = [0u8; 16]
+    for i in 0..8 { bytes[i] = (id.bits >> (8*i)).to_u8() }
+    m.form.password.set("é🌍", 6, 6)
+    assert m.form.password.display() == "••"
+    let ev = ui.engine.HostEvent { kind: ui.android.EV_SUBMIT, mods: 0, a: 0, b: 0, t_ns: 1 }
+    edit(mut m, ev, bytes)
+    assert m.action == 0
+    bytes[8] = 1
+    edit(mut m, ev, bytes)
+    assert m.action == 2
+    apply_input(mut m, .Reveal)
+    assert m.form.password.display() == "é🌍"
+    apply_input(mut m, .Remember(false))
+    assert !m.form.remember
+}
+
+test "a small phone has working login controls and an optional account action" {
+    let m = Player { state: Display { generation: 1, playing: false, page: "login" } }
+    let scene = ui.Scene.new<Input>(320.0, 670.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    let form = ui.key("form")
+    scene.input_with(mut m, .Activate { id: form.child("pass").child("reveal") }, draw, on)
+    assert m.form.password.keyboard is .Text
+    scene.input_with(mut m, .Activate { id: form.child("save").child("action") }, draw, on)
+    assert !m.form.remember
+    scene.input_with(mut m, .Activate { id: form.child("submit") }, draw, on)
+    assert m.action == 2
+    m.state = Display { generation: 2, playing: false, page: "account", guest: true, optional: true }
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Activate { id: form.child("login") }, draw, on)
+    assert m.action == 3
+    scene.input_with(mut m, .Activate { id: form.child("leave") }, draw, on)
+    assert m.action == 5
+}
+
+test "station rows send absolute handles after the preload window scrolls" {
+    let m = Player { state: Display { generation: 1, playing: false, page: "stations",
+        first: 2, total: 16, rows: [StationRow { name: "Third" }, StationRow { name: "Fourth" }] } }
+    let scene = ui.Scene.new<Input>(350.0, 700.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    let id = ui.key("drawer").child("rows").child("station-4").child("select")
+    scene.input_with(mut m, .Activate { id }, draw, on)
+    assert m.action == 10 && m.value == 4 && !m.tapped
+}

@@ -1,0 +1,97 @@
+namespace bloodlet
+
+// QSettings' INI string subset for the six listener keys. Decode once on
+// startup; keep secrets in the keyring and write a fresh allowlist on save.
+priv struct Preferences {
+    priv server: str = ""
+    priv username: str = ""
+    priv last: str = ""
+    priv remember: bool = false
+    priv volume: u32 = 65
+    priv unmuted: u32 = 65
+}
+
+priv fn ini_value(raw: str) -> str {
+    let s = raw.trim()
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b == 34 {
+            quoted = !quoted
+            continue
+        }
+        if !quoted && b == 59 { break }
+        if b == 92 {
+            if i == s.len() { return "" }
+            b = s.byte(i)
+            i += 1
+            match b {
+                110 => b = 10, 114 => b = 13, 116 => b = 9,
+                34 | 92 => {},
+                _ => return "",
+            }
+        }
+        if b == 0 { return "" }
+        out.push_byte(b)
+    }
+    if quoted { return "" }
+    let value = out.to_str() ?? ""
+    if value.starts_with("@@") { return value[1..value.len()].clone() }
+    value
+}
+
+priv fn ini_string(value: str) -> str {
+    let s = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+        .replace("\r", "\\r").replace("\t", "\\t")
+    if s.starts_with("@") { s = "@$s" }
+    if s.contains(";") || s.contains(",") || s.contains("=") || s.trim() != s { return "\"$s\"" }
+    s
+}
+
+priv fn preferences(source: str) -> Preferences {
+    let p = Preferences {}
+    let general = true
+    for line in source.lines() {
+        let row = line.trim()
+        if row.starts_with("[") {
+            general = row == "[General]"
+            continue
+        }
+        if !general { continue }
+        let pos = row.find("=") ?? 0u64
+        if pos == 0 { continue }
+        let value = ini_value(row[pos + 1..row.len()])
+        match row[0..pos].trim() {
+            "server" => p.server = value.clone(),
+            "username" => p.username = value.clone(),
+            "lastStation" => p.last = value.clone(),
+            "remember" => p.remember = value == "true" || value == "1",
+            "volume" => p.volume = std.num.min(std.num.parse_u64(value) ?? 65, 100u64).to_u32(),
+            "unmuted" => p.unmuted = std.num.min(std.num.parse_u64(value) ?? 65, 100u64).to_u32(),
+            _ => {},
+        }
+    }
+    p
+}
+
+priv fn settings_text(p: Preferences) -> str {
+    let source = "[General]\nvolume=${p.volume}\nunmuted=${p.unmuted}\nremember=${p.remember}\n"
+    if !p.server.is_empty() { source.push("server=${ini_string(p.server)}\n") }
+    if !p.username.is_empty() { source.push("username=${ini_string(p.username)}\n") }
+    if !p.last.is_empty() { source.push("lastStation=${ini_string(p.last)}\n") }
+    source
+}
+
+test "legacy INI preserves the listener across restarts without carrying extra keys" {
+    let p = preferences("[General]\nserver=https://example.org\nusername=\"@@a,b\"\nremember=true\nlastStation=jazz\nvolume=0\nunmuted=42\npassword=no\n[Other]\nvolume=91")
+    assert p.username == "@a,b" && p.remember && p.last == "jazz"
+    assert p.volume == 0 && p.unmuted == 42 && !settings_text(p).contains("password")
+    for name in [" A;B ", "é\\\"𐀀", "foo\nremember=false", "@test", "a,b"] {
+        p.username = name.clone()
+        let copy = preferences(settings_text(p))
+        assert copy.username == name && copy.remember && copy.server == p.server
+    }
+}

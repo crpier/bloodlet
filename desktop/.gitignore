@@ -2,6 +2,7 @@
 /build-*/
 /.cache/
 /.local/
+.blood/
 .env*
 *.env
 *.ini

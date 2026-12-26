@@ -1,0 +1,214 @@
+namespace bloodlet
+
+// Hydrate existing station cards without replacing focused links or
+// restarting image requests. One local deadline per card, one browser
+// timer for the entire directory. Refresh at most three cards at once.
+@derive(std.Json)
+priv struct GridSeed {
+    priv id: str
+    priv name: str
+    priv refresh: u64
+    priv title: str = ""
+    priv artist: str = ""
+    priv album: str = ""
+    priv artwork: str = ""
+}
+
+priv struct GridCard {
+    priv preview: Option<WebTrack> = .None
+    priv id: str
+    priv name: str
+    priv deadline: f64
+    priv serial: u32 = 0
+    priv tick: u64 = 0
+    priv online: bool = true
+}
+
+priv struct Grid {
+    priv cards: Vec<GridCard> = []
+    priv positions: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    priv active: u32 = 0
+    priv sequence: u32 = 0
+    priv output: str = ""
+}
+
+@derive(std.Json)
+priv struct GridRequest {
+    priv index: u64
+    priv serial: u32
+    priv path: str
+}
+
+@derive(std.Json)
+priv struct GridUpdate {
+    priv index: u64
+    priv title: str
+    priv artist: str
+    priv track: WebTrack
+    priv sleeve: Sleeve
+}
+
+@derive(std.Json)
+priv struct GridEffects {
+    priv wait: u32 = 0
+    priv jobs: Vec<GridRequest> = []
+    priv update: Option<GridUpdate> = .None
+}
+
+priv fn initial_grid(bytes: [u8], received: f64) -> Option<Grid> {
+    if bytes.len() > 4194304 { return .None }
+    let rows = std.json.decode_bytes<Vec<GridSeed>>(bytes) ?? return .None
+    let grid = Grid {}
+    for row in rows {
+        if !slug(row.id, 128) || grid.positions.contains(row.id) { return .None }
+        grid.positions.insert(row.id.clone(), grid.cards.len())
+        let path = if artwork_path(row.id, row.artwork) { row.artwork.clone() } else { "" }
+        let seed = Song { id: "", title: row.title.clone(), artist: row.artist.clone(), album: row.album.clone(),
+            artwork: path, waveform: "", index: 0, duration: 0, peaks: [] }
+        grid.cards.push(GridCard {
+            id: row.id.clone(), name: row.name.clone(),
+            preview: .Some(web_track(seed)),
+            deadline: received + std.num.min(row.refresh, 2147483647u64).to_f64(),
+        })
+    }
+    .Some(grid)
+}
+
+priv fn grid_result(mut card: GridCard, index: u64, now: f64, bytes: [u8]) -> GridUpdate {
+    card.serial = 0
+    if browser_record(bytes, card.id, card.tick) is .Some(data) {
+        card.online = true
+        card.tick = data.tick
+        card.deadline = now + data.refresh.to_f64()
+        card.preview = .Some(data.track.clone())
+        return GridUpdate { index, title: data.track.title.clone(), artist: data.track.artist.clone(),
+            sleeve: sleeve(data.track), track: data.track }
+    }
+    card.online = false
+    card.preview = .None
+    card.deadline = now + 15000.0
+    let offline = Song { id: "", title: card.name.clone(), artist: "Offline", album: "",
+        artwork: "", waveform: "", index: 0, duration: 0, peaks: [] }
+    let track = web_track(offline)
+    GridUpdate { index, title: "Offline", artist: "", sleeve: sleeve(track), track }
+}
+
+@export("bl_grid_styles")
+pub fn grid_styles(handle: u64) -> u32 {
+    let .Some(grid) = std.hot.try_box_take<Grid>(handle) else { return 0 }
+    defer std.hot.box_put<Grid>(handle, move grid)
+    let styles: Vec<Sleeve> = []
+    for card in grid.cards {
+        let .Some(track) = card.preview else { return 0 }
+        let style = sleeve(track)
+        style.artwork = ""
+        styles.push(style)
+    }
+    grid.output = std.json.encode(styles)
+    grid.output.len().to_u32()
+}
+
+@overflow(wrap)
+priv fn grid_step(mut grid: Grid, visible: bool, now: f64, index: u64, serial: u32, bytes: [u8]) -> GridEffects {
+    let effects = GridEffects {}
+    if serial != 0 && index < grid.cards.len() && serial == grid.cards[index].serial {
+        grid.active -= 1
+        effects.update = .Some(grid_result(mut grid.cards[index], index, now, bytes))
+    }
+    // Let requests that were already issued finish while browsing the
+    // player. No timer is needed when hidden or all slots are occupied.
+    if !visible { return effects }
+    for i in 0..grid.cards.len() {
+        if grid.active == 3 { break }
+        if grid.cards[i].serial != 0 || grid.cards[i].deadline > now { continue }
+        grid.sequence += 1
+        if grid.sequence == 0 { grid.sequence = 1 }
+        grid.cards[i].serial = grid.sequence
+        grid.active += 1
+        effects.jobs.push(GridRequest {
+            index: i, serial: grid.sequence, path: "/api/stations/${grid.cards[i].id}/now",
+        })
+    }
+    if grid.active < 3 {
+        for card in grid.cards {
+            if card.serial != 0 { continue }
+            let delay = std.num.clamp(std.f64.ceil(card.deadline - now), 1.0, 2147483647.0).to_u32()
+            if effects.wait == 0 || delay < effects.wait { effects.wait = delay }
+        }
+    }
+    effects
+}
+
+@export("bl_grid_mount")
+pub fn grid_mount(bytes: [u8], received: f64) -> u64 {
+    let .Some(grid) = initial_grid(bytes, received) else { return 0 }
+    std.hot.box_new<Grid>(move grid)
+}
+
+@export("bl_grid_preview")
+pub fn grid_preview(handle: u64, bytes: [u8], now: f64) -> i32 {
+    let id = std.text.from_utf8_slice(bytes) ?? return -1
+    let .Some(grid) = std.hot.try_box_take<Grid>(handle) else { return -1 }
+    let index = -1i32
+    if grid.positions.get_cloned(id) is .Some(i) {
+        let card = grid.cards[i]
+        if card.online && card.deadline > now { index = i.to_i32() }
+    }
+    std.hot.box_put<Grid>(handle, move grid)
+    index
+}
+
+@export("bl_grid_step")
+pub fn grid_event(handle: u64, visible: u32, now: f64, index: u32, serial: u32, bytes: [u8]) -> u32 {
+    let .Some(grid) = std.hot.try_box_take<Grid>(handle) else { return 0 }
+    let result = grid_step(mut grid, visible != 0, now, index.to_u64(), serial, bytes)
+    grid.output = std.json.encode(result)
+    let size = grid.output.len().to_u32()
+    std.hot.box_put<Grid>(handle, move grid)
+    size
+}
+
+@export("bl_grid_take")
+pub fn grid_take(handle: u64, mut out: [u8]) -> i32 {
+    let .Some(grid) = std.hot.try_box_take<Grid>(handle) else { return 0 }
+    let size = write_projection(grid.output, mut out)
+    grid.output = ""
+    std.hot.box_put<Grid>(handle, move grid)
+    size
+}
+
+test "remote station IDs preserve listing positions and duplicate seeds are rejected" {
+    let rows: Vec<GridSeed> = []
+    for i in 0..512 {
+        rows.push(GridSeed { id: "station-${512 - i}", name: "Radio", refresh: 100 })
+    }
+    let .Some(grid) = initial_grid(std.json.encode(rows), 0.0) else {
+        assert false
+        return
+    }
+    for i in 0..rows.len() {
+        assert grid.positions.get_cloned(rows[i].id) == .Some(i)
+    }
+    rows.push(GridSeed { id: "station-512", name: "Duplicate", refresh: 100 })
+    assert initial_grid(std.json.encode(rows), 0.0).is_none()
+}
+
+test "directory coalesces deadlines, pauses while hidden and rejects stale results" {
+    let seed = r#"[{"id":"a","name":"A","refresh":8},{"id":"b","name":"B","refresh":7},
+        {"id":"c","name":"C","refresh":8},{"id":"d","name":"D","refresh":8}]"#
+    let .Some(grid) = initial_grid(seed, 100.0) else {
+        assert false
+        return
+    }
+    assert grid_step(mut grid, true, 104.0, 0, 0, "").wait == 3
+    let load = grid_step(mut grid, true, 110.0, 0, 0, "")
+    assert load.jobs.len() == 3 && load.wait == 0
+    let first = load.jobs[0].serial
+    let data = r#"{"station":"a","tick":1,"start":1,"end":48001,"track":{"title":"First"}}"#
+    let ready = grid_step(mut grid, false, 120.0, 0, first, data)
+    assert ready.jobs.is_empty() && ready.wait == 0 && grid.cards[0].deadline == 1220.0
+    let late = grid_step(mut grid, true, 121.0, 0, first, "")
+    assert late.update.is_none() && late.jobs[0].path == "/api/stations/d/now"
+    let offline = grid_step(mut grid, true, 122.0, 3, late.jobs[0].serial, data)
+    assert !grid.cards[3].online && offline.wait == 1098 && grid.active == 2
+}

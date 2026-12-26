@@ -1,0 +1,130 @@
+namespace bloodlet
+
+// Each output row is [track handle, start, exclusive end]. Handles below
+// n refer to the current program; the rest index retained occurrences.
+// The Worker keeps all R2 keys and descriptive metadata in the catalog.
+@derive(Copy)
+priv struct Span { priv handle: u64, priv start: u64, priv end: u64 }
+
+@derive(Copy)
+priv struct Timeline {
+    priv epoch: u64
+    priv randomized: u32
+    priv seed: u64
+    priv n: u64
+}
+
+// The host keeps one cycle per station. The first cache word is the
+// one-based cycle number; zero invalidates the order and end points.
+priv fn locate(t: Timeline, program: [u64], mut cache: [u64], tick: u64) -> Span fails { InvalidConfig } {
+    let period = program[0]
+    let origin = cycle_start(tick, t.epoch, period)
+    let number = if t.randomized == 0 { 0u64 } else { (origin - t.epoch) / period }
+    if cache[0] != number + 1 {
+        cache[0] = 0
+        let length = cache.len()
+        if rotate(program, t.randomized, t.seed, number, mut cache[1..length]) == 0 {
+            fail InvalidConfig { message: "Invalid cycle" }
+        }
+        cache[0] = number + 1
+    }
+    let ends = cache[1 + t.n..cache.len()]
+    let pos = track_position(tick - origin, ends)
+    if pos >= t.n || cache[1 + pos] >= t.n { fail InvalidConfig { message: "Invalid track" } }
+    let start = if pos == 0 { origin } else { origin + ends[pos - 1] }
+    Span { handle: cache[1 + pos], start, end: origin + ends[pos] }
+}
+
+// Search retained plays newest first. Gaps during an offline period are
+// skipped for history, but a live query must match an actual occurrence.
+priv fn retained(prior: [u64], n: u64, tick: u64, history: bool) -> Option<Span> {
+    let lo = 0u64
+    let hi = prior.len() / 2
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if prior[2 * mid] > tick { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == prior.len() / 2 { return .None }
+    let start = prior[2 * lo]
+    let end = prior[2 * lo + 1]
+    if end <= start || (!history && end <= tick) { return .None }
+    .Some(Span { handle: n + lo, start, end })
+}
+
+// Forward queries include the occurrence at cursor. History starts just
+// before cursor. When editing a running station every promised sample must
+// survive the cut, even if those plays exceed the configured history count.
+pub fn timeline_window(program: [u64], prior: [u64], mut cache: [u64], epoch: u64,
+                       randomized: u32, seed: u64, cursor: u64, backwards: u32,
+                       count: u32, retain_after: u64, mut out: [u64]) -> i32 {
+    if program.len() < 2 || (program.len() - 2) % 3 != 0 || prior.len() % 2 != 0 ||
+        cursor > 9007199254740991 || epoch > 9007199254740991 { return -1 }
+    let n = (program.len() - 2) / 3
+    if cache.len() != 1 + 2 * n || (n == 0) != (program[0] == 0) { return -1 }
+    let t = Timeline { epoch, randomized, seed, n }
+    let at = cursor
+    let remaining = count
+    let used = 0u64
+    while remaining > 0 {
+        if backwards != 0 && at == 0 { break }
+        let tick = if backwards == 0 { at } else { at - 1 }
+        let play = if tick >= epoch && n != 0 {
+            try { locate(t, program, mut cache, tick)? } catch { InvalidConfig { .. } => return -1 }
+        } else {
+            match retained(prior, n, tick, backwards != 0) {
+                .Some(row) => row,
+                .None => break,
+            }
+        }
+        if used + 3 > out.len() { return -2 }
+        out[used] = play.handle
+        out[used + 1] = play.start
+        if backwards != 0 {
+            if play.start >= at { return -1 }
+            let end = std.num.min(play.end, at)
+            out[used + 2] = end
+            if end <= retain_after { remaining -= 1 }
+            at = play.start
+        } else {
+            if play.end <= at { return -1 }
+            out[used + 2] = play.end
+            remaining -= 1
+            at = play.end
+        }
+        used += 3
+    }
+    (used / 3).to_i32()
+}
+
+test "a schedule crosses edits, skips gaps in history and preserves partially committed tracks" {
+    let program = [0u64; 8]
+    assert build_program([RotationTrack { duration: 10 }, RotationTrack { duration: 20 }], false, mut program) == 1
+    let prior = [80u64, 100, 50, 70]
+    let cache = [0u64; 5]
+    let rows = [0u64; 15]
+    assert timeline_window(program, prior, mut cache, 100, 0, 0, 90, 0, 4, 0, mut rows) == 4
+    assert rows[0] == 2 && rows[1] == 80 && rows[2] == 100
+    assert rows[3] == 0 && rows[4] == 100 && rows[5] == 110
+    assert rows[9] == 0 && rows[10] == 130 && rows[11] == 140
+    assert timeline_window(program, prior, mut cache, 100, 0, 0, 75, 0, 1, 0, mut rows) == 0
+    assert timeline_window(program, prior, mut cache, 100, 0, 0, 125, 1, 2, 101, mut rows) == 4
+    assert rows[0] == 1 && rows[1] == 110 && rows[2] == 125
+    assert rows[9] == 3 && rows[10] == 50 && rows[11] == 70
+    assert timeline_window(program, prior, mut cache, 100, 0, 0, 125, 1, 2, 125, mut rows) == 2
+}
+
+test "shuffled history is the reverse of a forward scan across cycle boundaries" {
+    let program = [0u64; 11]
+    let tracks: Vec<RotationTrack> = [RotationTrack { duration: 10 }, RotationTrack { duration: 20 }, RotationTrack { duration: 15 }]
+    assert build_program(tracks, false, mut program) == 1
+    let cache = [0u64; 7]
+    let epoch = 85000000000000u64
+    let forward = [0u64; 90]
+    let backward = [0u64; 90]
+    let prior: Vec<u64> = []
+    assert timeline_window(program, prior, mut cache, epoch, 1, 42, epoch, 0, 30, 0, mut forward) == 30
+    assert timeline_window(program, prior, mut cache, epoch, 1, 42, epoch + 450, 1, 40, epoch + 450, mut backward) == 30
+    for i in 0..30 {
+        for j in 0..3 { assert forward[3 * i + j] == backward[3 * (29 - i) + j] }
+    }
+}
