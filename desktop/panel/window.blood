@@ -143,7 +143,10 @@ priv fn deck(mut v: ui.View<Input>, m: Model) {
         }
         v.rect("gap", ui.Box { w: .Fill })
         ui.kit.slider(mut v, "volume", a.tr("Adjust volume"), s.volume.to_f32(),
-            ui.kit.SliderSpec { max: 100.0, step: 1.0, width: if width < 540.0 { 120.0 } else { 180.0 } }, a.scheme(), |value| Input.Volume(value))
+            ui.kit.SliderSpec {
+                max: 100.0, step: 1.0, fill_rgb: .Some(a.red())
+                width: if width < 540.0 { 120.0 } else { 180.0 }
+            }, a.scheme(), |value| Input.Volume(value))
         caption(mut v, "${s.volume}%", 14.0, a.foreground)
     }
     v.row("schedule", ui.Box { gap: 26.0 }) { mut v =>

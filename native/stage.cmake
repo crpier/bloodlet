@@ -35,6 +35,20 @@ foreach(dep IN LISTS deps)
   endif()
   file(WRITE "${dst}/package.blood" "${manifest}")
 endforeach()
+# Blood 0.0.23's slider hardcodes the kit accent. Extend only the desktop
+# workspace copy so we can keep its native input, focus and RTL behavior.
+if(EXISTS "${out}/app/window.blood")
+  set(slider "${out}/pkg/ui/kit/slider.blood")
+  file(READ "${slider}" source)
+  if(NOT source MATCHES "pub struct SliderSpec [{]" OR NOT source MATCHES "let fill_color = t[.]accent")
+    message(FATAL_ERROR "Review the staged slider accent override for this UI version")
+  endif()
+  string(REPLACE "pub struct SliderSpec {" "pub struct SliderSpec {\n    pub fill_rgb: Option<u32> = .None" source "${source}")
+  string(REPLACE "let fill_color = t.accent"
+    "let fill_color = if spec.fill_rgb is .Some(rgb) { ui.Color.from_rgb(rgb, 1.0) } else { t.accent }"
+    source "${source}")
+  file(WRITE "${slider}" "${source}")
+endif()
 file(WRITE "${out}/workspace.blood" "Workspace { toolchain: \"0.0.23\", members: [\"app\", \"pkg/**\"] }\n")
 file(READ package.blood app)
 string(REPLACE "toolchain: \"0.0.23\"" "" app "${app}")
