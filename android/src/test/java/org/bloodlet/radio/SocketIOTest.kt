@@ -15,12 +15,12 @@ class SocketIOTest {
                 server.accept().use { it.getOutputStream().write(1) }
                 val bytes = ByteArray(1)
                 assertEquals(1, wire.read(bytes, 1, 2000))
-                assertFalse(wire.retryableFetch(0)) // parser failure without a socket error
+                assertFalse(wire.transportFailure(0)) // parser failure without a socket error
                 assertEquals(0, wire.read(bytes, 1, 2000))
-                assertTrue(wire.retryableFetch(0)) // unexpected EOF
-                for (result in listOf(-401, -403, -429, -502, 1)) assertFalse(wire.retryableFetch(result))
+                assertTrue(wire.transportFailure(0)) // unexpected EOF
+                for (result in listOf(-401, -403, -429, -502, 4003, 1)) assertFalse(wire.transportFailure(result))
                 wire.cancel()
-                assertFalse(wire.retryableFetch(0))
+                assertFalse(wire.transportFailure(0))
             } finally { wire.close() }
         }
     }

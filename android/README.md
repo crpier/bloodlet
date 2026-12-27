@@ -183,8 +183,14 @@ screen, and scrolled station selection.
    If the music socket fails while control is still connected and PCM is
    buffered, the decoder releases the pending read and
    replans once on a fresh socket under the same grant and deadline. It keeps
-   the committed queue and codec position. A control failure, denial, stop or
-   failed retry still retires the output.
+   the committed queue and codec position.
+   On control transport loss with buffered audio, `resync` records the
+   remaining depth. The writer drains only previously scheduled PCM (already
+   clipped to the grant). A new control attempt fences off old GETs and timers,
+   then resumes from the committed position only after a fresh grant for the
+   same revision. Two successful refills with playable audio are required
+   before another in-place rejoin. A denial, revision change, stop or failed
+   recovery retires the output.
    A separate [AudioTrack writer](core/jvm/track.blood) delivers 48 kHz stereo
    float samples in 10 ms chunks with a minimum 120 ms device buffer.
    Android can accept multiple writes in one burst. Each chunk advances
@@ -321,7 +327,8 @@ that the same stream survives 70 seconds of screen-off playback, captures
 `--jitter` delays individual music responses by 2.4 and 2.7 seconds, then
 closes one music socket before delivery. It checks the debug recorder for
 playback gaps and verifies that the same stream keeps delivering audio.
-It then cuts the control socket, checks for a new grant and resumed delivery,
+It then cuts control, delays the new handshake by 2.5 seconds, requires
+continued delivery without missing frames while waiting for a fresh grant,
 and verifies that an explicit server disconnect stops playback.
 `--diagnostics` runs against a disposable, opt-in local server. It interrupts
 HTTP delivery, checks that the recovery gap and both client/server attempts

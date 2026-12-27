@@ -48,7 +48,7 @@ const server=await start({brpDiagnostics,port:jitter?0:port,config,privateOnly:!
 const headers={Authorization:"Basic "+Buffer.from(`admin:${admin}`).toString("base64"),"X-Bloodlet":"admin"};
 // One native request per socket. Stall just the music GET, not the clock,
 // control messages, artwork or the admin channel used by the test driver.
-let fault=0, relay, control;
+let fault=0, relay, control, handshakeDelay=0;
 if (jitter) {
   const upstream=new URL(server.origin);
   relay=createServer(client=>{
@@ -61,9 +61,15 @@ if (jitter) {
       if (line.length>32768) return close();
       if (!line.includes("\r\n")) return;
       client.off("data",startRequest);
-      if (line.startsWith("GET /brp/1/north/control ")) control=client;
-      const delay=/^GET \/brp\/1\/north\/music\?/.test(line)?fault:0;
-      if (delay) fault=0;
+      let delay=0;
+      if (line.startsWith("GET /brp/1/north/control ")) {
+        control=client;
+        delay=handshakeDelay;
+        handshakeDelay=0;
+      } else if (line.startsWith("GET /brp/1/north/music?")) {
+        delay=fault;
+        fault=0;
+      }
       if (delay<0) return close();
       peer.write(line,"latin1");
       client.pipe(peer);
@@ -83,6 +89,7 @@ try {
     if (command==="quit") break;
     if (jitter && command==="cut") {
       console.log(JSON.stringify(!!control && !control.destroyed));
+      handshakeDelay=2500; // Hold the next upgrade response while PCM drains.
       control?.destroy();
       continue;
     }

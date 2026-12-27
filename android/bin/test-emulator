@@ -131,21 +131,28 @@ def test_jitter():
     assert all(r["missing_frames"] == 0 for r in samples)
     print("PASS: delayed blocks and one dropped GET without a recorded gap or stream change")
     # Cut the WebSocket while the player is waiting to refill. Require a
-    # fresh authorization and new audio delivery; a rejoin gap is possible.
+    # fresh grant and a new GET without resetting the writer or losing frames.
     before = len(history())
     assert sessions("cut")
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         after = history()[before:]
-        if any(r["event"] == "health" and r["delivered"] > 0 and r["attempt"] != samples[-1]["attempt"] for r in after):
+        fresh = [r for r in after if r.get("attempt") != samples[-1]["attempt"]]
+        if any(r["event"] == "request" and r["status"] == 200 for r in fresh):
             current = sessions()
             if len(current) == 1 and current[0]["stream"] != stream and current[0]["bytes"]:
                 break
         time.sleep(.15)
     else:
         raise AssertionError("No fresh stream after socket loss")
-    assert any(r["event"] == "grant" for r in after)
-    print("PASS: control loss, fresh grant and continued playback")
+    assert sum(r["event"] == "resync" for r in after) == 1, after
+    assert not any(r["event"] in ("gap", "underrun", "retry") for r in after), after
+    assert all(r["missing_frames"] == 0 for r in after if r["event"] == "health"), after
+    grant = next(i for i, r in enumerate(fresh) if r["event"] == "grant")
+    assert not any(r["event"] == "request" for r in fresh[:grant]), fresh
+    assert any(r["event"] == "health" and r["delivered"] > samples[-1]["delivered"]
+               for r in fresh[:grant]), fresh
+    print("PASS: control loss, fresh grant and continuous delivery on the same writer")
     # The extra buffered audio must not delay an explicit disconnect.
     sessions("disconnect")
     deadline = time.monotonic() + 2

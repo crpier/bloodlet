@@ -25,10 +25,10 @@ internal class SocketIO(private val event: ((ByteArray) -> Unit)? = null) {
         private set
     private lateinit var stream: Socket
 
-    // A zero BRP fetch result can also mean malformed HTTP. Only retry
+    // Zero can also mean malformed HTTP or WebSocket data. Only retry
     // when the socket itself failed, never on a status or cancellation.
     private var interrupted = false
-    fun retryableFetch(result: Int) = result == 0 && !cancelled && (interrupted || expired)
+    fun transportFailure(result: Int) = result == 0 && !cancelled && (interrupted || expired)
 
     fun cancel() {
         cancelled = true

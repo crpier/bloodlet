@@ -22,6 +22,30 @@ pub fn android_retire(raw: u64, instance: u64, handle: u64) {
     let _ = std.hot.try_box_drop<MobileDecoder>(handle)
 }
 
+// The handler has fenced off every old GET and wake. Keep the codec and
+// committed packet position, but no request can run without a new grant.
+priv fn resync_mobile(mut d: MobileDecoder) -> bool {
+    if d.attempt.ready == 0 || d.attempt.retired != 0 || d.attempt.samples != 0 ||
+        d.attempt.clock.session_len == 0 { return false }
+    reset_sync(mut d.attempt.clock)
+    true
+}
+
+@export("Java_org_bloodlet_radio_Core_resync")
+pub fn android_resync(raw: u64, instance: u64, handle: u64) -> u8 {
+    let _ = (raw, instance)
+    let .Some(d) = std.hot.try_box_take<MobileDecoder>(handle) else { return 0 }
+    defer std.hot.box_put<MobileDecoder>(handle, move d)
+    if resync_mobile(mut d) { 1 } else { 0 }
+}
+
+priv fn mobile_grant(mut d: MobileDecoder, offset: f64, revision: u64, until: u64, session: [u8]) -> i32 {
+    if d.attempt.ready != 0 && revision != d.attempt.clock.revision { return -1 }
+    let result = attempt_grant(mut d.attempt, offset, revision, until, session)
+    if result == 1 && d.attempt.ready != 0 { return 2 }
+    result
+}
+
 @export("Java_org_bloodlet_radio_Core_grant")
 pub fn android_grant(raw: u64, instance: u64, handle: u64, offset: f64, revision: u64, until: u64, id: u64) -> i32 {
     let _ = instance
@@ -30,7 +54,7 @@ pub fn android_grant(raw: u64, instance: u64, handle: u64, offset: f64, revision
     } }
     let .Some(d) = std.hot.try_box_take<MobileDecoder>(handle) else { return -1 }
     defer std.hot.box_put<MobileDecoder>(handle, move d)
-    let status = attempt_grant(mut d.attempt, offset, revision, until, session)
+    let status = mobile_grant(mut d, offset, revision, until, session)
     if status == 1 {
         let size = provide { Opus } { opus_size() }
         if size <= 0 { return -1 }
@@ -158,4 +182,24 @@ test "Android HTTP recovery cannot extend an expired grant or retry after decode
     assert retry_transfer(mut d)
     assert attempt_read(mut d.attempt, 499700) == -1
     assert !retry_transfer(mut d)
+}
+
+test "Android control recovery gates the buffered tail on fresh same-revision authorization" {
+    let d = MobileDecoder {}
+    assert !resync_mobile(mut d)
+    assert mobile_grant(mut d, 300.0, 3, 500000, "old") == 1
+    d.attempt.ready = 1
+    d.attempt.clock.next = 70000
+    d.attempt.clock.queued = 1.0
+    d.attempt.clock.decoded_start = 10000
+    assert attempt_read(mut d.attempt, 20000) == 0
+    assert resync_mobile(mut d) && !resync_mobile(mut d)
+    assert prepare_query(mut d.attempt.clock, 21000, mut d.attempt.query) == -1
+    assert mobile_grant(mut d, 301.0, 4, 600000, "rotated") == -1
+    assert mobile_grant(mut d, 301.0, 3, 600000, "new") == 2
+    assert d.attempt.clock.queued == 1.0 && d.attempt.clock.decoded_start == 10000
+    assert attempt_read(mut d.attempt, 22000) == 0
+    assert d.attempt.clock.at == 70000.0 && d.attempt.clock.warm == 0
+    assert d.attempt.clock.session[0..3] == b"new"
+    assert mobile_grant(mut d, 302.0, 3, 610000, "old") == -1
 }

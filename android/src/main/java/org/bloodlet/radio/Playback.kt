@@ -69,19 +69,27 @@ internal class Output(private val started: () -> Unit, private val failed: () ->
 internal class Playback(server: Endpoint, private val stationId: ByteArray,
                         private val ready: () -> Unit, private val failed: (Int) -> Unit) {
     private val generation = Diagnostics.generation
-    private val token = if (Diagnostics.enabled) ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE) else 0L
-    private val header = token.toString(16).padStart(16, '0').encodeToByteArray()
-    val attempt get() = if (Diagnostics.enabled && generation == Diagnostics.generation) token else 0L
-    private val trace get() = if (attempt != 0L) header else byteArrayOf()
+    // Per-session buffers keep a cancelled HTTP worker isolated even if it
+    // returns after the next control handshake. Only the handler swaps links.
+    private inner class Link {
+        private val token = if (Diagnostics.enabled) ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE) else 0L
+        private val header = token.toString(16).padStart(16, '0').encodeToByteArray()
+        val attempt get() = if (Diagnostics.enabled && generation == Diagnostics.generation) token else 0L
+        val trace get() = if (attempt != 0L) header else byteArrayOf()
+        val response by lazy { ByteBuffer.allocateDirect(16384 + 60000) }
+        val control = SocketIO()
+        @Volatile var call: SocketIO? = null
+        @Volatile var lost = false
+    }
+    @Volatile private var link = Link()
+    val attempt get() = link.attempt
+    private var refillsNeeded = 0
     private val worker = HandlerThread("BRP").apply { start() }
     private val io = Handler(worker.looper)
     private val origin = server.origin.toByteArray()
     private val auth = server.authorization
-    private val response by lazy { ByteBuffer.allocateDirect(16384 + 60000) }
     private var decoder = 0L
     private val output = Output({ deliver { request() } }) { deliver { fail(0, "writer") } }
-    private val control = SocketIO()
-    @Volatile private var call: SocketIO? = null
     @Volatile private var ended = false
     @Volatile private var retired = false
     @Volatile var progress = 0L
@@ -95,16 +103,32 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
 
     fun start() {
         deliver {
-            Diagnostics.record("open", attempt)
             decoder = Core.decoder()
             if (decoder == 0L) return@deliver fail(0, "decoder")
-            io.postDelayed(deadline, Core.timeout(0))
-            dispatch {
-                val code = Core.control(origin, stationId, auth, this, control, trace)
-                retired = true
-                output.closed = true
-                call?.cancel()
-                deliver { fail(code, "control") }
+            connect(link)
+        }
+    }
+
+    private fun connect(session: Link) {
+        Diagnostics.record("open", attempt)
+        io.postDelayed(deadline, Core.timeout(0))
+        dispatch {
+            val code = Core.control(origin, stationId, auth, this, session.control, session.trace)
+            session.lost = true
+            val transient = session.control.transportFailure(code)
+            if (!transient) output.closed = true
+            session.call?.cancel()
+            deliver {
+                if (retired) return@deliver
+                // Require two successful refills before another in-place
+                // rejoin, so a flapping link falls back to service backoff.
+                if (!transient || refillsNeeded > 0 || depthMs() == 0L || !Core.resync(decoder)) {
+                    return@deliver fail(code, "control")
+                }
+                refillsNeeded = 2
+                Diagnostics.record("resync", attempt, "depth_ms" to depthMs())
+                link = Link()
+                connect(link)
             }
         }
     }
@@ -125,6 +149,10 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
             Diagnostics.record("grant", attempt, "offset_ticks" to offset.toLong())
             when (Core.grant(decoder, offset, rev, until, id)) {
                 -1 -> fail(0, "invalid_grant")
+                2 -> {
+                    io.removeCallbacks(deadline)
+                    request()
+                }
                 1 -> {
                     io.removeCallbacks(deadline)
                     output.start()
@@ -156,7 +184,7 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
         synchronized(output.ring) { Core.ringStats(output.ring, stats) }
         // Reset all cumulative metrics on clear/re-enable. Never replay a
         // previous gap or underrun from the still-running native audio ring.
-        if (sampledGeneration != Diagnostics.generation || (token == 0L && nextHealth == 0L)) {
+        if (sampledGeneration != Diagnostics.generation || (attempt == 0L && nextHealth == 0L)) {
             sampledGeneration = Diagnostics.generation
             stats.copyInto(baseline)
             nextHealth = 0L
@@ -196,8 +224,8 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
     @Synchronized private fun finish() {
         ended = true
         output.closed = true
-        call?.cancel()
-        control.cancel()
+        link.call?.cancel()
+        link.control.cancel()
         Core.retire(decoder)
         worker.quit()
     }
@@ -210,31 +238,41 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
     }
 
     private fun request() {
-        if (ended || retired) return
+        if (ended || retired || link.lost) return
         if (Core.request(this, decoder, ticks()) != 1) fail(0, "query")
     }
 
     @Suppress("unused")
-    private fun wake(delay: Int) { io.postDelayed({ request() }, delay.toLong()) }
+    private fun wake(delay: Int) {
+        val session = link
+        io.postDelayed({ if (session === link) request() }, delay.toLong())
+    }
 
     @Suppress("unused")
     private fun read(args: ByteArray) {
         val wire = SocketIO()
-        call = wire
+        val session = link
+        session.call = wire
         dispatch {
+            if (session.lost) return@dispatch
+            val response = session.response
             val start = SystemClock.elapsedRealtime()
-            val sizes = Core.fetch(origin, stationId, auth, args, response, wire, trace)
+            val sizes = Core.fetch(origin, stationId, auth, args, response, wire, session.trace)
             // Stop the writer on an HTTP rejection before queueing cleanup.
             if (sizes < 0) output.closed = true
             val received = SystemClock.elapsedRealtime()
             deliver {
                 if (retired) return@deliver
+                if (session.lost || session !== link) {
+                    if (sizes < 0) fail(-sizes, "fetch")
+                    return@deliver
+                }
                 Diagnostics.record("request", attempt, "duration_ms" to received - start,
                     "queue_ms" to SystemClock.elapsedRealtime() - received,
                     "status" to if (sizes > 0) 200L else -sizes.toLong())
                 // Only transport loss on the music socket. HTTP statuses,
-                // control loss and decoder errors still retire this output.
-                if (wire.retryableFetch(sizes) && depthMs() > 0 && Core.retryTransfer(decoder)) request()
+                // malformed replies and decoder errors still retire this output.
+                if (wire.transportFailure(sizes) && depthMs() > 0 && Core.retryTransfer(decoder)) request()
                 else if (sizes <= 0) fail(-sizes, "fetch")
                 else if (!Core.decodeReply(decoder, response, sizes)) fail(502, "decode")
                 else submit()
@@ -247,6 +285,7 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
             Core.submit(decoder, output.ring, output.epoch)
         }
         if (result < 0) return fail(0, "submit")
+        if (refillsNeeded > 0 && depthMs() > 0) refillsNeeded--
         progress++
         if (result > 0) main.post { ready() }
         request()
