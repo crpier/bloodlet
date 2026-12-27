@@ -61,6 +61,7 @@ internal object Core {
     external fun fetch(origin: ByteArray, station: ByteArray, auth: ByteArray,
                        query: ByteArray, out: ByteBuffer, socket: SocketIO, trace: ByteArray): Int
     external fun decodeReply(d: Long, response: ByteBuffer, sizes: Int): Boolean
+    external fun retryTransfer(d: Long): Boolean
     external fun request(target: Playback, d: Long, now: Long): Int
     external fun submit(d: Long, ring: ByteBuffer, epoch: Long): Int
     external fun render(ring: ByteBuffer, block: FloatArray, now: Long, age: Long, position: Long): Long

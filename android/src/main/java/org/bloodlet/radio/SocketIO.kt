@@ -1,11 +1,14 @@
 package org.bloodlet.radio
 
+import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -21,6 +24,11 @@ internal class SocketIO(private val event: ((ByteArray) -> Unit)? = null) {
     @Volatile var cancelled = false
         private set
     private lateinit var stream: Socket
+
+    // A zero BRP fetch result can also mean malformed HTTP. Only retry
+    // when the socket itself failed, never on a status or cancellation.
+    private var interrupted = false
+    fun retryableFetch(result: Int) = result == 0 && !cancelled && (interrupted || expired)
 
     fun cancel() {
         cancelled = true
@@ -38,7 +46,8 @@ internal class SocketIO(private val event: ((ByteArray) -> Unit)? = null) {
         return try {
             block()
             !cancelled && !expired
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            interrupted = e is IOException && e !is SSLHandshakeException && e !is SSLPeerUnverifiedException
             close()
             false
         } finally {
@@ -72,8 +81,16 @@ internal class SocketIO(private val event: ((ByteArray) -> Unit)? = null) {
     fun write(data: ByteArray, n: Int, ms: Int) = timed(ms) { stream.getOutputStream().write(data, 0, n) }
     fun read(data: ByteArray, n: Int, ms: Int): Int = try {
         stream.soTimeout = ms
-        stream.getInputStream().read(data, 0, n).coerceAtLeast(0)
-    } catch (_: SocketTimeoutException) { -2 } catch (_: Exception) { -1 }
+        val count = stream.getInputStream().read(data, 0, n)
+        interrupted = count < 0
+        count.coerceAtLeast(0)
+    } catch (_: SocketTimeoutException) {
+        interrupted = true
+        -2
+    } catch (e: Exception) {
+        interrupted = e is IOException
+        -1
+    }
 
     fun push(data: ByteArray) = !cancelled && runCatching { event?.invoke(data) }.isSuccess
     fun close() {

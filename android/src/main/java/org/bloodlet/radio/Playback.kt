@@ -84,6 +84,8 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
     @Volatile private var call: SocketIO? = null
     @Volatile private var ended = false
     @Volatile private var retired = false
+    @Volatile var progress = 0L
+        private set
     private val deadline = Runnable { fail(0, "grant_timeout") }
 
     // Serialize callbacks with retirement of the decoder thread.
@@ -100,6 +102,7 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
             dispatch {
                 val code = Core.control(origin, stationId, auth, this, control, trace)
                 retired = true
+                output.closed = true
                 call?.cancel()
                 deliver { fail(code, "control") }
             }
@@ -129,6 +132,15 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
             }
         }
         return ticks()
+    }
+
+    // Route callbacks and HTTP completions can ask concurrently. Don't use
+    // the diagnostics scratch space, which is normalized outside the lock.
+    private val depth = LongArray(6)
+    fun depthMs(): Long = synchronized(output.ring) {
+        if (retired || output.closed) return 0L
+        Core.ringStats(output.ring, depth)
+        depth[1] / 48
     }
 
     // Called on the service looper. No formatting, sampling of Android device
@@ -212,13 +224,18 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
         dispatch {
             val start = SystemClock.elapsedRealtime()
             val sizes = Core.fetch(origin, stationId, auth, args, response, wire, trace)
+            // Stop the writer on an HTTP rejection before queueing cleanup.
+            if (sizes < 0) output.closed = true
             val received = SystemClock.elapsedRealtime()
             deliver {
                 if (retired) return@deliver
                 Diagnostics.record("request", attempt, "duration_ms" to received - start,
                     "queue_ms" to SystemClock.elapsedRealtime() - received,
                     "status" to if (sizes > 0) 200L else -sizes.toLong())
-                if (sizes <= 0) fail(-sizes, "fetch")
+                // Only transport loss on the music socket. HTTP statuses,
+                // control loss and decoder errors still retire this output.
+                if (wire.retryableFetch(sizes) && depthMs() > 0 && Core.retryTransfer(decoder)) request()
+                else if (sizes <= 0) fail(-sizes, "fetch")
                 else if (!Core.decodeReply(decoder, response, sizes)) fail(502, "decode")
                 else submit()
             }
@@ -230,6 +247,7 @@ internal class Playback(server: Endpoint, private val stationId: ByteArray,
             Core.submit(decoder, output.ring, output.epoch)
         }
         if (result < 0) return fail(0, "submit")
+        progress++
         if (result > 0) main.post { ready() }
         request()
     }

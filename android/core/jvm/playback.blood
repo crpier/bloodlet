@@ -5,6 +5,7 @@ namespace bloodlet
 // only see the ring. A clock refresh never queues a second read.
 priv struct MobileDecoder {
     priv attempt: Attempt = Attempt {}
+    priv retried: bool = false
     priv opus: Vec<u8> = []
     priv pcm: Vec<f32> = []
 }
@@ -37,6 +38,25 @@ pub fn android_grant(raw: u64, instance: u64, handle: u64, offset: f64, revision
         d.pcm = Vec.filled<f32>(150 * 1920, 0.0)
     }
     status
+}
+
+// Only a failed HTTP transfer, before decode, with control still connected.
+// Release only the read reservation: control still owns all probes and
+// the unchanged grant. attempt_read will check expiry and plan from the
+// committed packet position (or warm-start if the device has passed it).
+priv fn retry_transfer(mut d: MobileDecoder) -> bool {
+    if d.retried || d.attempt.ready == 0 || d.attempt.retired != 0 || d.attempt.samples != 0 ||
+        d.attempt.clock.session_len == 0 || !retry_read(mut d.attempt.clock) { return false }
+    d.retried = true
+    true
+}
+
+@export("Java_org_bloodlet_radio_Core_retryTransfer")
+pub fn android_retry_transfer(raw: u64, instance: u64, handle: u64) -> u8 {
+    let _ = (raw, instance)
+    let .Some(d) = std.hot.try_box_take<MobileDecoder>(handle) else { return 0 }
+    defer std.hot.box_put<MobileDecoder>(handle, move d)
+    if retry_transfer(mut d) { 1 } else { 0 }
 }
 
 priv fn read_arguments(a: Attempt, mut out: [u8]) -> u64 {
@@ -93,6 +113,7 @@ pub fn android_decode(handle: u64, response: [u8], sizes: i32) -> i32 {
 pub fn android_submit(handle: u64, mut q: Delivery, mut ring: [f32], epoch: u64) -> i32 {
     let .Some(d) = std.hot.try_box_take<MobileDecoder>(handle) else { return -1 }
     defer std.hot.box_put<MobileDecoder>(handle, move d)
+    d.retried = false
     let cursor = q.cursor
     attempt_submit(mut d.attempt, mut q, mut ring, d.pcm, cursor, epoch, 0.0)
 }
@@ -106,4 +127,35 @@ test "one Android read captures both the granted session and its nonterminated q
     let n = read_arguments(a, mut data)
     assert n > 4 && data[0] == 3 && data[1..4] == b"one"
     assert (std.text.from_utf8_slice(data[4..n]) ?? "").contains("&rev=3&")
+}
+
+test "one Android HTTP retry keeps the live session, queue and grant deadline" {
+    let d = MobileDecoder {}
+    assert attempt_grant(mut d.attempt, 300.0, 3, 500000, "one") == 1
+    assert attempt_read(mut d.attempt, 20000) == 0
+    assert !retry_transfer(mut d) // no committed block yet
+    d.attempt.ready = 1
+    d.attempt.clock.next = 70000
+    d.attempt.clock.queued = 1.0
+    d.attempt.clock.decoded_start = 10000
+    assert retry_transfer(mut d)
+    assert d.attempt.clock.queued == 1.0 && d.attempt.clock.decoded_start == 10000
+    assert attempt_read(mut d.attempt, 25000) == 0
+    assert d.attempt.clock.at == 70000.0 && d.attempt.clock.warm == 0
+    assert d.attempt.clock.session[0..3] == b"one" && d.attempt.clock.revision == 3
+    assert !retry_transfer(mut d)
+    assert attempt_grant(mut d.attempt, 300.0, 3, 500000, "other") == -1
+}
+
+test "Android HTTP recovery cannot extend an expired grant or retry after decode" {
+    let d = MobileDecoder {}
+    assert attempt_grant(mut d.attempt, 300.0, 3, 500000, "one") == 1
+    d.attempt.ready = 1
+    assert attempt_read(mut d.attempt, 20000) == 0
+    d.attempt.samples = 1920
+    assert !retry_transfer(mut d)
+    d.attempt.samples = 0
+    assert retry_transfer(mut d)
+    assert attempt_read(mut d.attempt, 499700) == -1
+    assert !retry_transfer(mut d)
 }

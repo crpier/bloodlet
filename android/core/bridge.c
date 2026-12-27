@@ -4,7 +4,7 @@
 
 #define METHOD(ret, name) JNIEXPORT ret JNICALL Java_org_bloodlet_radio_Core_##name
 #define ARGS JNIEnv *env, jobject self
-#define RING (6 * 48000 * 2)
+#define RING (9 * 48000 * 2)
 
 // JVM-owned direct storage for the shared ring and gesture state.
 typedef struct {

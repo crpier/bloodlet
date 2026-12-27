@@ -168,7 +168,7 @@ screen, and scrolled station selection.
 
 ## Design
 
-1. `core/android.blood` adapts the shared listener, receiver and six-second
+1. `core/android.blood` adapts the shared listener, receiver and nine-second
    stereo ring to the phone. Blood chooses the station targeted by media
    keys, selects station feeds, rejects obsolete connection callbacks,
    estimates the server clock, checks AudioTrack timestamps, validates cues,
@@ -179,6 +179,11 @@ screen, and scrolled station selection.
    `Playback.kt` schedules clock updates, HTTP blocks and decoding on a
    handler thread. Its [Blood decoder](core/jvm/playback.blood) owns the
    [shared BRP attempt](../native/attempt.blood), libopus state and reusable PCM.
+   If the music socket fails while control is still connected and PCM is
+   buffered, the decoder releases the pending read and
+   replans once on a fresh socket under the same grant and deadline. It keeps
+   the committed queue and codec position. A control failure, denial, stop or
+   failed retry still retires the output.
    A separate [AudioTrack writer](core/jvm/track.blood) delivers 48 kHz stereo
    float samples in 10 ms chunks with a minimum 120 ms device buffer.
    Android can accept multiple writes in one burst. Each chunk advances
@@ -267,8 +272,9 @@ screen, and scrolled station selection.
 After a build, run `bin/test-timing` on the build host with a C17 compiler
 and the host libopus development package.
 It checks two simulated minutes of numbered stereo frames through the Blood
-receiver, with burst writes, timestamp jitter, variable network delays and
-track changes. The test verifies continuity without playing any sound.
+receiver, with burst writes, timestamp jitter, variable network delays (including
+a four-second interruption) and track changes. The test verifies continuity
+without playing any sound.
 
 Use a **disposable emulator** supporting `arm64-v8a`. The Android 15 Google
 APIs x86-64 system image with ARM translation works. Check with
