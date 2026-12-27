@@ -35,6 +35,7 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         private const val PREVIOUS = 16
         private const val NEXT = 17
         private const val NETWORK = 18
+        private const val UNDERLAY = 20
     }
 
     var changed: (() -> Unit)? = null
@@ -118,22 +119,54 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     // Android can replace the default route without first sending onLost.
     // Observe the app's default (including VPNs), not every nearby network.
     private var route: Network? = null
+    private val handoff = Handoff()
+    private var checkRoute: Runnable? = null
+    private var pendingRetry: Runnable? = null
+    private var transientFailure = false
+
+    private fun cancelRouteCheck() {
+        checkRoute?.let { handler.removeCallbacks(it) }
+        checkRoute = null
+    }
+
+    private fun routeHint(hint: Handoff.Hint) {
+        if (hint == Handoff.Hint.NONE) return
+        if (hint == Handoff.Hint.TRANSPORT) step(UNDERLAY, 0)
+        if (hint != Handoff.Hint.CHECK) {
+            refreshUnavailable()
+            // Only expedite ordinary failure backoff, not a station switch,
+            // release delay or the server's listener-capacity retry.
+            pendingRetry?.let { handler.removeCallbacks(it); it.run(); return }
+        }
+        val stream = connection ?: return
+        if (checkRoute != null) return
+        val probe = Handoff.Probe(stream.progress, stream.depthMs())
+        checkRoute = Runnable {
+            checkRoute = null
+            if (stream === connection && handoff.restartIfStale(probe, stream.progress, SystemClock.elapsedRealtime())) {
+                action(NETWORK, 1)
+            }
+        }.also { handler.postDelayed(it, probe.delayMs) }
+    }
+
     private val routes = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             if (network == route) return
             route = network
+            handoff.reset()
             action(NETWORK, 1)
             refreshUnavailable()
         }
-        private var transport = -1L
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            if (route != network || !Diagnostics.enabled) return
-            val flags = (if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) 1L else 0L) +
-                (if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) 2L else 0L) +
-                (if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) 4L else 0L) +
-                (if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 8L else 0L)
-            if (transport != flags) Diagnostics.record("transport", attempt, "flags" to flags)
-            transport = flags
+            if (route != network) return
+            val flags = (if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) Handoff.WIFI else 0L) +
+                (if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) Handoff.CELL else 0L) +
+                (if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) Handoff.VPN else 0L) +
+                (if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) Handoff.VALIDATED else 0L) +
+                (if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) Handoff.ETHERNET else 0L) +
+                (if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)) 0L else Handoff.SUSPENDED)
+            if (flags != handoff.previous) Diagnostics.record("transport", attempt, "flags" to flags)
+            routeHint(handoff.change(flags, SystemClock.elapsedRealtime()))
         }
         override fun onLost(network: Network) {
             if (network != route) return
@@ -239,6 +272,9 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     }
 
     private fun closeStream() {
+        cancelRouteCheck()
+        pendingRetry?.let { handler.removeCallbacks(it) }
+        pendingRetry = null
         if (retrying && !playing) Diagnostics.record("terminal", attempt)
         retireHistory(retrying && playing)
         connection?.close()
@@ -263,10 +299,15 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         // Native callbacks are synchronous. Preserve a gap across transient
         // failures and handoffs, never across explicit user actions.
         val previous = retrying
+        val previousFailure = transientFailure
+        transientFailure = event == 11 && status != 429
         retrying = event == NETWORK || event == 11
         val result = try {
             Core.step(this, listener, event, value, status, focusHeld, ticks(), Math.random(), data)
-        } finally { retrying = previous }
+        } finally {
+            transientFailure = previousFailure
+            retrying = previous
+        }
         return if (result < 0) step(-result, 0) else result
     }
 
@@ -292,6 +333,7 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     private fun schedule(seq: Int, delay: Int, station: ByteArray) {
         val owner = lifecycle
         val server = checkNotNull(current?.endpoint)
+        cancelRouteCheck()
         if (retrying) {
             Diagnostics.record("retry", attempt, "delay_ms" to delay.toLong())
             // Failure retires the decoder before its callback. Route changes
@@ -302,14 +344,17 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
             }
         }
         val open = Runnable {
-            if (lifecycle == owner && serial == seq) connection = Playback(server, station,
+            if (lifecycle != owner || serial != seq) return@Runnable
+            pendingRetry = null
+            connection = Playback(server, station,
                 ready = { if (lifecycle == owner) step(10, seq) },
                 failed = { if (lifecycle == owner) step(11, seq, it) }).also {
                     it.start()
                     if (BuildConfig.DEBUG) handler.post(monitor)
                 }
         }
-        if (delay == 0) open.run() else main.postDelayed(open, delay.toLong())
+        if (transientFailure) pendingRetry = open
+        if (delay == 0) open.run() else handler.postDelayed(open, delay.toLong())
     }
     private fun removeCover(key: ByteArray) { covers.remove(key.decodeToString()) }
     private fun cancelCover(key: ByteArray) { loads.remove(key.decodeToString())?.cancel() }

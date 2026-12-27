@@ -96,7 +96,8 @@ device names, station or song metadata, location or audio.
    frames; `underrun` measures Android device underruns separately. `output`
    uses AudioDeviceInfo type numbers. `power.flags` bits 1/2/4/8 mean interactive,
    power saver, idle and wake lock held. `transport.flags` bits 1/2/4/8 mean
-   Wi-Fi, cellular, VPN and validated. Flags can combine.
+   Wi-Fi, cellular, VPN and validated; 16/32 mean Ethernet and suspended.
+   Flags can combine.
 3. Compare `request.duration_ms` and decoder `queue_ms` with `grant.offset_ticks`,
    retries and server processing time. Status zero means no usable HTTP status.
    `marker.kind` values 1–5 mean stopped, skipped, stuttered, distorted or other.
@@ -216,7 +217,12 @@ screen, and scrolled station selection.
    fresh clock and ring. When Android changes the default network during
    playback, the service replaces the old audio and metadata sockets without
    waiting for a read timeout. It keeps focus and rejoins the same live station.
-   If the old connection still occupies a listener slot, the player retries
+   A transport change on the same default network (such as a VPN moving
+   from Wi-Fi to cellular) refreshes metadata without tearing down healthy
+   audio. Transport and validation changes trigger a one-shot check for
+   stalled downloads, allowing for the buffered audio between requests.
+   Recovery hints also wake ordinary pending retries without waiting for
+   backoff. If the old connection still occupies a listener slot, the player retries
    a capacity response for up to 36 seconds (the server expires idle control
    sockets after 35 seconds). Denial, revocation or an unsupported stream stops
    playback. There is no MP3 endpoint request or alternate decoder.
