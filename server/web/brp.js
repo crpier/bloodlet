@@ -63,6 +63,7 @@ export class Broadcast {
   stop() {
     if (this.closed) return;
     this.closed = true;
+    this.backoff?.abort();
     this.discard();
     clearTimeout(this.timer);
     this.request?.abort();
@@ -76,7 +77,21 @@ export class Broadcast {
   now() { return this.closed?0:this.core.bl_radio_now(this.output,local()); }
 
   failure(source,code=0) {
-    if (!this.closed && this.core.bl_radio_failure(this.output,source,code)) this.discard();
+    if (!this.closed && this.core.bl_radio_failure(this.output,source,code)) {
+      this.discard();
+      this.backoff?.abort();
+    }
+  }
+
+  // Don't burn through the reconnect budget during a reported outage.
+  // Online is only a wake-up hint: always recheck the grant and serial in
+  // bl_radio_join, and keep a watchdog for missed/incorrect network events.
+  async reconnect(delay) {
+    const wake=this.backoff=new AbortController();
+    window.addEventListener("online",()=>wake.abort(),{signal:wake.signal});
+    await wait(navigator.onLine===false?30000:delay,wake.signal);
+    wake.abort();
+    this.backoff=null;
   }
 
   async run() {
@@ -111,7 +126,7 @@ export class Broadcast {
       const delay=this.core.bl_radio_retry(this.output,this.listener,Math.random());
       if (delay<0) return delay;
       this.status("Reconnecting…");
-      await wait(delay);
+      await this.reconnect(delay);
     }
   }
 
@@ -160,11 +175,26 @@ export class Broadcast {
     });
   }
 
-  async read(query) {
-    const response = await fetch(`${this.base}/music?${query}`, {
-      headers:{"BRP-Session":this.session},redirect:"error",
-      signal:AbortSignal.any([this.request.signal,AbortSignal.timeout(this.core.bl_timeout(0,2))]), cache:"no-store",
+  // A dropped GET needn't cost a new ticket, socket and clock sync. Retry
+  // once before headers, on the same live grant and within the original
+  // deadline. Never replay a status, a reserved body or a decoder block.
+  async music(query) {
+    const signal=AbortSignal.any([this.request.signal,AbortSignal.timeout(this.core.bl_timeout(0,2))]);
+    const get=()=>fetch(`${this.base}/music?${query}`, {
+      headers:{"BRP-Session":this.session},redirect:"error",signal,cache:"no-store",
     });
+    try { return await get(); }
+    catch (error) {
+      if (error.name!=="TypeError" || signal.aborted) throw error;
+      await wait(this.core.bl_retry(0,1,0,Math.random()),signal);
+      signal.throwIfAborted();
+      if (this.socket.readyState!==WebSocket.OPEN) throw error;
+      return get();
+    }
+  }
+
+  async read(query) {
+    const response = await this.music(query);
     if (this.closed) return;
     const length=this.core.bl_radio_header(this.output,response.status,Number(response.headers.get("Content-Length")));
     if (!length) throw Error("Invalid music response");

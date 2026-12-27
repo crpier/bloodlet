@@ -3,16 +3,25 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {fixture} from "../tools/local.mjs";
 
-test("BRP decoder and Web Audio render preserve continuous PCM across HTTP blocks",t=>continuity(t,false));
-test("BRP rejoins live when the first block arrives too late to play",t=>continuity(t,true));
+test("BRP decoder and Web Audio render preserve continuous PCM across HTTP blocks",t=>continuity(t));
+test("BRP rejoins live when the first block arrives too late to play",t=>continuity(t,{late:true}));
+test("BRP retains the session and continuous PCM after a dropped music GET",t=>continuity(t,{drop:true}));
 
-async function continuity(t,late) {
+async function continuity(t,{late=false,drop=false}={}) {
   const server=process.env.TEST_ORIGIN?{origin:process.env.TEST_ORIGIN}:await fixture();
   t.after(()=>server.close?.());
   const browser=await chromium.launch({executablePath:process.env.CHROMIUM||"/usr/bin/chromium",
     args:["--mute-audio"]});
   t.after(()=>browser.close());
   const page=await browser.newPage();
+  const attempts=[];
+  if (drop) await page.route("**/music?*",async route=>{
+    const request=route.request();
+    attempts.push([request.url(),request.headers()["brp-session"]]);
+    if (attempts.length===3) return route.abort("connectionreset");
+    if (attempts.length===4) await new Promise(resolve=>setTimeout(resolve,150));
+    await route.continue();
+  },{times:4});
   await page.addInitScript(delayFirst=>{
     if (delayFirst) {
       // Outlast even a full first read (58 × 20 ms), within the HTTP deadline.
@@ -101,8 +110,13 @@ async function continuity(t,late) {
   },late);
   await page.goto(`${server.origin}/play/after-hours`,{waitUntil:"domcontentloaded"});
   await page.click("#play");
-  await page.waitForFunction(n=>blocks.length>=n,late?3:8,{timeout:22000});
+  await page.waitForFunction(n=>blocks.length>=n,late?3:drop?4:8,{timeout:22000});
   if (late) assert.ok(await page.evaluate(()=>expired>0),"expected a stale decoder before first playback");
+  if (drop) {
+    assert.equal(attempts.length,4);
+    assert.equal(attempts[3][0],attempts[2][0]);
+    assert.ok(attempts[2][1] && attempts[3][1]===attempts[2][1],"changed BRP session");
+  }
   const errors=await page.evaluate(()=>check());
   assert.deepEqual(errors,[]);
 }

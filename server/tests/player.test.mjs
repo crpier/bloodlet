@@ -126,6 +126,68 @@ test("revocation interrupts a full BRP queue before the next read deadline",asyn
   assert.equal(core.bl_ready(listener,serial),0);
 });
 
+for (const wake of ["online","watchdog","stop","revocation"]) {
+  test(`offline BRP backoff preserves queued audio and wakes on ${wake}`,async t=>{
+    t.mock.timers.enable({apis:["setTimeout"]});
+    globalThis.window=new EventTarget();
+    navigator.onLine=false;
+    t.after(()=>{delete globalThis.window;delete navigator.onLine;});
+    const size=core.bl_listener_size(),listener=core.blood_alloc(size,16);
+    t.after(()=>core.blood_free(listener,size));
+    core.bl_listener_init(listener,1,65,65);
+    core.bl_route(listener,1,1);
+    assert.equal(core.bl_connect(listener,3),2);
+    core.bl_ready(listener,core.bl_serial(listener));
+    const context={state:"running",resume:async()=>{},close(){},createGain:()=>({gain:{},connect(){}})};
+    const waiting=Promise.withResolvers();
+    const player=new Broadcast(core,listener,1,waiting.resolve,"one",context);
+    t.after(()=>player.stop());
+    let joins=0,stops=0;
+    player.sources.add({stop(){stops++;}});
+    player.sync=async()=>{
+      joins++;
+      if (joins===2) player.failure(1,4003); // end the synthetic recovery
+      throw TypeError("link down");
+    };
+    const result=player.run();
+    assert.equal(await waiting.promise,"Reconnecting…");
+    t.mock.timers.tick(10000);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(joins,1);
+    assert.equal(stops,0);
+    if (wake==="online") {
+      navigator.onLine=true;
+      window.dispatchEvent(new Event("online"));
+    } else if (wake==="watchdog") t.mock.timers.tick(20000);
+    else {
+      if (wake==="stop") player.stop();
+      else player.failure(1,4003);
+      assert.equal(stops,1);
+    }
+    assert.equal(await result,wake==="stop"?undefined:-1);
+    assert.equal(joins,wake==="online" || wake==="watchdog"?2:1);
+    assert.equal(stops,1);
+  });
+}
+
+test("control loss cancels a pending music replay; HTTP denial is never replayed",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const request=new AbortController();
+  const player=Object.assign(Object.create(Broadcast.prototype),{
+    core,request,socket:{readyState:WebSocket.OPEN}
+  });
+  const fetch=t.mock.method(globalThis,"fetch",async()=>{throw TypeError("reset");});
+  const pending=player.music("query");
+  await new Promise(resolve=>setImmediate(resolve));
+  request.abort();
+  await assert.rejects(pending,{name:"AbortError"});
+  assert.equal(fetch.mock.callCount(),1);
+  player.request=new AbortController();
+  fetch.mock.mockImplementation(async()=>new Response(null,{status:403}));
+  assert.equal((await player.music("query")).status,403);
+  assert.equal(fetch.mock.callCount(),2);
+});
+
 test("the browser abandons a pending BRP retry on retune and bounds native retries",t=>{
   const size=core.bl_listener_size(),p=core.blood_alloc(size,16);
   t.after(()=>core.blood_free(p,size));
