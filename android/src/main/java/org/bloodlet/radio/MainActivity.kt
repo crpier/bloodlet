@@ -97,14 +97,17 @@ internal class MainActivity : Activity(), ServiceConnection {
         if (page != null) radio.resumeRestored()
     }
     override fun onPause() { foreground = false; step(11); super.onPause() }
-    private val refresh = object : Runnable {
-        override fun run() {
-            page?.tick()
-            main.postDelayed(this, 250)
-        }
+    private var started = false
+    override fun onStart() {
+        super.onStart()
+        started = true
+        page?.run()
     }
-    override fun onStart() { super.onStart(); refresh.run() }
-    override fun onStop() { main.removeCallbacks(refresh); super.onStop() }
+    override fun onStop() {
+        started = false
+        page?.let { main.removeCallbacks(it) }
+        super.onStop()
+    }
     override fun onDestroy() {
         diagnostics?.dismiss()
         step(13)
@@ -151,10 +154,15 @@ internal class MainActivity : Activity(), ServiceConnection {
     }
     private fun resumeRadio() = radio.resumeOnOpen()
     private fun mount(player: Boolean) {
+        page?.let { main.removeCallbacks(it) }
         page = null
         panel = null
         root.removeAllViews()
-        if (player) page = Player().also { root.addView(it.drawer); it.update() }
+        if (player) page = Player().also {
+            root.addView(it.drawer)
+            it.update()
+            if (started) it.run()
+        }
         else panel = BloodPlayer(this, command = ::command).also {
             root.addView(diagnostics?.withEntry(it.view) ?: it.view)
         }
@@ -182,7 +190,7 @@ internal class MainActivity : Activity(), ServiceConnection {
         }
     }
 
-    private inner class Player {
+    private inner class Player : Runnable {
         val directory = radio.channels
         private val stations = StationList(this@MainActivity, radio, ::sidebar)
         private val body = BloodPlayer(this@MainActivity) { code, _, _, _ -> control(code) }
@@ -218,6 +226,10 @@ internal class MainActivity : Activity(), ServiceConnection {
             body.present(radio.model, radio.covers, changed)
         }
 
-        fun tick() { if (radio.offset != 0L) body.tick(ticks() + radio.offset) }
+        // The live schedule advances even while listening is paused.
+        override fun run() {
+            if (radio.offset != 0L) body.tick(ticks() + radio.offset)
+            main.postDelayed(this, 250)
+        }
     }
 }

@@ -150,7 +150,7 @@ priv fn header(mut v: ui.View<Input>, station: str, margin: f32, a: Appearance) 
         v.row("top", ui.Box { align: .Center }) { mut v =>
             caption(mut v, "bloodlet", 25.0, a.red())
             v.rect("space", ui.Box { w: .Fill })
-            v.button_box("account", "Account", .Fixed(100.0), .Fixed(44.0), button, .Press(6, 0))
+            v.button_box("account", "Account", .Fixed(100.0), .Fixed(48.0), button, .Press(6, 0))
         }
         v.button_box("picker", "Stations: $station", .Fill, .Fixed(48.0), button, .Press(7, 0))
     }
@@ -166,7 +166,7 @@ priv fn stations(m: Player, mut v: ui.View<Input>, a: Appearance) {
         v.row("top", ui.Box { align: .Center, h: .Fixed(64.0) }) { mut v =>
             caption(mut v, "Stations", 23.0, a.foreground)
             v.rect("space", ui.Box { w: .Fill })
-            v.button_box("close", "Close stations", .Fixed(138.0), .Fixed(44.0), button, .Press(8, 0))
+            v.button_box("close", "Close stations", .Fixed(138.0), .Fixed(48.0), button, .Press(8, 0))
         }
         v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
             if s.first > 0 { v.rect("before", ui.Box { h: .Fixed(s.first.to_f32() * 90.0) }) }
@@ -179,11 +179,6 @@ priv fn stations(m: Player, mut v: ui.View<Input>, a: Appearance) {
                     v.row("info", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets.all(10.0) }) { mut v =>
                         v.stack("art", ui.Box { w: .Fixed(66.0), h: .Fixed(66.0) }) { mut v =>
                             sleeve(mut v, m.covers, row.track, 66.0)
-                            for cover in m.covers {
-                                if cover.key == row.track.artwork {
-                                    v.button_box("name", "Cover: ${row.track.title}", .Fill, .Fill, clear, tap)
-                                }
-                            }
                         }
                         v.col("text", ui.Box { gap: 3.0 }) { mut v =>
                             caption(mut v, row.name, 17.0, if selected { a.red() } else { a.foreground })
@@ -193,11 +188,13 @@ priv fn stations(m: Player, mut v: ui.View<Input>, a: Appearance) {
                         if s.audible == handle {
                             v.stack("live", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0) }) { mut v =>
                                 v.rect("dot", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(a.red())), radius: 5.0 }) })
-                                v.button_box("name", "Playing", .Fill, .Fill, clear, tap)
                             }
                         }
                     }
-                    v.button_box("select", row.name, .Fill, .Fill, clear, tap)
+                    // One action per row. Preview selection and audible playback are independent.
+                    let label = if s.audible == handle { "${row.name}, playing" } else { row.name.clone() }
+                    v.button_box("select", label, .Fill, .Fill, clear, tap)
+                    if selected { v.describe(ui.SELECTED, "") }
                 }
             }
             let end = s.first + s.rows.len().to_u32()

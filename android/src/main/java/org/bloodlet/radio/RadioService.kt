@@ -264,6 +264,7 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         subscriptions.clear()
         loads.values.forEach { it.cancel() }
         loads.clear()
+        mediaArt = null
         covers.clear()
         channels = emptyList()
         audible = 0
@@ -356,7 +357,19 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
         if (transientFailure) pendingRetry = open
         if (delay == 0) open.run() else handler.postDelayed(open, delay.toLong())
     }
-    private fun removeCover(key: ByteArray) { covers.remove(key.decodeToString()) }
+    // Keep only the current system thumbnail. Identity matters: a reload can
+    // replace a bitmap at the same path, including across account changes.
+    private var mediaArt: Pair<Bitmap, Bitmap>? = null
+    private fun thumbnail(source: Bitmap): Bitmap {
+        mediaArt?.let { if (it.first === source) return it.second }
+        val image = if (maxOf(source.width, source.height) <= 320) source
+            else ThumbnailUtils.extractThumbnail(source, 320, 320)
+        mediaArt = source to image
+        return image
+    }
+    private fun removeCover(key: ByteArray) {
+        if (covers.remove(key.decodeToString()) === mediaArt?.first) mediaArt = null
+    }
     private fun cancelCover(key: ByteArray) { loads.remove(key.decodeToString())?.cancel() }
     private fun loadCover(key: ByteArray) {
         val path = key.decodeToString()
@@ -378,6 +391,7 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
     private fun finishPlayback() {
         handler.removeCallbacks(expire)
         mediaOwner = null
+        mediaArt = null
         media.isActive = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -399,9 +413,7 @@ internal class RadioService : Service(), AudioManager.OnAudioFocusChangeListener
                 startForegroundService(Intent(this, RadioService::class.java))
                 media.isActive = true
             }
-            val cover = covers[artwork]?.let {
-                if (maxOf(it.width, it.height) <= 320) it else ThumbnailUtils.extractThumbnail(it, 320, 320)
-            } ?: previous?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            val cover = covers[artwork]?.let(::thumbnail) ?: previous?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
             Core.media(this, media, state, speed,
                 name ?: previous?.getString(MediaMetadata.METADATA_KEY_TITLE),
                 artist ?: previous?.getString(MediaMetadata.METADATA_KEY_ARTIST), cover, R.drawable.icon,

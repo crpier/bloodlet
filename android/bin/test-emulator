@@ -526,8 +526,9 @@ try:
     assert ready == 10 and rows == 11 and 0 < size <= 2 * 1024 * 1024, (ready, rows, size)
     print(f"Before first swipe: {ready} other covers ready, {size} bytes of cached thumbnails")
     nodes = screen()
-    assert sum(n.get("content-desc", "").startswith("Cover: ") for n in nodes) >= 6
-    assert sum(n.get("content-desc") == "Playing" for n in nodes) == 1
+    actions = [n for n in nodes if n.get("clickable") == "true"]
+    assert not any(n.get("content-desc", "").startswith("Cover: ") or n.get("content-desc") == "Playing" for n in actions)
+    assert [n.get("content-desc") for n in actions if n.get("selected") == "true"] == ["North, playing"]
     shot("sidebar")
     shell("input", "keyevent", "BACK")
     find("Stations: North")
@@ -552,16 +553,10 @@ try:
     find("Stations: South")
     find("Tune in")
     tap("Stations: South")
-    # A partially clipped row can still expose its full-row button while
-    # the small indicator at its center is above the viewport. Scroll to
-    # the top before checking that the dot belongs to North, not South.
     find("Close stations")
     swipe(.36, .22, .36, .80)
-    north = find("North", clickable=True)
-    dot = find("Playing")
-    _, top, _, bottom = map(int, re.findall(r"\d+", north.get("bounds")))
-    _, y1, _, y2 = map(int, re.findall(r"\d+", dot.get("bounds")))
-    assert top <= y1 < y2 <= bottom, (north.attrib, dot.attrib)
+    assert find("North, playing", clickable=True).get("selected") == "false"
+    assert find("South", clickable=True).get("selected") == "true"
     shot("preview-sidebar")
     tap("Close stations")
     find("Stations: South")

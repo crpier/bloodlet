@@ -98,3 +98,21 @@ test "pending discovery keeps cancellation available without changing the submit
         assert m.action == 4
     }
 }
+
+test "station artwork and live dot do not add extra buttons to a playing row" {
+    let m = Player { state: Display { generation: 1, playing: true, page: "stations",
+        selected: 1, audible: 1, total: 1, rows: [StationRow { name: "North", track: Record { artwork: "one" } }] },
+        covers: [Cover { key: "one", image: ui.ImageId { raw: 1 } }] }
+    let scene = ui.Scene.new<Input>(320.0, 670.0)
+    let host = ui.FakeShell {}
+    scene.prefer(.Instant)
+    let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+    let row = ui.key("drawer").child("rows").child("station-1")
+    let info = row.child("info")
+    assert scene.rect_of(info.child("art").child("cover")) is .Some(_)
+    assert scene.rect_of(info.child("art").child("name")) is .None
+    assert scene.rect_of(info.child("live").child("dot")) is .Some(_)
+    assert scene.rect_of(info.child("live").child("name")) is .None
+    scene.input_with(mut m, .Activate { id: row.child("select") }, draw, on)
+    assert m.action == 10 && m.value == 1
+}
