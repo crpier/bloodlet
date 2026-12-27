@@ -385,7 +385,11 @@ def sign_in(remember=True, added=False):
         shell("input", "keyevent", "ENTER")  # IME Next
     else:
         tap([n for n in nodes if n.get("class") == "android.widget.EditText"][1])
-    assert any(n.get("password") == "true" for n in screen())
+    # The virtual editor and a native footer button can both report focus
+    # if Android also advances focus on the Enter key-up after IME Next.
+    focused = [n for n in screen() if n.get("focused") == "true"]
+    assert any(n.get("password") == "true" for n in focused)
+    assert not any(n.get("class") == "android.widget.Button" for n in focused)
     shell("input", "text", config["pass"])
     if "--servers" in sys.argv:
         tap(find("Sign in", clickable=True))

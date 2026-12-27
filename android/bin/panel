@@ -46,4 +46,13 @@ sed -i -E '/private void (observeAnimations\(\)|putEdges\(ByteBuffer data, Windo
 editor=$out/java/org/bloodlang/ui/BloodEditor.java
 sed -i -e 's/TYPE_TEXT_FLAG_AUTO_CORRECT/TYPE_TEXT_FLAG_NO_SUGGESTIONS/' \
     -e 's/setImeOptions(actions\[action\]/setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | actions[action]/' "$editor"
+# The pinned single-line editor handles Enter on key down. TextView's default
+# key up can then advance native focus a second time, into the diagnostics
+# button instead of the password editor. Pair the two events in the editor.
+grep -Fq '@Override public boolean onKeyDown(int code, KeyEvent event) {' "$editor"
+sed -i '/@Override public boolean onKeyDown(int code, KeyEvent event) {/i\
+    @Override public boolean onKeyUp(int code, KeyEvent event) {\
+        if (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) return true;\
+        return super.onKeyUp(code, event);\
+    }' "$editor"
 "$blood" build directory --release --emit cdylib --target android-arm64 -o "$out/libs/arm64-v8a/libpanel.so"
