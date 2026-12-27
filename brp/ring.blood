@@ -135,7 +135,7 @@ priv fn realign_pcm(mut ring: [f32], previous: u64, at: u64) -> u32 {
 
 // Interleaved float stereo. The producer queues by absolute device tick,
 // leaving zeroes where a late packet was skipped. The consumer clears each
-// frame it reads. This ring holds at most six seconds, independent of uptime.
+// frame it reads. Capacity is supplied by the host.
 @export("bl_enqueue")
 pub fn enqueue(mut ring: [f32], played: u64, start: u64, samples: [f32]) -> u32 {
     write_pcm(mut ring, played, start, samples)
@@ -189,5 +189,5 @@ test "device delivery trims late prefixes and never replays old frames on wrap" 
     assert realign(mut ring, 3, 5) == 0
     assert ring[6] == 0.0 && ring[0] == 0.0 && ring[2] == 0.25
     assert realign(mut ring, 5, 80000) == 1 && ring[2] == 0.0
-    assert wait_ms(Receiver { next: 240000 }, 48000) == 2000
+    assert wait_ms(Receiver { next: 384000 }, 48000) == 2000
 }

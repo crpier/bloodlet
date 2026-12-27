@@ -23,6 +23,16 @@ The [allocation test](ring_tests.blood) sets a zero-heap budget around
 queueing, clock correction, rendering and delivery accounting with
 caller-owned buffers. It runs in the standalone, Linux and Android host
 test suites. The budget excludes the device drivers and external codecs.
+The same file simulates 2.4 s and 2.7 s reads, a failed GET and recovery
+on a virtual clock. It checks continuous frame coverage after startup
+and alignment to station time. Run it with `bin/build`.
+
+The first read still requests 58 packets. Start playing immediately when
+scheduled; don't wait to fill the queue. Refill at five seconds remaining,
+one second inside the server's future request limit. A full 150-packet
+read adds up to three seconds. **Size native rings for nine seconds**
+(`9 * 48000 * 2` floats) to fit eight seconds plus device timing slack.
+A six-second ring can now reject a valid submission.
 
 1. Initialize a `bloodlet_Receiver` with `bl_receiver_init`. Open the station's
    `/brp/1/{id}/control` WebSocket. Native clients authenticate the upgrade
@@ -67,8 +77,17 @@ on zero, returns a positive wait in milliseconds or requests reconnection
 on a negative result. A host supplying its own decoder calls `bl_begin_block`
 with the actual cue and payload length, then `bl_finish_block` with the
 decoded stereo sample count and the three scheduling arguments. A second
-read cannot begin during decode. A failed transfer requires a fresh receiver
-or `bl_sync`.
+read cannot begin during decode. To abandon a failed transfer via the C
+API, start a fresh receiver or use `bl_sync` and get a new grant. Retain
+queued audio across a transient disconnect only for the same station and
+revision. Discard it on revocation, rotation or a station change.
+
+In shared Blood code, `retry_read` releases only an outstanding GET before
+decode, leaving the queue and clock intact. Use it for bounded retries on
+a transient transport failure while the control session is still valid.
+Retire the old operation first so no late reply can be submitted. Replan
+using current time rather than replaying a stale query. Never retry a
+denial, malformed cue or decoder error this way.
 
 The [browser receiver](../server/radio.blood) uses the same block checks
 through `bl_radio_block` and `bl_radio_finish`. `bl_web_frame` verifies each

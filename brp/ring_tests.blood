@@ -24,3 +24,61 @@ test "audio queue, clock correction, render and delivery allocate no heap storag
     }
     assert q.cursor == 50480
 }
+
+// Virtual time, one outstanding GET. Exercise same-session retry,
+// same-revision resync and a fresh decoder over a surviving device ring.
+test "slow reads and a failed GET with reconnect keep the device fed at station time" {
+    let station = 84000000000000u64
+    for recovery in 0..3 {
+        let r = Receiver {}
+        let q = Delivery {}
+        let ring = Vec.filled<f32>(9 * 48000 * 2, 0.0)
+        let pcm = Vec.filled<f32>(150 * 1920, 0.0)
+        let query = [0u8; 64]
+        let now = 0u64
+        let audible = 0u64
+        let frames = 0u64
+        assert probe(mut r, 0.0, station.to_f64(), station.to_f64(), 0.0, 1, station + 60 * 48000) > 0
+        // Prime, stall twice, lose a request, reconnect and refill.
+        // Repeat across several ring wraps. Negative = no reply.
+        for _round in 0..3 {
+            for delay in [40i32, 60, 80, 2400, 2700, -2700, 350, 60, 90] {
+                let wait = request_query(mut r, now, mut query)
+                assert wait >= 0
+                if wait > 0 {
+                    now += wait.to_u64() * 48
+                    assert request_query(mut r, now, mut query) == 0
+                }
+                let at = r.at.to_u64()
+                assert at >= station + now && at <= station + now + 6 * 48000
+                if delay < 0 {
+                    // Failure detection plus 1.2 s for retry, join and probe.
+                    now += ((-delay).to_u64() + 1200) * 48
+                    if recovery == 0 {
+                        assert retry_read(mut r)
+                    } else if recovery == 1 {
+                        begin_sync(mut r)
+                    } else {
+                        receiver_init(mut r)
+                    }
+                    let tick = (station + now).to_f64()
+                    assert probe(mut r, now.to_f64(), tick, tick, now.to_f64(), 1, station + now + 60 * 48000) > 0
+                    continue
+                }
+                now += delay.to_u64() * 48
+                let received = delivered(mut q, q.cursor, now - q.cursor)
+                frames += received
+                if audible != 0 { assert frames == now - audible }
+                let count = r.requested.to_u64()
+                let first = opus_first(at - station, 312, r.warm.to_u64())
+                let header = "{\"rev\":1,\"start\":$station,\"samples\":9600000,\"skip\":312,\"first\":$first,\"count\":$count,\"bytes\":400}"
+                assert begin_block(mut r, header, count * 400) > 0
+                assert native_submit(mut r, mut q, mut ring, pcm[0..count * 1920], now, 0, 0.0) == 1
+                if audible == 0 { audible = now + 1200 }
+                assert (r.queued * 48000.0 + 0.5).to_u64() == r.next - station
+                assert r.next <= station + now + 8 * 48000
+            }
+        }
+        assert frames > 30 * 48000
+    }
+}

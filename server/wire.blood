@@ -142,11 +142,6 @@ pub fn wait_ms(r: Receiver, now: u64) -> u32 {
     read_delay(r, now)
 }
 
-priv fn read_delay(r: Receiver, now: u64) -> u32 {
-    if r.next <= now || r.next - now <= 96000 { return 0 }
-    std.num.min(3000u64, (r.next - now - 96000 + 47) / 48).to_u32()
-}
-
 priv fn cue_message(mut r: Receiver, bytes: [u8], length: u64) -> u32 fails { std.json.Bad } {
     let msg = std.json.Cursor.new(bytes)
     let rev = msg.field("rev")?.as_u64()?
@@ -214,6 +209,24 @@ test "a music read owns its decoder until one complete block or a fresh join" {
     assert begin_block(mut r, cue, 23200) == 0 && r.block_samples == 0
 }
 
+test "only an incomplete GET may release its reservation and replan against the live clock" {
+    let r = Receiver { probes: 1, revision: 1, until: 900000, next: 300000, queued: 5.0 }
+    let query = [0u8; 64]
+    assert !retry_read(mut r)
+    assert request_query(mut r, 100000, mut query) == 0
+    assert retry_read(mut r) && !retry_read(mut r)
+    assert r.next == 300000 && r.queued == 5.0
+    let original = query
+    assert request_query(mut r, 200000, mut query) == 0 && query == original
+    assert retry_read(mut r)
+    assert request_query(mut r, 301000, mut query) == 0 && r.at == 301000.0 && r.warm == 1
+    let cue = r#"{"rev":1,"start":301000,"samples":180000,"skip":312,"first":0,"count":58,"bytes":400}"#
+    assert begin_block(mut r, cue, 23200) == 2
+    assert !retry_read(mut r) && request_query(mut r, 301001, mut query) == -1
+    assert finish_block(mut r, 58 * 1920, 301001.0, 5.0, 0.0) == 1
+    assert !retry_read(mut r)
+}
+
 test "a receiver serializes probes and reads, ignores stale replies and resets on rejoin" {
     let r = Receiver {}
     let msg = r#"{"type":"state","echo":"0","rev":1,"cut":null,"received":1000,"sent":1000,"until":200000,"session":"abc-1"}"#
@@ -264,6 +277,6 @@ test "wire cues require one complete message and an exact payload" {
     assert cue_header(mut r, "$header {}", 23200) == 0
     assert cue_header(mut r, header.replace("58", "58.5"), 23200) == 0
     assert cue_header(mut r, header, 23200) == 2 && first_packet(r) == 2
-    r.next = 250000
+    r.next = 394000
     assert read_plan(mut r, 106000, mut out) == 1000
 }

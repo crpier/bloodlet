@@ -52,12 +52,24 @@ priv fn clear_queue(mut r: Receiver) {
 }
 
 @export("bl_sync")
-pub fn begin_sync(mut r: Receiver) {
+pub fn begin_sync(mut r: Receiver) { reset_sync(mut r) }
+
+priv fn reset_sync(mut r: Receiver) {
     r.probes = 0
     r.session_len = 0
     r.outstanding = 0
     r.reading = 0
     r.block_samples = 0
+}
+
+// A transient transport failure before decode can release just this GET.
+// The owner must first retire the failed operation (no late callbacks),
+// verify the same grant is active and bound retries. Never use on denial,
+// malformed replies, decoder errors or after losing the control session.
+priv fn retry_read(mut r: Receiver) -> bool {
+    if r.reading == 0 || r.block_samples != 0 { return false }
+    r.reading = 0
+    true
 }
 
 // Select the most recent minimum round trip from the last eight samples.
@@ -97,8 +109,17 @@ pub fn plan_request(mut r: Receiver, now: u64) -> i32 {
     plan_packets(mut r, now)
 }
 
+// Refill at five seconds of station time. This leaves one second of
+// clock slack under the server's +6 s request bound. A full 150-packet
+// response extends the queue to at most eight seconds, not the latency.
+priv fn read_delay(r: Receiver, now: u64) -> u32 {
+    let reserve = 5 * 48000u64
+    if r.next <= now || r.next - now <= reserve { return 0 }
+    std.num.min(3000u64, (r.next - now - reserve + 47) / 48).to_u32()
+}
+
 priv fn plan_packets(mut r: Receiver, now: u64) -> i32 {
-    if r.next > now && r.next - now > 96000 { return 0 }
+    if read_delay(r, now) != 0 { return 0 }
     r.warm = if r.next == 0 || r.next < now { 1 } else { 0 }
     let at = if r.warm == 1 { now } else { r.next }
     if at >= r.until { return -1 }
@@ -227,8 +248,11 @@ test "queue trims pre-roll and padding and waits above the low water mark" {
     assert accept_cue(mut r, 1, 100000, 180000, 312, 58, 130, 400, 52000) == 1
     assert schedule_block(mut r, 100480.0, 0.01, 0.0) == 1
     assert r.from == 0.0 && r.next == 280000 && r.length == 124632.0 / 48000.0
-    assert plan_request(mut r, 100480) == 0
-    assert plan_request(mut r, 280001) == 58 && r.warm == 1
+    assert plan_request(mut r, 100480) == 150 && r.at == 280000.0
+    assert accept_cue(mut r, 1, 280000, 180000, 312, 0, 150, 400, 60000) == 2
+    assert schedule_block(mut r, 100960.0, 0.02, 0.0) == 1
+    assert plan_request(mut r, 100960) == 0
+    assert plan_request(mut r, r.next + 1) == 58 && r.warm == 1
     assert plan_request(mut r, 500000) == -1
 }
 
