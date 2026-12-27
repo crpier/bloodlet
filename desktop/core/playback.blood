@@ -5,6 +5,7 @@ namespace bloodlet
 priv struct LinuxPlayback {
     priv attempt: Attempt = Attempt {}
     priv brp: bool
+    priv retries: u32 = 0
     priv decoder: u64 = 0
     priv tail: u64 = 0
     priv opus: Vec<u8> = []
@@ -15,6 +16,7 @@ priv struct StreamPlan {
     priv offset: f64 = 0.0
     priv failure: i32 = -1
     priv ready: u32 = 0
+    priv rejoin: bool = false
     priv request: u32 = 0
     priv delay: u32 = 0
     priv query: [u8; 64] = [0u8; 64]
@@ -44,16 +46,34 @@ priv fn stream_close(handle: u64) needs { Mpeg } {
     std.hot.box_drop<LinuxPlayback>(handle)
 }
 
+// Keep only already scheduled, grant-clipped PCM during a brief outage.
+// A failed GET hasn't committed any samples. Replan from the last block
+// (or from live after underrun); a lost socket also needs a fresh grant.
+priv fn recover_stream(mut s: LinuxPlayback, control: bool, code: u32, now: u64, jitter: f64,
+                       mut plan: StreamPlan) -> bool {
+    if !s.brp || s.attempt.ready == 0 { return false }
+    if code != 0 && code != 500 && code != 503 && code != 504 { return false }
+    let wait = retry_backoff(0, 1, s.retries, jitter)
+    if wait < 0.0 || s.attempt.clock.queued * 48000.0 <= now.to_f64() { return false }
+    let delay = wait.to_u32()
+    if control { reset_sync(mut s.attempt.clock) }
+    else if !retry_read(mut s.attempt.clock) { return false }
+    s.retries += 1
+    plan = StreamPlan { offset: s.attempt.clock.offset, rejoin: control, request: bit(!control), delay }
+    true
+}
+
 // Events: initial/refresh grant, read timer, music response, MP3 chunk,
 // transport close. Only a first grant, read timer or completed music block
 // can start a GET. A refresh leaves a sleeping timer alone.
 priv fn stream_event(handle: u64, event: u32, code: u32, offset: f64, revision: u64, until: u64,
-                    header: [u8], data: [u8], d: Device, now: u64, mut plan: StreamPlan) needs { Pipe, Mpeg, Opus } {
+                    header: [u8], data: [u8], d: Device, now: u64, mut plan: StreamPlan) needs { Pipe, Mpeg, Opus, Linux } {
     plan = StreamPlan { failure: 0 }
     let .Some(s) = std.hot.try_box_take<LinuxPlayback>(handle) else { return }
     defer std.hot.box_put<LinuxPlayback>(handle, move s)
     if s.attempt.retired != 0 { return }
     if event == 4 || (event == 2 && code != 200) {
+        if recover_stream(mut s, event == 4, code, now, Linux.random(), mut plan) { return }
         plan.failure = stream_error(s.brp, event == 4 && s.brp && s.attempt.clock.session_len == 0, code)
         s.attempt.retired = 1
         return
@@ -74,6 +94,12 @@ priv fn stream_event(handle: u64, event: u32, code: u32, offset: f64, revision: 
         return
     }
     if event == 0 {
+        // Recovery forgets the session but not the decoder or queue. A
+        // different timeline needs a full teardown, not a splice.
+        if s.attempt.ready != 0 && s.attempt.clock.session_len == 0 {
+            if revision != s.attempt.clock.revision || until < s.attempt.clock.next ||
+                std.f64.abs(offset - s.attempt.clock.offset) > 2400.0 { return }
+        }
         let granted = attempt_grant(mut s.attempt, offset, revision, until, header)
         if granted < 0 { return }
         if granted == 0 {
@@ -107,6 +133,7 @@ priv fn stream_event(handle: u64, event: u32, code: u32, offset: f64, revision: 
         }
         if ready < 0 { return }
         plan.ready = ready.to_u32()
+        s.retries = 0
     } else if event != 1 { return }
     let delay = attempt_read(mut s.attempt, now)
     if delay < 0 { return }
@@ -125,4 +152,21 @@ test "MP3 EOF and listener denial must not be handled as transient losses" {
     assert stream_error(true, true, 404) == 2 && stream_error(true, false, 404) == 0
     assert stream_error(true, true, 429) == 8 && stream_error(false, false, 401) == 1
     assert stream_error(true, false, 4003) == 1
+}
+
+test "only transient losses with scheduled audio get bounded in-place retries" {
+    let s = LinuxPlayback { brp: true }
+    let plan = StreamPlan {}
+    assert !recover_stream(mut s, true, 0, 1000, 0.0, mut plan)
+    s.attempt.ready = 1
+    s.attempt.clock.queued = 2.0
+    for code in [401u32, 403, 429, 4002, 4003, 502] {
+        assert !recover_stream(mut s, true, code, 1000, 0.0, mut plan)
+    }
+    assert !recover_stream(mut s, true, 0, 96000, 0.0, mut plan)
+    for _ in 0..6 {
+        assert recover_stream(mut s, true, 0, 1000, 0.0, mut plan)
+        assert plan.rejoin && plan.delay >= 50 && plan.delay <= 2000
+    }
+    assert !recover_stream(mut s, true, 0, 1000, 0.0, mut plan)
 }

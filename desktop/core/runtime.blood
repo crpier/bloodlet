@@ -71,6 +71,7 @@ priv const ERASE_TIMER: u32 = 13
 priv const LOOKUP_ONE: u32 = 14
 priv const LOOKUP_TWO: u32 = 15
 priv const KEY_TIMER: u32 = 7
+priv const REJOIN_TIMER: u32 = 17
 priv const FEED_TIMER: u32 = 100
 
 @derive(Copy)
@@ -92,6 +93,7 @@ pub fn alarm_free(id: u64) { let _ = std.hot.try_box_drop<Alarm>(id) }
 
 priv fn stop_stream(mut a: Runtime) needs { Dispatch, Wire, Linux, Pipe, Mpeg } {
     for kind in OPEN_TIMER..=FAILURE_TIMER { disarm(mut a, kind) }
+    disarm(mut a, REJOIN_TIMER)
     cancel_job(a.stream.token)
     if a.stream.audio != 0 {
         pipe_close(mut a.stream.device)
@@ -114,9 +116,15 @@ priv fn start_stream(mut a: Runtime, station: str, brp: bool) needs { Dispatch, 
     if !pipe_open(mut a.stream.device, a.state.volume) { return fail_stream(mut a, 4) }
     arm(mut a, DEVICE_TIMER, 4000)
     arm(mut a, OUTPUT_TIMER, 100)
+    connect_stream(mut a)
+}
+
+priv fn connect_stream(mut a: Runtime) needs { Dispatch } {
+    let brp = a.stream.brp
+    let token = a.stream.token
     if brp { arm(mut a, GRANT_TIMER, timeout_budget(1, 0)) }
     let slot = DestinationSlot { owner: a.owner, token, event: if brp { CONTROL_JOB } else { MP3_JOB } }
-    if !submit_job(mut a.workers, Work { slot, endpoint: a.endpoint.clone(), path: station.clone() }) {
+    if !submit_job(mut a.workers, Work { slot, endpoint: a.endpoint.clone(), path: a.stream.station.clone() }) {
         fail_stream(mut a, 0)
     }
 }
@@ -126,8 +134,11 @@ priv fn stream_reply(mut a: Runtime, r: Reply) -> bool needs { Dispatch, Wire, L
     if token != a.stream.token || a.stream.failure >= 0 || a.stream.audio == 0 { return false }
     let event = if r.slot.event == MP3_JOB { 4u32 } else { r.slot.event - GRANT_DATA }
     // The control worker cancels any in-flight GET before posting its
-    // close code. Only that close may decide whether to reconnect.
-    if event != 4 && Wire.cancelled(token) != 0 { return false }
+    // close code. Don't let a cancellation trigger a retry or hide an
+    // explicit denial already received for this same attempt.
+    if event != 4 && Wire.cancelled(token) != 0 {
+        if event != 2 || classify_failure(0, r.code.to_u32()) != 1 { return false }
+    }
     let plan = StreamPlan {}
     stream_event(a.stream.audio, event, r.code.to_u32(), r.offset, r.revision, r.until,
         r.header, r.data, a.stream.device, boottime(), mut plan)
@@ -137,7 +148,11 @@ priv fn stream_reply(mut a: Runtime, r: Reply) -> bool needs { Dispatch, Wire, L
     }
     a.stream.offset = plan.offset.to_i64()
     if plan.ready != 0 { a.stream.ready = true }
-    if plan.request != 0 {
+    if plan.rejoin {
+        disarm(mut a, READ_TIMER)
+        disarm(mut a, GRANT_TIMER)
+        arm(mut a, REJOIN_TIMER, plan.delay)
+    } else if plan.request != 0 {
         disarm(mut a, GRANT_TIMER)
         if plan.delay > 0 {
             arm(mut a, READ_TIMER, plan.delay)
@@ -327,7 +342,12 @@ priv fn perform(mut a: Runtime, kind: u32, value: u32 = 0, status: i32 = 0, data
     } else {
         let result = status
         if kind == 2 { result = bit(!authorization(std.text.from_utf8_slice(data) ?? "", password).is_empty()).to_i32() }
-        if kind == 12 { result = bit(a.stream.token != 0).to_i32() }
+        if kind == 12 {
+            // Reachability can preempt backoff, never a healthy connection
+            // or an in-flight close (which may still report a denial).
+            if value == 2 && a.timers.contains(REJOIN_TIMER) { arm(mut a, REJOIN_TIMER, 0) }
+            result = bit(a.stream.token != 0).to_i32()
+        }
         transition(mut a.desktop, mut e, kind, value, result, data, number, extra, now)
     }
     finish_transition(mut a, mut e, value, password)
@@ -451,6 +471,12 @@ priv fn timer_event(mut a: Runtime, kind: u32)
             else if kind == OUTPUT_TIMER { arm(mut a, OUTPUT_TIMER, 100) }
         },
         GRANT_TIMER => fail_stream(mut a, 0),
+        REJOIN_TIMER => if a.stream.failure < 0 && a.stream.token != 0 {
+            let old = a.stream.token
+            a.stream.token = Wire.cancel_new()
+            cancel_job(old)
+            connect_stream(mut a)
+        },
         READ_TIMER => {
             let slot = DestinationSlot { owner: a.owner, token: a.stream.token, event: GRANT_DATA + 1 }
             let _ = stream_reply(mut a, Reply { slot })

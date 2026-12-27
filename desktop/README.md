@@ -123,16 +123,20 @@ and Arabic are included.
    MP3. The [shared BRP decoder](../native/attempt.blood) serializes grants,
    reads and delivery. Opus decoding runs outside the audio lock.
    The receiver requests up to three seconds whenever
-   two seconds or less remain. A fixed six-second stereo float ring
-   (2,304,000 bytes) is scheduled against `CLOCK_BOOTTIME` with PipeWire
+   five seconds or less remain. A fixed nine-second stereo float ring
+   (3,456,000 bytes) is scheduled against `CLOCK_BOOTTIME` with PipeWire
    latency compensation. The consumer clears each frame after reading it.
    [Blood binds libopus](../brp/opus.blood) directly. [Speaker](core/speaker.blood)
    owns the ring, gain, latency estimate and interruption flags. It tracks
    which device frames contain station audio, including digital silence.
    The PipeWire thread-loop lock serializes producer and callback access.
    The app never saves audio to disk.
-5. After a lost connection, the client tries to rejoin live. It responds
-   to login1 sleep events and GIO network reachability changes. For technical
+5. During brief BRP outages the client plays only audio already scheduled
+   within the grant. It retries interrupted reads with bounded jitter. On
+   control loss it cancels reads, reconnects and checks the new grant and
+   timeline before refilling. After an underrun it requests live audio.
+   Network recovery can shorten reconnect backoff. Sleep, pause and station
+   changes discard queued audio and pending retries. For technical
    BRP failures it can use continuous MP3, which lacks BRP's precise timing.
    An access denial, listener limit or administrative disconnect stops playback.
 6. `~/.config/bloodlet/listener.ini` holds ordered servers, usernames, remember

@@ -866,6 +866,59 @@ class Playback(BusFixture):
 
 
 class Local(Playback):
+    def test_brp_short_outage(self):
+        # Real decoder, workers and PipeWire. Only the station is synthetic.
+        def grant(session):
+            peer, _, data = self.accept('/brp/1/test/control')
+            key = re.search(rb"(?i)sec-websocket-key: (\S+)", data)[1]
+            accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+            peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                         b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+            head = peer.recv(6, socket.MSG_WAITALL)
+            payload = peer.recv(head[1] & 127, socket.MSG_WAITALL)
+            tick = int(bytes(b ^ head[2 + i % 4] for i, b in enumerate(payload)))
+            state = json.dumps(dict(type='state', echo=str(tick), cut=None, rev=1, session=session,
+                                    received=tick, sent=tick, until=tick + 60*48000)).encode()
+            peer.sendall(b'\x81\x7e' + struct.pack('>H', len(state)) + state)
+            return peer
+
+        def music(session):
+            peer, path, request = self.accept()
+            self.assertIn(b'brp-session: ' + session.encode() + b'\r\n', request.lower())
+            return peer, {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', path)}
+
+        def block(peer, query):
+            first = query['at'] // 960 - 8 * query['warm']
+            count = query['count']
+            cue = dict(rev=1, start=0, samples=2**52, skip=0, first=first, count=count, bytes=400)
+            # One 20 ms Opus silence packet padded to the BRP packet size.
+            packet = bytes.fromhex('fb41ff8cfffe') + bytes(394)
+            reply(peer, body=packet * count, headers='BRP-Cue: ' + json.dumps(cue) + '\r\n')
+            return (first + count) * 960
+
+        self.start('audio', self.origin, 'test', 'brp')
+        self.assertEqual(self.ask('test'), 'started')
+        control = grant('old')
+        tail = block(*music('old'))
+        peer, query = music('old')
+        self.assertEqual(query['at'], tail)
+        reply(peer, '503 Unavailable')
+        stalled, retry = music('old')
+        self.assertEqual(query, retry)
+        read = lambda: json.loads(self.ask())
+        before = self.wait(lambda v: v[2] > 0, read)
+        control.close()
+        self.assertEqual(stalled.recv(1), b'')
+        time.sleep(.15)
+        control = grant('new')
+        peer, resumed = music('new')
+        self.assertEqual(query, resumed)
+        block(peer, resumed)
+        after = self.wait(lambda v: v[2] > 60000, read)
+        self.assertEqual(after[2] - before[2], after[3] - before[3])
+        control.sendall(bytes.fromhex('88020fa3'))  # admin disconnect
+        self.assertEqual(self.wait(lambda v: v[0] >= 0, read)[0], 1)
+
     def test_prefetch_during_playback(self):
         # Play synthetic silence on one server; the other deliberately has
         # the same station ID but a different login and image content.

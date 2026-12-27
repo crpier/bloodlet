@@ -29,7 +29,7 @@ priv fn pipe_open(mut d: Device, volume: u32) -> bool needs { Pipe } {
     let format = Pipe.format(mut table)
     if format == 0 || table[0] == 0 || d.thread != 0 { return false }
     d.owner = std.hot.box_new_shared<Speaker>(Speaker {
-        gain: volume.to_f32() / 100.0, ring: Vec.filled<f32>(6 * 48000 * 2, 0.0),
+        gain: volume.to_f32() / 100.0, ring: Vec.filled<f32>(9 * 48000 * 2, 0.0),
     })
     d.thread = Pipe.create(c"bloodlet", 0)
     if d.thread == 0 { return false }
