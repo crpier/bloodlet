@@ -128,7 +128,24 @@ def test_jitter():
         assert not gaps, gaps
     samples = [r for r in events if r["event"] == "health"]
     assert samples[-1]["delivered"] > samples[0]["delivered"]
+    assert all(r["missing_frames"] == 0 for r in samples)
     print("PASS: delayed blocks and one dropped GET without a recorded gap or stream change")
+    # Cut the WebSocket while the player is waiting to refill. Require a
+    # fresh authorization and new audio delivery; a rejoin gap is possible.
+    before = len(history())
+    assert sessions("cut")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        after = history()[before:]
+        if any(r["event"] == "health" and r["delivered"] > 0 and r["attempt"] != samples[-1]["attempt"] for r in after):
+            current = sessions()
+            if len(current) == 1 and current[0]["stream"] != stream and current[0]["bytes"]:
+                break
+        time.sleep(.15)
+    else:
+        raise AssertionError("No fresh stream after socket loss")
+    assert any(r["event"] == "grant" for r in after)
+    print("PASS: control loss, fresh grant and continued playback")
     # The extra buffered audio must not delay an explicit disconnect.
     sessions("disconnect")
     deadline = time.monotonic() + 2

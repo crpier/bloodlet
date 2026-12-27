@@ -213,8 +213,9 @@ screen, and scrolled station selection.
    stream stopped. [Blood](../brp/listener_http.blood) limits response sizes and
    accepts only station-specific artwork paths from the selected origin.
 4. BRP control authenticates the WebSocket upgrade directly. Audio requests
-   carry `BRP-Session`. Transient failures use a bounded BRP retry with a
-   fresh clock and ring. When Android changes the default network during
+   carry `BRP-Session`. If a same-session retry is unavailable or fails,
+   transient failures use a bounded BRP retry with a fresh clock and ring.
+   When Android changes the default network during
    playback, the service replaces the old audio and metadata sockets without
    waiting for a read timeout. It keeps focus and rejoins the same live station.
    A transport change on the same default network (such as a VPN moving
@@ -319,8 +320,9 @@ that the same stream survives 70 seconds of screen-off playback, captures
 `build/lock-screen.png`, and exercises pause and resume without the Activity.
 `--jitter` delays individual music responses by 2.4 and 2.7 seconds, then
 closes one music socket before delivery. It checks the debug recorder for
-playback gaps, verifies the same stream keeps delivering audio, and checks
-that an explicit server disconnect still stops playback.
+playback gaps and verifies that the same stream keeps delivering audio.
+It then cuts the control socket, checks for a new grant and resumed delivery,
+and verifies that an explicit server disconnect stops playback.
 `--diagnostics` runs against a disposable, opt-in local server. It interrupts
 HTTP delivery, checks that the recovery gap and both client/server attempts
 match, then exercises marker, disable, clear, re-enable and the share sheet.

@@ -49,7 +49,10 @@ to start or recover. An access denial or administrative disconnect stops
 playback. **Open in player** continues to give MP3 URLs and
 M3U playlists. WebCodecs and Web Audio decode stereo Opus at 48 kHz,
 160 kbps. Music responses are private and marked `no-store`. The browser
-keeps up to about eight seconds of scheduled audio in RAM.
+keeps up to about eight seconds of scheduled audio in RAM. It starts at the
+live position and refills when five seconds remain, rather than waiting for
+a full buffer before starting. If the music connection drops before headers,
+the browser may retry once within the original timeout on the same session.
 
 For regular file stations set `brp: true` in Blood to encode companions
 from the indexed MP3 frames during local publication. Install FFmpeg with

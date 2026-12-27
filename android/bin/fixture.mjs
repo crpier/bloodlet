@@ -48,7 +48,7 @@ const server=await start({brpDiagnostics,port:jitter?0:port,config,privateOnly:!
 const headers={Authorization:"Basic "+Buffer.from(`admin:${admin}`).toString("base64"),"X-Bloodlet":"admin"};
 // One native request per socket. Stall just the music GET, not the clock,
 // control messages, artwork or the admin channel used by the test driver.
-let fault=0, relay;
+let fault=0, relay, control;
 if (jitter) {
   const upstream=new URL(server.origin);
   relay=createServer(client=>{
@@ -61,6 +61,7 @@ if (jitter) {
       if (line.length>32768) return close();
       if (!line.includes("\r\n")) return;
       client.off("data",startRequest);
+      if (line.startsWith("GET /brp/1/north/control ")) control=client;
       const delay=/^GET \/brp\/1\/north\/music\?/.test(line)?fault:0;
       if (delay) fault=0;
       if (delay<0) return close();
@@ -80,6 +81,11 @@ for (const signal of ["SIGINT","SIGTERM"]) process.once(signal,()=>input.close()
 try {
   for await (const command of input) {
     if (command==="quit") break;
+    if (jitter && command==="cut") {
+      console.log(JSON.stringify(!!control && !control.destroyed));
+      control?.destroy();
+      continue;
+    }
     if (jitter && ["slow","slower","drop"].includes(command)) {
       fault={slow:2400,slower:2700,drop:-1}[command];
       console.log(JSON.stringify(fault));
