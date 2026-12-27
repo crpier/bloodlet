@@ -117,7 +117,7 @@ test "station artwork and live dot do not add extra buttons to a playing row" {
     assert m.action == 10 && m.value == 1
 }
 
-test "drip and splash stay inside the control and leave no stroke when tuned out" {
+test "drip draws no guide before impact and leaves no stroke when tuned out" {
     let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 60.0, DROP_HEIGHT), 0)
     let p = [0.0f64; 37]
     let red = ink(0xff7967)
@@ -129,7 +129,7 @@ test "drip and splash stay inside the control and leave no stroke when tuned out
     p[21] = 59.75
     paint_drip(mut c, p, red)
     let attached = c.tri_len()
-    assert attached > 0 && c.len() == 1 && c.dropped() == 0
+    assert attached > 0 && c.len() == 0 && c.dropped() == 0
     c.begin()
     p[9] = 30.0
     p[18] = 30.0
@@ -140,7 +140,7 @@ test "drip and splash stay inside the control and leave no stroke when tuned out
     assert bead_y(p[20], 4.0) + 4.0 == drip_y(86.0)
     assert drip_y(86.0) < DROP_HEIGHT && attached > c.tri_len()
     let falling = c.tri_len()
-    assert c.tri_len() > 0 && c.len() == 1 && c.dropped() == 0
+    assert c.tri_len() > 0 && c.len() == 0 && c.dropped() == 0
     c.begin()
     // The bead and ripple briefly overlap at impact (850 ms).
     p[20] = 85.2
@@ -154,7 +154,7 @@ test "drip and splash stay inside the control and leave no stroke when tuned out
     }
     paint_drip(mut c, p, red)
     assert bead_y(p[20], 4.0) + 4.0 == drip_y(86.0)
-    assert c.tri_len() > falling && c.len() >= 3 && c.dropped() == 0
+    assert c.tri_len() > falling && c.len() >= 2 && c.dropped() == 0
     c.begin()
     p[19] = 0.0
     p[27] = 0.75
@@ -168,7 +168,7 @@ test "drip and splash stay inside the control and leave no stroke when tuned out
     p[35] = 33.5
     p[36] = 75.0
     paint_drip(mut c, p, red)
-    assert c.tri_len() > 0 && c.len() >= 3 && c.dropped() == 0
+    assert c.tri_len() > 0 && c.len() >= 2 && c.dropped() == 0
     c.begin()
     p[27] = 0.0
     paint_drip(mut c, p, red)
