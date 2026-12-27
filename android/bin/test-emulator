@@ -83,7 +83,7 @@ def expect(station):
 
 
 def wait_route(kind):
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 45  # Screen-off Wi-Fi association can take a full scan cycle.
     while time.monotonic() < deadline:
         dump = shell("dumpsys", "connectivity")
         active = re.search(r"Active default network: (\d+)", dump)
