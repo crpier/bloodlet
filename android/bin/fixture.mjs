@@ -2,6 +2,7 @@
 // only. The optional control commands read stdin; no admin endpoint is added.
 import {execFileSync} from "node:child_process";
 import {mkdtemp, rm} from "node:fs/promises";
+import {createServer,connect} from "node:net";
 import {randomBytes} from "node:crypto";
 import {resolve} from "node:path";
 import {createInterface} from "node:readline";
@@ -42,15 +43,48 @@ const admin=randomBytes(16).toString("hex");
 const pass=randomBytes(5).toString("hex");
 const port=process.argv.includes("--ephemeral")?0:19071;
 const brpDiagnostics=process.argv.includes("--diagnostics");
-const server=await start({brpDiagnostics,port,config,privateOnly:!guest,secrets:{PASS:pass,ADMIN:admin}});
+const jitter=process.argv.includes("--jitter");
+const server=await start({brpDiagnostics,port:jitter?0:port,config,privateOnly:!guest,secrets:{PASS:pass,ADMIN:admin}});
 const headers={Authorization:"Basic "+Buffer.from(`admin:${admin}`).toString("base64"),"X-Bloodlet":"admin"};
-console.log(JSON.stringify({origin:server.origin,user:"listener",pass}));
+// One native request per socket. Stall just the music GET, not the clock,
+// control messages, artwork or the admin channel used by the test driver.
+let fault=0, relay;
+if (jitter) {
+  const upstream=new URL(server.origin);
+  relay=createServer(client=>{
+    const peer=connect(+upstream.port,"127.0.0.1");
+    const close=()=>{client.destroy();peer.destroy();};
+    for (const sock of [client,peer]) sock.on("error",close).on("close",close);
+    let line="";
+    client.on("data",function startRequest(chunk) {
+      line+=chunk.toString("latin1");
+      if (line.length>32768) return close();
+      if (!line.includes("\r\n")) return;
+      client.off("data",startRequest);
+      const delay=/^GET \/brp\/1\/north\/music\?/.test(line)?fault:0;
+      if (delay) fault=0;
+      if (delay<0) return close();
+      peer.write(line,"latin1");
+      client.pipe(peer);
+      if (delay) setTimeout(()=>peer.pipe(client),delay).unref();
+      else peer.pipe(client);
+    });
+  });
+  await new Promise(resolve=>relay.listen(port,"127.0.0.1",resolve));
+}
+const origin=relay?`http://127.0.0.1:${relay.address().port}`:server.origin;
+console.log(JSON.stringify({origin,user:"listener",pass}));
 const input=createInterface({input:process.stdin});
 const streams=new Map();
 for (const signal of ["SIGINT","SIGTERM"]) process.once(signal,()=>input.close());
 try {
   for await (const command of input) {
     if (command==="quit") break;
+    if (jitter && ["slow","slower","drop"].includes(command)) {
+      fault={slow:2400,slower:2700,drop:-1}[command];
+      console.log(JSON.stringify(fault));
+      continue;
+    }
     if (brpDiagnostics && command==="diagnostics") {
       console.log(JSON.stringify(await server.internal("brp-diagnostics")));
       continue;
@@ -66,6 +100,7 @@ try {
     })));
   }
 } finally {
+  relay?.close();
   await server.runtime.dispose();
   await rm(dir,{recursive:true});
 }

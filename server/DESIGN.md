@@ -868,8 +868,8 @@ work with TLS 1.2 and 1.3. Neither client bundles a trust store.
 
 The separate desktop project compiles the same Blood
 clock, player, receiver, listener and visuals as a native static library.
-Its desktop Blood module schedules a fixed six-second PCM ring and clears
-consumed samples. The receiver requests up to three seconds when two or
+Its desktop Blood module schedules a fixed nine-second PCM ring and clears
+consumed samples. The receiver requests up to three seconds when five or
 fewer remain. No audio cache or history is written to disk.
 
 Blood calls GIO, GDBus, libsecret, libopus, mpg123 and PipeWire through FFI.

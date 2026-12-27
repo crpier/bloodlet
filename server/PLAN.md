@@ -144,9 +144,9 @@ not silently re-encode or promise gapless transitions on every player.
 
 The private player uses WebCodecs and Web Audio on capable devices.
 The first request includes up to eight pre-roll packets; subsequent reads
-fetch up to three seconds whenever the queue falls to two seconds. The
+fetch up to three seconds whenever the queue falls to five seconds. The
 browser rejoins the current tick after a stall. Keep the 60-second grant
-separate from this five-second maximum queue. Verify limits, revocation,
+separate from this eight-second maximum queue. Verify limits, revocation,
 timing and automatic MP3 fallback with `tests/brp.mjs` and the private staging
 suite. Long mobile sessions, sleeping devices and acoustic skew remain open.
 

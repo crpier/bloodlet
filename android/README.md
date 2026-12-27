@@ -284,6 +284,7 @@ ANDROID_SERIAL=emulator-5554 bin/test-emulator --guest
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --media
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --handoff
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --diagnostics
+ANDROID_SERIAL=emulator-5554 bin/test-emulator --jitter
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --rotate
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --opt-out
 ```
@@ -304,6 +305,10 @@ offline refresh and sign-out. The `--guest` run checks public
 station autoplay and disconnect. `--media` removes the Android task, checks
 that the same stream survives 70 seconds of screen-off playback, captures
 `build/lock-screen.png`, and exercises pause and resume without the Activity.
+`--jitter` delays individual music responses by 2.4 and 2.7 seconds, then
+closes one music socket before delivery. It checks the debug recorder for
+playback gaps, verifies the same stream keeps delivering audio, and checks
+that an explicit server disconnect still stops playback.
 `--diagnostics` runs against a disposable, opt-in local server. It interrupts
 HTTP delivery, checks that the recovery gap and both client/server attempts
 match, then exercises marker, disable, clear, re-enable and the share sheet.

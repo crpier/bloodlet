@@ -100,6 +100,47 @@ def history():
     return [json.loads(row) for row in raw.splitlines() if row.endswith("}")]
 
 
+def test_jitter():
+    # Wait for the initial live join to settle. Only the next music response
+    # is affected by each fault. Check actual device-side timings, not sleeps.
+    stream = sessions()[0]["stream"]
+    time.sleep(5)
+    start = len(history())
+    for fault in ("slow", "slower", "drop"):
+        count = len(history())
+        delay = sessions(fault)
+        deadline = time.monotonic() + 14
+        while time.monotonic() < deadline:
+            rows = history()[count:]
+            requests = [r for r in rows if r["event"] == "request"]
+            hit = next((i for i, r in enumerate(requests) if
+                        (r["status"] == 0 if delay < 0 else r["duration_ms"] >= delay - 50)), None)
+            if hit is not None and any(r["status"] == 200 for r in requests[hit+1:]):
+                break
+            time.sleep(.3)
+        else:
+            raise AssertionError((fault, requests))
+        print(fault, requests[hit]["duration_ms"], "ms, status", requests[hit]["status"])
+        assert delay < 0 or requests[hit]["status"] == 200
+        assert [s["stream"] for s in sessions()] == [stream], "unexpected rejoin"
+        events = history()[start:]
+        gaps = [r for r in events if r["event"] in ("gap", "underrun")]
+        assert not gaps, gaps
+    samples = [r for r in events if r["event"] == "health"]
+    assert samples[-1]["delivered"] > samples[0]["delivered"]
+    print("PASS: delayed blocks and one dropped GET without a recorded gap or stream change")
+    # The extra buffered audio must not delay an explicit disconnect.
+    sessions("disconnect")
+    deadline = time.monotonic() + 2
+    while radio_awake() and time.monotonic() < deadline:
+        time.sleep(.05)
+    assert not radio_awake()
+    find("Disconnected. Check your account.")
+    find("Tune in")
+    assert not sessions()
+    print("PASS: server disconnect stops a buffered stream without reconnecting")
+
+
 def test_outage():
     # Interrupt new HTTP connections while the control socket stays up.
     time.sleep(3)
@@ -350,10 +391,12 @@ adb("reverse", "tcp:19071", "tcp:19071")
 media_only = "--media" in sys.argv
 handoff = "--handoff" in sys.argv
 diagnostics = "--diagnostics" in sys.argv
-guest = "--guest" in sys.argv or media_only or handoff or diagnostics
+jitter = "--jitter" in sys.argv
+guest = "--guest" in sys.argv or media_only or handoff or diagnostics or jitter
 restore_lock = media_only and shell("locksettings", "get-disabled") == "true"
 fixture = subprocess.Popen(["node", root / "bin/fixture.mjs", *(["--guest"] if guest else []),
                             *(["--pair"] if "--servers" in sys.argv else []),
+                            *(["--jitter"] if jitter else []),
                             *(["--diagnostics"] if diagnostics else [])], stdin=subprocess.PIPE,
                            stdout=subprocess.PIPE, text=True)
 try:
@@ -369,6 +412,10 @@ try:
         assert not sessions()
         restart()
         expect("north")
+        if jitter:
+            find("Tune out")
+            test_jitter()
+            sys.exit(0)
         if diagnostics:
             find("Tune out")
             test_diagnostics()
