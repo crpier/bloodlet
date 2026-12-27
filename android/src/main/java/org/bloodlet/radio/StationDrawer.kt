@@ -1,6 +1,7 @@
 package org.bloodlet.radio
 
 import android.animation.ValueAnimator
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.*
 import android.view.animation.DecelerateInterpolator
@@ -20,6 +21,13 @@ internal class StationDrawer(
     // Hide the entire virtual accessibility provider, not only its host node.
     private val content = FrameLayout(context).apply { addView(player, -1, -1) }
     private val scrim = View(context)
+    // A separate, non-interactive shadow follows the SurfaceView edge. It
+    // must not change the drawer width or intercept taps on the scrim.
+    private val shadow = View(context).apply {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(0x52000000, 0x19000000, 0x00000000))
+    }
     private val config = ViewConfiguration.get(context)
     private var tracker: VelocityTracker? = null
     private var previewing = false
@@ -33,6 +41,7 @@ internal class StationDrawer(
         scrim.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         scrim.setOnClickListener { close() }
         addView(scrim, -1, -1)
+        addView(shadow, (12 * resources.displayMetrics.density).toInt(), -1)
         panel.isClickable = true
         panel.accessibilityPaneTitle = context.getString(R.string.stations)
         addView(panel, panelWidth, -1)
@@ -43,6 +52,8 @@ internal class StationDrawer(
         val offset = gesture.getFloat(0)
         panel.translationX = offset - panelWidth
         scrim.alpha = gesture.getFloat(4)
+        shadow.translationX = offset
+        shadow.alpha = (offset / shadow.layoutParams.width.coerceAtLeast(1)).coerceIn(0f, 1f)
         val showing = offset > 0
         val state = if (showing) VISIBLE else INVISIBLE
         if (panel.visibility == state && scrim.visibility == state) return

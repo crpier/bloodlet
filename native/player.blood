@@ -222,14 +222,47 @@ priv fn paint_drop(mut v: ui.View<Input>, motion: Motion, a: Appearance) {
             c.arc(center, p[7].to_f32() * 0.77, 0.0, 6.2831853,
                 ui.canvas.StrokeStyle { ink: color.with_alpha(p[8].to_f32()), width: 2.0 })
         }
-        if p[19] > 0.0 {
-            let bead = ui.canvas.Pt.new(30.0, 50.0 + (p[20].to_f32() - 58.0) * 0.55)
-            c.line(bead, ui.canvas.Pt.new(30.0, bead.y + 0.1), ui.canvas.StrokeStyle { ink: color, width: p[19].to_f32() * 1.4 })
+        paint_drip(mut c, p, color)
+    }
+}
+
+// A very short stroked line is a rectangle on the native backends. Use a
+// filled silhouette for the falling bead and the three smaller splash drops.
+priv fn bead(mut c: ui.canvas.Ctx, x: f32, y: f32, radius: f32, rise: f32, color: ui.Color) {
+    let center = ui.canvas.Pt.new(x, y)
+    let prev = ui.canvas.Pt.new(x + radius, y)
+    for i in 1..17 {
+        let angle = i.to_f32() * (6.2831853f32 / 16.0)
+        let dy = std.f32.sin(angle)
+        let next = ui.canvas.Pt.new(x + radius * std.f32.cos(angle), y + dy * (if dy < 0.0 { rise } else { radius }))
+        // Antialias the outer edge only; shared spokes must not leave seams.
+        c.tri_solid(center, prev, next, color, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        prev = next
+    }
+}
+
+// Map the web animation's y=58..86 into the space below the ring. Even
+// at impact the bead ends at y=67, inside the fixed 60 x 68 control.
+priv fn drip_y(y: f64) -> f32 { 50.0 + (y.to_f32() - 58.0) * 0.5 }
+
+priv fn paint_drip(mut c: ui.canvas.Ctx, p: [f64], color: ui.Color) {
+    if p[19] > 0.0 {
+        let radius = p[19].to_f32() * 0.6
+        let y = drip_y(p[20])
+        if p[18] > p[9] {
+            let shoulder = (p[18] - 30.0).to_f32() * 0.6
+            c.tri_solid(ui.canvas.Pt.new(30.0 - shoulder, 50.0), ui.canvas.Pt.new(30.0 + shoulder, 50.0),
+                ui.canvas.Pt.new(30.0, drip_y(std.num.min(p[14], p[20]))), color, 0)
         }
-        if p[27] > 0.0 {
-            let dx = p[28].to_f32()
-            c.line(ui.canvas.Pt.new(30.0 - dx, 65.0), ui.canvas.Pt.new(30.0 + dx, 65.0),
-                ui.canvas.StrokeStyle { ink: color.with_alpha(p[27].to_f32()), width: p[30].to_f32() })
+        bead(mut c, 30.0, y, radius, std.num.max(radius, y - drip_y(p[21])), color)
+    }
+    if p[27] > 0.0 {
+        let alpha = p[27].to_f32()
+        let sizes = [1.25f32, 1.05, 0.8]
+        for i in 0..3 {
+            let x = 30.0 + (p[31 + 2*i].to_f32() - 30.0) * 0.82
+            let r = sizes[i] * std.f32.sqrt(alpha)
+            bead(mut c, x, drip_y(p[32 + 2*i]), r, r, color.with_alpha(alpha))
         }
     }
 }

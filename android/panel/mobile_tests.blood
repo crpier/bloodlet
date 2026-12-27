@@ -116,3 +116,41 @@ test "station artwork and live dot do not add extra buttons to a playing row" {
     scene.input_with(mut m, .Activate { id: row.child("select") }, draw, on)
     assert m.action == 10 && m.value == 1
 }
+
+test "drip and splash stay inside the control and leave no stroke when tuned out" {
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 60.0, 68.0), 0)
+    let p = [0.0f64; 37]
+    let red = ink(0xff7967)
+    p[19] = 5.0
+    p[9] = 20.0
+    p[18] = 40.0
+    p[14] = 69.0
+    p[20] = 69.0
+    p[21] = 59.75
+    paint_drip(mut c, p, red)
+    let attached = c.tri_len()
+    assert attached > 0 && c.len() == 0 && c.dropped() == 0
+    c.begin()
+    p[9] = 30.0
+    p[18] = 30.0
+    p[20] = 86.0
+    p[21] = 81.0
+    paint_drip(mut c, p, red)
+    assert drip_y(p[20]) + 3.0 < 68.0 && attached > c.tri_len()
+    assert c.tri_len() > 0 && c.len() == 0 && c.dropped() == 0
+    c.begin()
+    p[19] = 0.0
+    p[27] = 0.75
+    p[31] = 24.0
+    p[32] = 77.0
+    p[33] = 37.0
+    p[34] = 79.0
+    p[35] = 33.5
+    p[36] = 75.0
+    paint_drip(mut c, p, red)
+    assert c.tri_len() > 0 && c.len() == 0 && c.dropped() == 0
+    c.begin()
+    p[27] = 0.0
+    paint_drip(mut c, p, red)
+    assert c.tri_len() == 0 && c.len() == 0
+}
