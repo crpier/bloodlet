@@ -118,7 +118,7 @@ test "station artwork and live dot do not add extra buttons to a playing row" {
 }
 
 test "drip and splash stay inside the control and leave no stroke when tuned out" {
-    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 60.0, 68.0), 0)
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 60.0, DROP_HEIGHT), 0)
     let p = [0.0f64; 37]
     let red = ink(0xff7967)
     p[19] = 5.0
@@ -136,7 +136,8 @@ test "drip and splash stay inside the control and leave no stroke when tuned out
     p[20] = 86.0
     p[21] = 81.0
     paint_drip(mut c, p, red)
-    assert drip_y(p[20]) + 3.0 < 68.0 && attached > c.tri_len()
+    assert drip_y(p[20]) - drip_y(58.0) == 28.0
+    assert drip_y(p[20]) + 4.0 <= DROP_HEIGHT - 6.0 && attached > c.tri_len()
     assert c.tri_len() > 0 && c.len() == 0 && c.dropped() == 0
     c.begin()
     p[19] = 0.0
@@ -153,4 +154,19 @@ test "drip and splash stay inside the control and leave no stroke when tuned out
     p[27] = 0.0
     paint_drip(mut c, p, red)
     assert c.tri_len() == 0 && c.len() == 0
+}
+
+test "the full falling drop has clearance above the waveform on narrow and tall phones" {
+    for width in [320.0f32, 427.0f32] {
+        let m = Player { state: Display { generation: 1, playing: false } }
+        let scene = ui.Scene.new<Input>(width, 800.0)
+        let host = ui.FakeShell {}
+        scene.prefer(.Instant)
+        let _ = scene.step_with(m, mut host, ui.OutlineText {}, draw)
+        let body = ui.key("radio").child("player").child("body")
+        let liquid = scene.rect_of(body.child("now").child("control").child("liquid")) ?? ui.Rect.zero()
+        let wave = scene.rect_of(body.child("waveform")) ?? ui.Rect.zero()
+        assert liquid.h >= DROP_HEIGHT && wave.h > 0.0
+        assert liquid.y + liquid.h + 12.0 <= wave.y
+    }
 }
