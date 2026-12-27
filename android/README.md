@@ -259,7 +259,10 @@ screen, and scrolled station selection.
    directory cannot save a new login. Network errors preserve the saved login.
 6. [Gesture handling](core/swipe.blood) classifies swipes and decides where the
    drawer settles. The release position accounts for missed motion events
-   on slow frames. The [sidebar planner](core/sidebar.blood) limits decoded
+   on slow frames. Android's `VelocityTracker` supplies recent release velocity
+   so a flick can reverse a drag. A tap or vertical scroll during settling
+   stays with the child. On Android 14+ the drawer follows system Back
+   progress when animations are enabled. The [sidebar planner](core/sidebar.blood) limits decoded
    image sizes and schedules metadata and cover requests. The [drawer](core/drawer.blood)
    retains the row metadata, bounds each cached title and
    artist to 512 UTF-8 bytes and promotes prefetched images by path. Each
@@ -304,6 +307,7 @@ ANDROID_SERIAL=emulator-5554 bin/test-emulator --media
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --handoff
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --diagnostics
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --jitter
+ANDROID_SERIAL=emulator-5554 bin/test-emulator --motion
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --rotate
 ANDROID_SERIAL=emulator-5554 bin/test-emulator --opt-out
 ```
@@ -321,7 +325,11 @@ and that returning from Home after pausing rejoins live. It writes a
 sample player screenshot under `build/`. The `--servers` run uses two private fixtures with identical station IDs and
 different credentials to exercise preview, switching, restore, headset skips,
 offline refresh and sign-out. The `--guest` run checks public
-station autoplay and disconnect. `--media` removes the Android task, checks
+station autoplay and disconnect. `--motion` exercises station gestures and
+checks that the accessibility tree exposes only the active panel, that the
+playing row is selected, and that Back restores the player without restarting
+the stream. Use gesture navigation on Android 14+ for the edge Back path.
+`--media` removes the Android task, checks
 that the same stream survives 70 seconds of screen-off playback, captures
 `build/lock-screen.png`, and exercises pause and resume without the Activity.
 `--jitter` delays individual music responses by 2.4 and 2.7 seconds, then

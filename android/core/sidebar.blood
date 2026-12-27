@@ -3,19 +3,20 @@ namespace bloodlet
 // Drag classification uses the device's touch slop, in pixels. Once a
 // vertical scroll wins the drawer must not intercept the rest of the drag.
 // -1 hands the gesture to the list, 0 waits, 1 starts dragging the drawer.
-priv fn drag(dx: f64, dy: f64, slop: f64, expanded: u32) -> i32 {
+// Side: 0 closed, 1 open, 2 between endpoints (allow either direction).
+priv fn drag(dx: f64, dy: f64, slop: f64, side: u32) -> i32 {
     let vertical = std.f64.abs(dy)
     let distance = std.f64.abs(dx)
-    let toward = if expanded == 0 { dx > 0.0 } else { dx < 0.0 }
+    let toward = side == 2 || (side == 0 && dx > 0.0) || (side == 1 && dx < 0.0)
     if toward && distance > slop && distance > vertical * 1.4 { return 1 }
     if vertical > slop { -1 } else { 0 }
 }
 
-priv fn settle(dx: f64, elapsed: f64, slop: f64, density: f64, fraction: f64, expanded: u32) -> u32 {
-    let distance = std.f64.abs(dx)
-    let duration = if elapsed > 1.0 { elapsed } else { 1.0 }
-    if distance > 3.0 * slop && distance / duration > 0.45 * density {
-        return if dx > 0.0 { 1 } else { 0 }
+// Use Android's recent finger velocity (pixels/second), not the average
+// over the entire gesture: a pause or reversal should change the outcome.
+priv fn settle(velocity: f64, density: f64, fraction: f64, expanded: u32) -> u32 {
+    if std.f64.abs(velocity) > 450.0 * density {
+        return if velocity > 0.0 { 1 } else { 0 }
     }
     let threshold = if expanded != 0 { 0.65 } else { 0.35 }
     if fraction > threshold { 1 } else { 0 }
@@ -334,11 +335,11 @@ test "vertical scroll, drag direction, fling and partial drawer release" {
     assert drag(50.0, 5.0, 10.0, 0) == 1
     assert drag(50.0, 5.0, 10.0, 1) == 0
     assert drag(-50.0, 5.0, 10.0, 1) == 1
-    assert settle(40.0, 20.0, 10.0, 2.0, 0.1, 0) == 1
-    assert settle(-40.0, 20.0, 10.0, 2.0, 0.9, 1) == 0
-    assert settle(10.0, 0.0, 10.0, 2.0, 0.3, 0) == 0
-    assert settle(40.0, 500.0, 10.0, 2.0, 0.5, 0) == 1
-    assert settle(-40.0, 500.0, 10.0, 2.0, 0.5, 1) == 0
+    assert settle(1500.0, 2.0, 0.1, 0) == 1
+    assert settle(-1500.0, 2.0, 0.9, 1) == 0
+    assert settle(0.0, 2.0, 0.3, 0) == 0
+    assert settle(500.0, 2.0, 0.5, 0) == 1
+    assert settle(500.0, 2.0, 0.5, 1) == 0
 }
 
 test "prefetch honors expiry, retry and the one-attempt limit" {

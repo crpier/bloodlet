@@ -24,9 +24,9 @@ METHOD(jint, size)(ARGS, jint type) {
 }
 
 METHOD(jint, swipe)(ARGS, jobject buf, jint action, jint width, jint slop, jfloat density,
-                    jfloat x, jfloat y, jlong time) {
+                    jfloat x, jfloat y, jfloat velocity) {
     bloodlet_Swipe *s = storage(env, buf, sizeof(*s));
-    return s ? bl_swipe(s, action, width, slop, density, x, y, time) : 0;
+    return s ? bl_swipe(s, action, width, slop, density, x, y, velocity) : 0;
 }
 
 METHOD(jint, fetch)(ARGS, jbyteArray base, jbyteArray station, jbyteArray header,

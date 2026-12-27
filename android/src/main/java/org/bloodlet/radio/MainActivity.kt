@@ -202,7 +202,10 @@ internal class MainActivity : Activity(), ServiceConnection {
         private fun control(code: Int) {
             if (page !== this || shown != radio.shown) return
             when (code) {
-                0 -> radio.action(RadioService.DROP)
+                0 -> {
+                    body.view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                    radio.action(RadioService.DROP)
+                }
                 6 -> manage()
                 7 -> drawer.open()
             }

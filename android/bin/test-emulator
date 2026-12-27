@@ -31,11 +31,11 @@ def radio_awake():
                for line in shell("dumpsys", "power").splitlines())
 
 
-def screen():
+def screen(*, compressed=False):
     # During a cold launch uiautomator can report a null accessibility
     # root. Retry the dump only; a valid tree still has to pass every check.
     for _ in range(3):
-        raw = adb("exec-out", "uiautomator", "dump", "/dev/tty")
+        raw = adb("exec-out", "uiautomator", "dump", *(["--compressed"] if compressed else []), "/dev/tty")
         start = raw.find(b"<hierarchy")
         if start >= 0 and b"</hierarchy>" in raw:
             xml = raw[start:].split(b"</hierarchy>")[0] + b"</hierarchy>"
@@ -282,6 +282,52 @@ def swipe(x1, y1, x2, y2):
           str(int(x2*width)), str(int(y2*height)), "350")
 
 
+def test_motion():
+    # The uncompressed automation tree includes views hidden from TalkBack.
+    def actions():
+        return {n.get("content-desc"): n.get("selected") for n in screen(compressed=True)
+                if n.get("clickable") == "true"}
+
+    def expect_panel(opened):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            controls = actions()
+            if ("Close stations" in controls) == opened and ("Account" in controls) != opened:
+                return controls
+        raise AssertionError((opened, controls))
+
+    find("Tune out")
+    stream = sessions()[0]["stream"]
+    swipe(.16, .48, .82, .48)
+    controls = expect_panel(True)
+    assert controls.get("North, playing") == "true", controls
+    assert controls.get("South") == "false", controls
+    shot("motion-drawer")
+    if int(shell("getprop", "ro.build.version.sdk")) >= 34 and shell("settings", "get", "secure", "navigation_mode") == "2":
+        # Cross the system edge threshold, then reverse to cancel. A rightward
+        # gesture here cannot close the open drawer through its own recognizer.
+        width, height = map(int, shell("wm", "size").split()[-1].split("x"))
+        y = int(height * .46)
+        shell("; ".join(f"input touchscreen motionevent {action} {x} {y}" for action, x in [
+            ("DOWN", 1), ("MOVE", width // 9), ("MOVE", width // 4), ("MOVE", 2), ("CANCEL", 1)]))
+        assert expect_panel(True).get("North, playing") == "true"
+        swipe(.002, .46, .62, .46)
+    else:
+        shell("input", "keyevent", "BACK")
+    expect_panel(False)
+    tap("Stations: North")
+    expect_panel(True)
+    before = find("North, playing", clickable=True).get("bounds")
+    swipe(.36, .8, .36, .25)
+    find("Summit")
+    after = [n.get("bounds") for n in screen(compressed=True) if n.get("content-desc") == "North, playing"]
+    assert before not in after, "The station list did not move"
+    swipe(.77, .5, .15, .5)
+    expect_panel(False)
+    assert sessions()[0]["stream"] == stream
+    print("PASS: drawer, accessibility isolation, Back, vertical fling, swipe close and uninterrupted stream")
+
+
 def rotate_player():
     rotation = shell("wm", "user-rotation").split()
     try:
@@ -416,7 +462,7 @@ media_only = "--media" in sys.argv
 handoff = "--handoff" in sys.argv
 diagnostics = "--diagnostics" in sys.argv
 jitter = "--jitter" in sys.argv
-guest = "--guest" in sys.argv or media_only or handoff or diagnostics or jitter
+guest = "--guest" in sys.argv or "--motion" in sys.argv or media_only or handoff or diagnostics or jitter
 restore_lock = media_only and shell("locksettings", "get-disabled") == "true"
 fixture = subprocess.Popen(["node", root / "bin/fixture.mjs", *(["--guest"] if guest else []),
                             *(["--pair"] if "--servers" in sys.argv else []),
@@ -436,6 +482,9 @@ try:
         assert not sessions()
         restart()
         expect("north")
+        if "--motion" in sys.argv:
+            test_motion()
+            sys.exit(0)
         if jitter:
             find("Tune out")
             test_jitter()

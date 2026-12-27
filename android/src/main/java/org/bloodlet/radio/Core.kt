@@ -47,7 +47,7 @@ internal object Core {
                            last: ByteArray, saved: Boolean, remember: Boolean): Int
     fun gesture(): ByteBuffer = ByteBuffer.allocateDirect(size(3)).order(java.nio.ByteOrder.nativeOrder())
     external fun swipe(state: ByteBuffer, action: Int, width: Int, slop: Int, density: Float,
-                       x: Float, y: Float, time: Long): Int
+                       x: Float, y: Float, velocity: Float): Int
     external fun bitmap(data: ByteArray, thumbnail: Boolean): Bitmap?
     external fun mount(sidebar: Boolean): Long
     external fun upload(handle: Long, panel: BloodPlayer, view: org.bloodlang.ui.BloodView,
